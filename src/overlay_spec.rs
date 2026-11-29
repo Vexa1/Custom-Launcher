@@ -409,9 +409,19 @@ pub fn ping_row(ping_ms: Option<u32>, path: Option<&str>) -> String {
 /// never read a half-written spec while switching Spaces. Returns whether the new bytes were
 /// installed.
 ///
+/// The file itself is compared first: callers that do not track the last published text (a
+/// tray click rebuilding the spec, an older code path) still never replace identical bytes,
+/// so the overlay window's modification-time watcher is not woken for nothing.
+///
 /// Lives here rather than in `game_overlay` so the integration test can prove the file it
 /// renders came from this exact writer, not from a test-only copy of it.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> bool {
+    if std::fs::read(path)
+        .map(|installed| installed == text.as_bytes())
+        .unwrap_or(false)
+    {
+        return false;
+    }
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_err() {
         return false;
@@ -435,6 +445,31 @@ pub fn write_if_changed(path: &std::path::Path, text: &str, last: &str) -> bool 
 /// Whether new serialized bytes differ from the last published bytes.
 pub fn needs_write(last: &str, text: &str) -> bool {
     last != text
+}
+
+/// How long the overlay window may sleep before its next frame, in milliseconds.
+///
+/// This is the whole redraw policy in one testable place:
+///
+/// * an active panel/picture drag needs the smooth 16 ms cadence,
+/// * a live session timer sleeps exactly to its next whole second (never a frame in between),
+/// * a visible but static HUD waits for the state watcher (spec bytes, Roblox focus/window),
+/// * a hidden HUD renders no frames at all, so there is no interval to return.
+///
+/// `next_second_ms` comes from [`ms_until_next_second`] and is clamped so a stalled clock can
+/// never turn into a busy loop.
+pub fn repaint_delay_ms(
+    visible: bool,
+    dragging: bool,
+    next_second_ms: Option<u64>,
+) -> Option<u64> {
+    if dragging {
+        return Some(16);
+    }
+    if !visible {
+        return None;
+    }
+    next_second_ms.map(|ms| ms.clamp(1, 1000))
 }
 
 /// One HUD panel's position, in points from its own corner anchor.

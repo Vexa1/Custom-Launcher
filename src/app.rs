@@ -4336,13 +4336,15 @@ impl Creblox {
                         self.maybe_show_game_overlay();
                         self.sync_tray_state();
                     }
-                    // Roblox going away ends the session, but it is never a reason to put
-                    // the window back: the menu bar is where the player left CREBLOX, and
-                    // "Open CREBLOX" is the only way out of it.
-                    if !running {
-                        let _ = self
-                            .lifecycle
-                            .apply(crate::window_lifecycle::Event::GameEnded);
+                    // Roblox going away ends the session: bring the launcher back so the
+                    // player never has to find "Open CREBLOX" in the menu bar afterwards.
+                    // Only an actual session counts - the watcher reports "no processes"
+                    // once at startup too, and that must not undo a start-in-tray choice.
+                    if !running
+                        && (self.active_roblox_place_id.is_some()
+                            || self.lifecycle.hidden_to_tray())
+                    {
+                        self.return_to_launcher();
                     }
                 }
                 Msg::RobloxSessionUpdated(place_opt) => {
@@ -4382,18 +4384,12 @@ impl Creblox {
                             None => {
                                 // The game session ended (player pressed Leave / closed Roblox).
                                 self.finish_playtime_session();
-                                let was_playing = self.active_roblox_place_id.is_some();
                                 self.active_roblox_place_id = None;
                                 self.active_roblox_started_at = None;
                                 // Keep the overlay helper but hide it: re-joining from the
                                 // Roblox menu must not need a process respawn.
                                 self.maybe_show_game_overlay();
-                                let _ = self
-                                    .lifecycle
-                                    .apply(crate::window_lifecycle::Event::GameEnded);
-                                if was_playing {
-                                    self.return_to_launcher();
-                                }
+                                self.return_to_launcher();
                             }
                         }
                         self.sync_discord_presence();
@@ -6530,18 +6526,18 @@ impl Creblox {
             crate::auth::log("hop: launcher restore suppressed while the hop is in flight");
             return;
         }
-        // Tucked into the menu bar on purpose: a finished game is not a reason to move the
-        // player's screen. Only "Open CREBLOX" (or launching CREBLOX again) restores it.
-        // Windows keeps its own "come back when the game ends" behaviour.
-        #[cfg(target_os = "macos")]
-        if self.lifecycle.hidden_to_tray() {
-            crate::auth::log("window: game ended while in the menu bar - staying there");
-            return;
-        }
         if !self.settings.return_to_launcher_on_leave {
             return;
         }
-        self.restore_from_tray();
+        // GameEnded is applied here, after the guards, so a suppressed restart leaves the
+        // tucked flag set instead of marking the window restored while it stays hidden.
+        let action = self.lifecycle.apply(crate::window_lifecycle::Event::GameEnded);
+        // A session can also end while the window was minimized or hidden by hand, which
+        // leaves `hidden_to_tray` false; bring that window back too. A plain visible window
+        // is left exactly where it is.
+        if action.is_some() || !self.window_visible {
+            self.restore_from_tray();
+        }
     }
 
     pub fn restore_from_tray(&mut self) {

@@ -173,9 +173,15 @@ impl Client {
             .update(Some(snap), place, job, Instant::now());
         let panels = vec![overlay_spec::party_panel(0, &tiles)];
         let spec = overlay_spec::spec_json(0.9, place != 0, false, panels);
+        let text = spec.to_string();
+        // The same HUD state can be written twice (two tracker updates, one snapshot). That
+        // second write is deliberately a no-op, so the contract is "the file holds these
+        // bytes", not "this call replaced the inode".
+        let installed = overlay_spec::write_atomic(&self.spec_path, &text)
+            || std::fs::read_to_string(&self.spec_path).is_ok_and(|disk| disk == text);
         assert!(
-            overlay_spec::write_atomic(&self.spec_path, &spec.to_string()),
-            "{}: could not write {}",
+            installed,
+            "{}: could not install {}",
             self.label,
             self.spec_path.display()
         );

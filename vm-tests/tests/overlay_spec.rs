@@ -283,6 +283,16 @@ fn an_identical_spec_skips_the_atomic_write() {
         !overlay_spec::write_if_changed(&path, &text, &text),
         "the same bytes are a no-op before any file is opened"
     );
+    // A caller that lost the last published text (a tray click, an older path) must still be
+    // caught by the writer's own comparison: identical bytes never touch the disk.
+    assert!(
+        !overlay_spec::write_if_changed(&path, &text, "{\"stale\":true}"),
+        "the installed file wins over a stale in-memory copy"
+    );
+    assert!(
+        !overlay_spec::write_atomic(&path, &text),
+        "the atomic writer itself skips identical bytes"
+    );
     assert!(!overlay_spec::needs_write(&text, &text));
     assert_eq!(
         fs::metadata(&path).expect("metadata").modified().ok(),
@@ -304,6 +314,42 @@ fn an_identical_spec_skips_the_atomic_write() {
     assert_eq!(fs::read_to_string(&path).expect("updated spec"), changed);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The overlay's redraw policy: no frames while hidden, 16 ms only during a real drag, and
+/// an exact wake on the next whole second when a timer is on screen - never a 60 Hz spin.
+#[test]
+fn overlay_sleeps_until_a_real_state_change() {
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(false, false, None),
+        None,
+        "a hidden HUD renders no frames at all"
+    );
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(true, false, None),
+        None,
+        "a static visible HUD waits for the state watcher"
+    );
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(true, true, Some(1000)),
+        Some(16),
+        "an active drag is the only 60 fps case"
+    );
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(true, false, Some(37)),
+        Some(37),
+        "a timer sleeps exactly to its next whole second"
+    );
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(true, false, Some(0)),
+        Some(1),
+        "a stalled clock cannot turn into a busy loop"
+    );
+    assert_eq!(
+        overlay_spec::repaint_delay_ms(true, false, Some(5_000)),
+        Some(1_000),
+        "an over-long wait is capped at one second"
+    );
 }
 
 #[test]

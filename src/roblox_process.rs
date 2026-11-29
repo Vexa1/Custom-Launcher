@@ -1216,7 +1216,17 @@ pub fn start_roblox_watcher(
                 let _ = tx.send(Msg::RobloxSessionUpdated(active_playing_place));
                 ctx.request_repaint();
             }
-            thread::sleep(Duration::from_millis(if auto_close { 300 } else { 500 }));
+            // A live game is the one time this watcher is the only work left: CREBLOX is in
+            // the menu bar and the HUD is idle. One scan a second still notices the process
+            // exit promptly without paying the launch/auto-close cadence for a whole session.
+            let in_game = active_playing_place.is_some();
+            thread::sleep(Duration::from_millis(if in_game {
+                1_000
+            } else if auto_close {
+                300
+            } else {
+                500
+            }));
         }
     });
 }

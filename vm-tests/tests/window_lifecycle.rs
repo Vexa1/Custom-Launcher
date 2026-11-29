@@ -4,7 +4,7 @@
 //! tests run where the GUI crate cannot be linked. They are the contract:
 //!
 //! * starting a game tucks the window into the menu bar (`hidden_to_tray = true`),
-//! * a finished game never brings it back,
+//! * a finished game brings it back automatically (`hidden_to_tray = false`),
 //! * "Open CREBLOX" restores it (Regular policy, window shown and focused),
 //! * the red close button is a normal quit and never a tray hide.
 //!
@@ -46,7 +46,7 @@ fn game_started_tucks_the_window_into_the_menu_bar() {
     );
     assert!(
         hidden_to_tray(),
-        "no Dock click or finished game may undo a game tuck"
+        "a plain Dock click may not undo a game tuck"
     );
 
     // The watcher can report the same session twice; a second tuck is a no-op, not a second
@@ -56,26 +56,30 @@ fn game_started_tucks_the_window_into_the_menu_bar() {
 }
 
 #[test]
-fn game_ended_keeps_the_launcher_in_the_menu_bar() {
+fn game_ended_brings_the_launcher_back() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = lifecycle();
     w.apply(Event::GameStarted);
+    assert!(w.hidden_to_tray());
 
     assert_eq!(
         w.apply(Event::GameEnded),
-        None,
-        "a finished game is not a request to reopen the window"
+        Some(Action::ShowLauncher),
+        "the game going away is the request to show the launcher again"
     );
     assert!(
-        w.hidden_to_tray(),
-        "the launcher stays tucked in until Open CREBLOX"
+        !w.hidden_to_tray(),
+        "the menu-bar-only state ends with the session"
     );
-    assert!(hidden_to_tray());
+    assert!(
+        !hidden_to_tray(),
+        "the tray thread must stop treating the window as deliberately hidden"
+    );
 
     // However many times the session end is reported (process list, player log, app closed),
-    // the window stays where the player left it.
+    // the window is already back: the repeated event is a no-op.
     assert_eq!(w.apply(Event::GameEnded), None);
-    assert!(w.hidden_to_tray());
+    assert!(!w.hidden_to_tray());
 }
 
 #[test]
@@ -116,8 +120,7 @@ fn a_second_game_tucks_again_after_the_window_came_back() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = lifecycle();
     assert_eq!(w.apply(Event::GameStarted), Some(Action::TuckIntoMenuBar));
-    assert_eq!(w.apply(Event::GameEnded), None);
-    assert_eq!(w.apply(Event::OpenLauncher), Some(Action::ShowLauncher));
+    assert_eq!(w.apply(Event::GameEnded), Some(Action::ShowLauncher));
     assert!(!w.hidden_to_tray());
 
     // The next join hides the window again, exactly like the first one.

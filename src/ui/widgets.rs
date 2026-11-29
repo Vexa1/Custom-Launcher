@@ -280,20 +280,27 @@ pub fn game_stats_row(
             Sense::hover(),
         );
         paint_icon(ui.painter(), icon_rect, Icon::ThumbsUp, stat_color);
-        let rating = if g.rating_text.is_empty() {
-            g.rating()
+        // Borrow the labels `chart_feed::fill_labels` already formatted. Only a legacy or
+        // live-patched row without them falls back to formatting, and that string lives in
+        // this frame's stack slot rather than being cloned for every visible card.
+        let rating_fallback;
+        let rating: &str = if g.rating_text.is_empty() {
+            rating_fallback = g.rating();
+            rating_fallback.as_str()
         } else {
-            g.rating_text.clone()
+            g.rating_text.as_str()
         };
         ui.label(
             RichText::new(rating)
                 .font(crate::theme::font_tabular(text_size))
                 .color(stat_color),
         );
-        let count = if g.players_text.is_empty() {
-            compact(g.playing)
+        let count_fallback;
+        let count: &str = if g.players_text.is_empty() {
+            count_fallback = compact(g.playing);
+            count_fallback.as_str()
         } else {
-            g.players_text.clone()
+            g.players_text.as_str()
         };
         if g.playing > 0 || !compact_stats {
             ui.add_space(4.0);
@@ -302,11 +309,7 @@ pub fn game_stats_row(
                 Sense::hover(),
             );
             paint_icon(ui.painter(), icon_rect, Icon::Users, sub_color);
-            let count_text = if g.playing > 0 {
-                count
-            } else {
-                "--".to_string()
-            };
+            let count_text = if g.playing > 0 { count } else { "--" };
             ui.label(
                 RichText::new(count_text)
                     .font(crate::theme::font_tabular(text_size))

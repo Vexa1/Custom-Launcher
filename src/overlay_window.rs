@@ -1129,6 +1129,18 @@ impl OverlayWindowApp {
                 }
             }
         }
+        // Leaving the party drops its headshots here, even while the HUD is hidden and no
+        // paint frame runs: a reload is exactly the moment the tiles disappear.
+        let live_party: std::collections::HashSet<u64> = self
+            .panels
+            .iter()
+            .flat_map(|p| p.tiles.iter().map(|t| t.id))
+            .collect();
+        self.party_tex.retain(|id, _| live_party.contains(id));
+        self.party_asked.retain(|id| live_party.contains(id));
+        if let Ok(mut ready) = self.party_ready.lock() {
+            ready.retain(|(id, _)| live_party.contains(id));
+        }
         self.image = spec
             .get("image")
             .filter(|i| i.is_object())
@@ -1182,7 +1194,8 @@ impl OverlayWindowApp {
         );
     }
 
-    /// Re-reads the spec and the Roblox window position (about four times a second).
+    /// Re-reads the spec and the Roblox window position, once per frame that was actually
+    /// requested (the state watcher wakes this process; there is no polling heartbeat).
     fn poll(&mut self, ctx: &egui::Context) {
         if self.last_poll.elapsed() < Duration::from_millis(150) {
             return;
@@ -1205,7 +1218,12 @@ impl OverlayWindowApp {
         let front = self.front.clone();
         // Is a game running at all? This is what stops the overlay from appearing over the
         // desktop when nothing was joined, and makes it vanish once the game closes.
-        if self.last_proc_check.elapsed() >= Duration::from_millis(1500) {
+        // A freshly appeared Roblox window wakes this process before the 1.5 s scan timer is
+        // due; force the scan then so the new game is not held back by a stale "not running".
+        let window_seen = self.roblox_window.is_some();
+        if self.last_proc_check.elapsed() >= Duration::from_millis(1500)
+            || (window_seen && !self.roblox_running)
+        {
             self.last_proc_check = Instant::now();
             // Cached: the answer is one tick old at most, and a full scan here ran twice
             // per poll (`session_banner_active` below scans too).
@@ -1274,9 +1292,7 @@ impl OverlayWindowApp {
 
         // Spec file: the launcher rewrites it only when something changed, so when the
         // size and modification time are unchanged there is nothing to read or parse.
-        let stamp = std::fs::metadata(&self.spec_path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
+        let stamp = spec_stamp(&self.spec_path);
         if stamp != self.last_spec_stamp {
             self.last_spec_stamp = stamp;
             self.reload_spec();
@@ -1472,6 +1488,7 @@ impl OverlayWindowApp {
                 let url = tile.headshot.clone();
                 let id = tile.id;
                 let ready = std::sync::Arc::clone(&self.party_ready);
+                let wake = ctx.clone();
                 let _ = std::thread::Builder::new()
                     .name("creblox-party-headshot".to_string())
                     .spawn(move || {
@@ -1480,6 +1497,9 @@ impl OverlayWindowApp {
                             if let Ok(mut out) = ready.lock() {
                                 out.push((id, image));
                             }
+                            // No heartbeat is running: the arrived picture is itself the
+                            // reason for the next frame.
+                            wake.request_repaint();
                         }
                     });
             }
@@ -2596,6 +2616,56 @@ fn paint_crosshair(painter: &egui::Painter, center: Pos2, ch: &Crosshair) {
     }
 }
 
+/// Size + modification time of the spec file, the cheap change stamp used by both the poll
+/// and the watcher.
+fn spec_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+
+/// Wakes the hidden overlay only when something it draws could have changed.
+///
+/// The window schedules no frames while it is hidden. This thread is what replaces the old
+/// one-frame-a-second heartbeat: it stats the panels file and checks the Roblox process,
+/// frontmost app and game window, then asks for exactly one frame only when one of those
+/// actually differs. With no game and no spec change it renders nothing at all.
+fn spawn_state_watcher(ctx: egui::Context, spec_path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("creblox-overlay-watch".to_string())
+        .spawn(move || {
+            let mut stamp = spec_stamp(&spec_path);
+            let mut running =
+                !crate::roblox_process::enumerate_roblox_processes_cached().0.is_empty();
+            let mut front = frontmost_application();
+            let mut window = find_roblox_window();
+            loop {
+                std::thread::sleep(Duration::from_millis(1000));
+                let next_stamp = spec_stamp(&spec_path);
+                let next_running =
+                    !crate::roblox_process::enumerate_roblox_processes_cached().0.is_empty();
+                let next_front = frontmost_application();
+                let next_window = find_roblox_window();
+                // A vanished spec needs the poll's missing-file counter to keep running, so
+                // the helper can exit instead of lingering forever with no launcher.
+                if next_stamp.is_none() {
+                    ctx.request_repaint();
+                }
+                if next_stamp != stamp
+                    || next_running != running
+                    || next_front != front
+                    || next_window != window
+                {
+                    stamp = next_stamp;
+                    running = next_running;
+                    front = next_front;
+                    window = next_window;
+                    ctx.request_repaint();
+                }
+            }
+        });
+}
+
 impl eframe::App for OverlayWindowApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
@@ -2614,28 +2684,22 @@ impl eframe::App for OverlayWindowApp {
         }
         // Advance the clock before drawing, so the frame that wakes on the boundary already
         // shows the new second instead of painting the old one and sleeping another tick.
-        let tick = if self.visible || self.edit {
+        let showing = self.visible || self.edit;
+        let tick = if showing {
             self.tick_timers(overlay_spec::unix_ms_now())
         } else {
             None
         };
         self.paint(ui);
-        // Event-driven, not a loop: 60 fps only while the user is dragging. With a session
-        // timer on screen the wake-up is scheduled for the exact next whole second, so one
-        // frame draws each tick and nothing in between; without one, two wake-ups a second
-        // while the HUD is up and one while it is hidden. The old build had a 150 ms repaint
-        // plus a 400 ms heartbeat thread, i.e. ~9 full transparent composites a second
-        // whether anything had changed or not.
-        let interval = if self.edit || self.dragging.is_some() {
-            Duration::from_millis(16)
-        } else if let Some(ms) = tick {
-            Duration::from_millis(ms.clamp(1, 1000))
-        } else if self.visible {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_millis(1000)
-        };
-        ctx.request_repaint_after(interval);
+        // Event-driven, not a loop: 60 fps only while a panel or the picture is actually
+        // being dragged, one frame per whole second for a session timer, and otherwise no
+        // scheduled frame at all. The state watcher above is the only heartbeat: it asks for
+        // a frame when the spec changes or the Roblox process/front app/window changes, so a
+        // static HUD - visible or hidden - renders nothing.
+        let dragging = self.dragging.is_some() || self.image_drag.part().is_some();
+        if let Some(ms) = overlay_spec::repaint_delay_ms(showing, dragging, tick) {
+            ctx.request_repaint_after(Duration::from_millis(ms));
+        }
     }
 }
 
@@ -2675,8 +2739,9 @@ pub fn run(spec_path: PathBuf) -> eframe::Result<()> {
             visuals.window_fill = Color32::TRANSPARENT;
             visuals.extreme_bg_color = Color32::TRANSPARENT;
             cc.egui_ctx.set_visuals(visuals);
-            // No heartbeat thread: `ui()` schedules its own wake-ups (500 ms idle, 16 ms
-            // while dragging), so an idle overlay costs one frame every two seconds.
+            // The watcher replaces the old heartbeat: a hidden or static overlay draws no
+            // frames, and one is requested only when its inputs actually changed.
+            spawn_state_watcher(cc.egui_ctx.clone(), spec_path.clone());
             Ok(Box::new(OverlayWindowApp::new(spec_path)))
         }),
     )

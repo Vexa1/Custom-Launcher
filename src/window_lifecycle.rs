@@ -1,8 +1,8 @@
 //! When the launcher's window is on screen, and which events may change that.
 //!
-//! One rule set, in one place: starting a game tucks CREBLOX into the menu bar, a finished
-//! game does **not** bring it back, and only "Open CREBLOX" (or a second launch, or a page
-//! shortcut) restores the window. Closing the window is a normal quit.
+//! One rule set, in one place: starting a game tucks CREBLOX into the menu bar, and a
+//! finished game brings it back automatically. "Open CREBLOX" (or a second launch, or a page
+//! shortcut) restores it too. Closing the window is a normal quit.
 //!
 //! No egui, no AppKit, no threads: the transitions are pure, so `vm-tests` asserts them on a
 //! host where the GUI crate cannot be linked. The process-wide flag at the bottom is what the
@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Event {
     /// A Roblox session began (a launch from CREBLOX, or the watcher seeing `Playing`).
     GameStarted,
-    /// That session ended. Informational: it never reopens the window.
+    /// That session ended: the launcher should come back unless the app suppressed it
+    /// (a server hop in flight, or the user turned the automatic return off).
     GameEnded,
     /// "Open CREBLOX" in the tray menu, a page shortcut, or a second launch asking this
     /// instance to show itself.
@@ -55,9 +56,13 @@ impl Lifecycle {
 
     /// Applies `event` and reports what the window should do now.
     ///
-    /// `GameEnded` is deliberately a no-op: the player hid the window by starting a game, and
-    /// only the player undoes that. `CloseClicked` quits whether or not the window is hidden,
-    /// and never turns into a tray hide.
+    /// `GameEnded` asks for the window back: the game the player left is gone, so the menu
+    /// bar no longer has a reason to keep them apart. The app applies its own guards first
+    /// (server hop, `return_to_launcher_on_leave`), so a suppressed event never clears the
+    /// tucked flag while the window stays hidden.
+    ///
+    /// `CloseClicked` quits whether or not the window is hidden, and never turns into a tray
+    /// hide.
     pub fn apply(&mut self, event: Event) -> Option<Action> {
         let action = match event {
             Event::GameStarted => {
@@ -68,7 +73,14 @@ impl Lifecycle {
                     Some(Action::TuckIntoMenuBar)
                 }
             }
-            Event::GameEnded => None,
+            Event::GameEnded => {
+                if self.hidden_to_tray {
+                    self.hidden_to_tray = false;
+                    Some(Action::ShowLauncher)
+                } else {
+                    None
+                }
+            }
             Event::OpenLauncher => {
                 self.hidden_to_tray = false;
                 Some(Action::ShowLauncher)
@@ -85,8 +97,8 @@ static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
 
 /// Whether the launcher was tucked into the menu bar on purpose.
 ///
-/// While this is true no Dock click, app activation or finished game may restore the window:
-/// "Open CREBLOX" is the only way back. The app thread publishes it through [`Lifecycle`].
+/// While this is true no Dock click or app activation may restore the window; a finished
+/// game does, through [`Event::GameEnded`]. The app thread publishes it through [`Lifecycle`].
 pub fn hidden_to_tray() -> bool {
     HIDDEN_TO_TRAY.load(Ordering::Relaxed)
 }
