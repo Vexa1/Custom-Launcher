@@ -108,8 +108,14 @@ pub fn thumb_styled_with_video(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let r = CornerRadius::same(radius);
+        // The placeholder sits *under* whatever paints next; it is never an overlay on a
+        // loaded picture. `painted` records whether real pixels covered it this frame, so
+        // the hover tint cannot darken a card that is still loading, and a fling cannot
+        // flash a dim rectangle over every row it sweeps past.
+        let mut painted = false;
         ui.painter().rect_filled(rect, r, p.placeholder);
         if let Some(tex) = video_tex {
+            painted = true;
             egui::Image::new(tex)
                 .corner_radius(radius)
                 .paint_at(ui, rect);
@@ -144,6 +150,7 @@ pub fn thumb_styled_with_video(
                 match thumb_texture(ui.ctx(), u) {
                     // Downloaded, decoded and uploaded by our own worker pool.
                     Some(tex) => {
+                        painted = true;
                         egui::Image::new(&tex)
                             .corner_radius(radius)
                             .paint_at(ui, rect);
@@ -153,6 +160,7 @@ pub fn thumb_styled_with_video(
                     None if thumb_owned(ui.ctx(), u) => {}
                     // Not ours (a page that still uses the URL path): let egui load it.
                     None => {
+                        painted = true;
                         egui::Image::new(u.as_str())
                             .corner_radius(radius)
                             .paint_at(ui, rect);
@@ -188,7 +196,7 @@ pub fn thumb_styled_with_video(
                 egui::StrokeKind::Inside,
             );
         }
-        if resp.hovered() && video_tex.is_none() {
+        if resp.hovered() && video_tex.is_none() && painted && !fast_scrolling(ui) {
             ui.painter()
                 .rect_filled(rect, r, Color32::from_black_alpha(24));
         }
@@ -618,14 +626,8 @@ pub fn wide_grid_with_width(
     let row_h = cached_h.unwrap_or((w * 9.0 / 16.0).floor() + 52.0);
     let top_row = ui.cursor().top();
     let row_count = games.chunks(cols).count();
-    let visible = crate::chart_feed::visible_rows(
-        clip.top(),
-        clip.bottom(),
-        top_row,
-        row_h,
-        gap,
-        row_count,
-    );
+    let visible =
+        crate::chart_feed::visible_rows(clip.top(), clip.bottom(), top_row, row_h, gap, row_count);
     let mut measured = cached_h;
     for (idx, row) in games.chunks(cols).enumerate() {
         if idx > 0 {

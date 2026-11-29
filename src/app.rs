@@ -2051,28 +2051,39 @@ impl Creblox {
     }
 
     pub fn request_thumbs(&mut self, ids: Vec<u64>) {
+        use crate::thumb_pipeline::should_request;
         let now = Instant::now();
+        // A picture that failed to download is retried once its window has passed; a picture
+        // that is already in RAM is never asked for again.
         let retry_missing = Duration::from_secs(10);
-        // With automatic refresh off, a picture already on screen is never re-downloaded: only
-        // ids with no texture at all are requested, because drawing needs those.
-        let refresh_existing = crate::refresh_policy::thumb_refresh_age(self.settings.auto_refresh);
         let mut new = Vec::new();
         let mut queued = HashSet::new();
         for id in ids {
             if id == 0 || !queued.insert(id) {
                 continue;
             }
-            let have_both = self.wide.contains_key(&id) && self.icon.contains_key(&id);
-            let min_age = if have_both {
-                refresh_existing
-            } else {
-                retry_missing
-            };
-            let ready = self
-                .requested
+            // Strict load-once. A texture already in RAM - however old, and whichever lane
+            // it arrived from - is never re-resolved or re-downloaded by a list refresh, a
+            // tab change or a scroll back to its row. Only an id with no texture at all
+            // costs a request, and only one whose download is not already on its way.
+            let loaded = self
+                .wide
                 .get(&id)
-                .is_none_or(|t| t.elapsed() >= min_age);
-            if ready {
+                .is_some_and(|url| self.thumb_tex.contains_key(url))
+                || self
+                    .icon
+                    .get(&id)
+                    .is_some_and(|url| self.thumb_tex.contains_key(url));
+            let owned = self
+                .wide
+                .get(&id)
+                .is_some_and(|url| self.thumb_owned.contains(url))
+                || self
+                    .icon
+                    .get(&id)
+                    .is_some_and(|url| self.thumb_owned.contains(url));
+            if should_request(loaded, owned, self.requested.get(&id).copied(), retry_missing, now)
+            {
                 self.requested.insert(id, now);
                 new.push(id);
             }
@@ -2095,6 +2106,19 @@ impl Creblox {
                 self.thumb_queue.clear();
             }
             return;
+        }
+        // Every card still on screen counts as a use of its texture, so the byte-capped LRU
+        // evicts a row the user scrolled away from - never one they are looking at.
+        let mut used: Vec<String> = Vec::new();
+        for id in visible.iter().chain(lookahead.iter()) {
+            for url in [self.wide.get(id), self.icon.get(id)].into_iter().flatten() {
+                if self.thumb_tex.contains_key(url) {
+                    used.push(url.clone());
+                }
+            }
+        }
+        for url in used {
+            self.thumb_budget.touch_card(&url);
         }
         // Cards whose image is already resolved and held in RAM have nothing to ask for.
         let settled = |id: u64, app: &Self| {
@@ -2143,7 +2167,7 @@ impl Creblox {
             } else if self.thumb_passes.contains(&url) {
                 self.thumb_budget.insert_pass(&url);
             } else {
-                self.thumb_budget.insert_card(&url);
+                self.thumb_budget.insert_card(&url, bytes);
             }
             self.thumb_tex.insert(url.clone(), tex);
             self.thumb_bytes.insert(url.clone(), bytes);
@@ -2171,6 +2195,10 @@ impl Creblox {
             self.thumb_tex_dirty = true;
             self.thumb_owned_dirty = true;
         }
+        debug_assert!(
+            self.thumb_budget.card_bytes() <= crate::thumb_pipeline::CARD_TEXTURE_BYTES,
+            "the card texture lane stayed above its byte cap"
+        );
         if evicted_shown {
             self.request_shown_gallery_thumb();
         }
@@ -2239,13 +2267,21 @@ impl Creblox {
     fn enqueue_thumb_downloads(&mut self) {
         use crate::thumb_pipeline::{ICON_TARGET, WIDE_TARGET};
         let mut jobs: Vec<(String, [u32; 2])> = Vec::new();
+        // A texture that is already uploaded is never downloaded again, even if its "owned"
+        // bookkeeping was dropped somewhere: the picture on screen is what matters. A URL
+        // already being fetched is not started twice either.
+        let wanted = |url: &String, app: &Self| {
+            !url.is_empty()
+                && !app.thumb_tex.contains_key(url)
+                && !app.thumb_downloading.contains(url)
+        };
         for url in self.wide.values() {
-            if !url.is_empty() && self.thumb_owned.insert(url.clone()) {
+            if wanted(url, self) && self.thumb_owned.insert(url.clone()) {
                 jobs.push((url.clone(), WIDE_TARGET));
             }
         }
         for url in self.icon.values() {
-            if !url.is_empty() && self.thumb_owned.insert(url.clone()) {
+            if wanted(url, self) && self.thumb_owned.insert(url.clone()) {
                 jobs.push((url.clone(), ICON_TARGET));
             }
         }
@@ -2381,7 +2417,10 @@ impl Creblox {
             // Remembered before the texture exists: the upload pump needs to know which lane
             // a picture belongs to.
             self.thumb_gallery.insert(url.clone());
-            if self.thumb_owned.insert(url.clone()) {
+            if !self.thumb_tex.contains_key(url)
+                && !self.thumb_downloading.contains(url)
+                && self.thumb_owned.insert(url.clone())
+            {
                 urls.push(url.clone());
             }
         }
@@ -2431,7 +2470,10 @@ impl Creblox {
             }
             // Marked before the texture exists: the upload pump needs to know its lane.
             self.thumb_passes.insert(url.clone());
-            if self.thumb_owned.insert(url.clone()) {
+            if !self.thumb_tex.contains_key(&url)
+                && !self.thumb_downloading.contains(&url)
+                && self.thumb_owned.insert(url.clone())
+            {
                 jobs.push((url, crate::thumb_pipeline::PASS_TARGET));
             }
         }
@@ -2680,7 +2722,7 @@ impl Creblox {
                     }
                 }
                 Msg::Details(None) => {}
-                Msg::GameExtraLoaded(ex) => {
+                Msg::GameExtraLoaded(mut ex) => {
                     if !logged_in {
                         continue;
                     }
@@ -2688,6 +2730,12 @@ impl Creblox {
                     self.game_video_ids
                         .insert(ex.universe_id, ex.preview_video_id.clone());
                     let uid = ex.universe_id;
+                    // A revalidation answers with a new CDN signature for the same pictures.
+                    // Keep the URLs already uploaded: the hero then paints its current image
+                    // with no download and no placeholder frame in between.
+                    if let Some(shown) = self.game_extra.as_ref().filter(|e| e.universe_id == uid) {
+                        crate::thumb_pipeline::adopt_media(&mut ex.media, &shown.media);
+                    }
                     self.game_extra_cache
                         .insert(uid, ((*ex).clone(), Instant::now()));
                     if self.game_extra_cache.len() > 8 {
@@ -2801,14 +2849,11 @@ impl Creblox {
                     if matches!(&self.page, Page::Game(cur) if cur.universe_id == uid) {
                         self.game_passes_loading = false;
                         match r {
-                            Ok(passes) => {
+                            Ok(mut passes) => {
                                 // A revalidation that hands a pass a new picture keeps the
                                 // one the store is already showing until the replacement is
-                                // decoded and uploaded.
-                                let fresh: Vec<(u64, String)> = passes
-                                    .iter()
-                                    .map(|p| (p.id, p.thumb.clone()))
-                                    .collect();
+                                // decoded and uploaded; a rotated signature keeps the URL
+                                // whose texture is already uploaded, costing no download.
                                 let old: Vec<(u64, String)> = self
                                     .game_extra
                                     .as_ref()
@@ -2819,6 +2864,21 @@ impl Creblox {
                                             .collect()
                                     })
                                     .unwrap_or_default();
+                                for pass in &mut passes {
+                                    if let Some((_, previous)) =
+                                        old.iter().find(|(id, _)| *id == pass.id)
+                                    {
+                                        if crate::thumb_pipeline::same_image(
+                                            previous, &pass.thumb,
+                                        ) {
+                                            pass.thumb = previous.clone();
+                                        }
+                                    }
+                                }
+                                let fresh: Vec<(u64, String)> = passes
+                                    .iter()
+                                    .map(|p| (p.id, p.thumb.clone()))
+                                    .collect();
                                 let replaced = crate::thumb_alias::record_keyed(
                                     &mut self.thumb_aliases,
                                     &fresh,
@@ -3021,26 +3081,54 @@ impl Creblox {
                     }
                     let mut replaced = false;
                     for (uid, url) in wide {
-                        if let Some(old) = self.wide.get(&uid).cloned() {
-                            if old != url {
-                                self.ctx.forget_image(&old);
-                                // The card keeps the old texture until the new URL's own is
-                                // uploaded, then swaps in one frame.
-                                crate::thumb_alias::record(&mut self.thumb_aliases, &url, &old);
-                                replaced = true;
+                        let cached = self.wide.get(&uid).cloned();
+                        let loaded = cached
+                            .as_deref()
+                            .is_some_and(|old| self.thumb_tex.contains_key(old));
+                        match crate::thumb_pipeline::adopt_url(cached.as_deref(), &url, loaded) {
+                            // A rotated CDN signature is the same picture: keep the entry the
+                            // card already paints, with no request and no placeholder frame.
+                            crate::thumb_pipeline::AdoptUrl::Keep => {}
+                            crate::thumb_pipeline::AdoptUrl::Alias => {
+                                if let Some(old) = cached {
+                                    // The card keeps the old texture until the new URL's own
+                                    // is uploaded, then swaps in one frame.
+                                    crate::thumb_alias::record(
+                                        &mut self.thumb_aliases,
+                                        &url,
+                                        &old,
+                                    );
+                                    replaced = true;
+                                }
+                                self.wide.insert(uid, url);
+                            }
+                            crate::thumb_pipeline::AdoptUrl::Replace => {
+                                self.wide.insert(uid, url);
                             }
                         }
-                        self.wide.insert(uid, url);
                     }
                     for (uid, url) in icon {
-                        if let Some(old) = self.icon.get(&uid).cloned() {
-                            if old != url {
-                                self.ctx.forget_image(&old);
-                                crate::thumb_alias::record(&mut self.thumb_aliases, &url, &old);
-                                replaced = true;
+                        let cached = self.icon.get(&uid).cloned();
+                        let loaded = cached
+                            .as_deref()
+                            .is_some_and(|old| self.thumb_tex.contains_key(old));
+                        match crate::thumb_pipeline::adopt_url(cached.as_deref(), &url, loaded) {
+                            crate::thumb_pipeline::AdoptUrl::Keep => {}
+                            crate::thumb_pipeline::AdoptUrl::Alias => {
+                                if let Some(old) = cached {
+                                    crate::thumb_alias::record(
+                                        &mut self.thumb_aliases,
+                                        &url,
+                                        &old,
+                                    );
+                                    replaced = true;
+                                }
+                                self.icon.insert(uid, url);
+                            }
+                            crate::thumb_pipeline::AdoptUrl::Replace => {
+                                self.icon.insert(uid, url);
                             }
                         }
-                        self.icon.insert(uid, url);
                     }
                     if replaced {
                         // Before the frame draws, so the card paints its old image rather
@@ -3211,9 +3299,30 @@ impl Creblox {
                     self.social_loading.remove(&tab);
                     self.social_loading_more.remove(&tab);
                     match res {
-                        Ok((users, next_cursor)) => {
+                        Ok((mut users, next_cursor)) => {
                             self.social_errs.remove(&tab);
                             if tab == SocialTab::Friends {
+                                // A presence poll re-resolves every headshot and comes back
+                                // with a new signature for the same picture. Keeping the URL
+                                // already on screen is what stops every avatar in the strip
+                                // from dropping to a grey placeholder on each poll.
+                                let prev: HashMap<u64, String> = self
+                                    .friends
+                                    .iter()
+                                    .map(|u| (u.id, u.headshot.clone()))
+                                    .collect();
+                                for u in &mut users {
+                                    if let Some(old) = prev.get(&u.id) {
+                                        if old != &u.headshot
+                                            && !old.is_empty()
+                                            && crate::thumb_pipeline::same_image(
+                                                old, &u.headshot,
+                                            )
+                                        {
+                                            u.headshot = old.clone();
+                                        }
+                                    }
+                                }
                                 self.friends = users;
                                 self.friends_err = None;
                                 if let Some(prof) = &mut self.me {
@@ -3502,18 +3611,36 @@ impl Creblox {
                             }
                             if let Some(prof) = &mut self.me {
                                 if !avatar_url.is_empty() {
-                                    if !prof.avatar.is_empty() && prof.avatar != avatar_url {
+                                    let same = crate::thumb_pipeline::same_image(
+                                        &prof.avatar,
+                                        &avatar_url,
+                                    );
+                                    if !prof.avatar.is_empty()
+                                        && prof.avatar != avatar_url
+                                        && !same
+                                    {
                                         self.ctx.forget_image(&prof.avatar);
                                     }
-                                    prof.avatar = avatar_url;
+                                    // A rotated CDN signature is the same picture: keep the
+                                    // URL whose texture is already uploaded.
+                                    if !same {
+                                        prof.avatar = avatar_url;
+                                    }
                                 }
                                 if !headshot_url.is_empty() {
+                                    let same = crate::thumb_pipeline::same_image(
+                                        &prof.user.headshot,
+                                        &headshot_url,
+                                    );
                                     if !prof.user.headshot.is_empty()
                                         && prof.user.headshot != headshot_url
+                                        && !same
                                     {
                                         self.ctx.forget_image(&prof.user.headshot);
                                     }
-                                    prof.user.headshot = headshot_url;
+                                    if !same {
+                                        prof.user.headshot = headshot_url;
+                                    }
                                 }
                             }
                             if seq == self.avatar_seq {
@@ -3541,18 +3668,36 @@ impl Creblox {
                             let newest = self.avatar_sync.settle(revision, &state.wearing);
                             if let Some(prof) = &mut self.me {
                                 if !avatar_url.is_empty() {
-                                    if !prof.avatar.is_empty() && prof.avatar != avatar_url {
+                                    let same = crate::thumb_pipeline::same_image(
+                                        &prof.avatar,
+                                        &avatar_url,
+                                    );
+                                    if !prof.avatar.is_empty()
+                                        && prof.avatar != avatar_url
+                                        && !same
+                                    {
                                         self.ctx.forget_image(&prof.avatar);
                                     }
-                                    prof.avatar = avatar_url;
+                                    // A rotated CDN signature is the same picture: keep the
+                                    // URL whose texture is already uploaded.
+                                    if !same {
+                                        prof.avatar = avatar_url;
+                                    }
                                 }
                                 if !headshot_url.is_empty() {
+                                    let same = crate::thumb_pipeline::same_image(
+                                        &prof.user.headshot,
+                                        &headshot_url,
+                                    );
                                     if !prof.user.headshot.is_empty()
                                         && prof.user.headshot != headshot_url
+                                        && !same
                                     {
                                         self.ctx.forget_image(&prof.user.headshot);
                                     }
-                                    prof.user.headshot = headshot_url;
+                                    if !same {
+                                        prof.user.headshot = headshot_url;
+                                    }
                                 }
                             }
                             if newest {
@@ -3676,14 +3821,24 @@ impl Creblox {
                     self.auth_sync_started = None;
                     self.last_auth_sync = Some(Instant::now());
                     match r {
-                        Ok((profile, friends)) => {
+                        Ok((mut profile, mut friends)) => {
                             let profile_id = profile.user.id;
                             self.status.clear();
                             if let Some(prev) = &self.me {
                                 if prev.user.headshot != profile.user.headshot
                                     && !prev.user.headshot.is_empty()
                                 {
-                                    self.ctx.forget_image(&prev.user.headshot);
+                                    if crate::thumb_pipeline::same_image(
+                                        &prev.user.headshot,
+                                        &profile.user.headshot,
+                                    ) {
+                                        // The same avatar behind a rotated CDN signature:
+                                        // keep the URL whose texture is already uploaded,
+                                        // so the profile picture never blinks to grey.
+                                        profile.user.headshot = prev.user.headshot.clone();
+                                    } else {
+                                        self.ctx.forget_image(&prev.user.headshot);
+                                    }
                                 }
                             }
                             let prev_shots: HashMap<u64, String> = self
@@ -3691,10 +3846,16 @@ impl Creblox {
                                 .iter()
                                 .map(|u| (u.id, u.headshot.clone()))
                                 .collect();
-                            for f in &friends {
+                            for f in &mut friends {
                                 if let Some(old) = prev_shots.get(&f.id) {
                                     if old != &f.headshot && !old.is_empty() {
-                                        self.ctx.forget_image(old);
+                                        if crate::thumb_pipeline::same_image(old, &f.headshot) {
+                                            // Same picture, new signature: keep the loaded
+                                            // URL so the Friends strip stays bright.
+                                            f.headshot = old.clone();
+                                        } else {
+                                            self.ctx.forget_image(old);
+                                        }
                                     }
                                 }
                             }

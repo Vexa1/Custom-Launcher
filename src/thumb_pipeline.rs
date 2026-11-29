@@ -16,6 +16,7 @@
 //! Everything is in RAM. No path in this module can write to disk.
 
 use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Ids per `thumbnails.roblox.com` call. The endpoints accept 100 universe or asset ids and
 /// one call is one round trip, so a grid row of cards costs a fraction of a request.
@@ -33,9 +34,16 @@ pub const WORKERS: usize = 10;
 /// on their way.
 pub const LOOKAHEAD_ROWS: usize = 2;
 
-/// Decoded texture budget. A 256x144 RGBA image is ~147 KB, so this is ~28 MB of RAM, well
-/// inside the launcher's soft cap, and older cards simply reload if they come back.
-pub const TEXTURE_CAP: usize = 192;
+/// Decoded card texture budget, in bytes: 96 MB of uploaded card art.
+///
+/// This used to be a count (192 cards, ~28 MB). That was small enough that scrolling through
+/// two or three screens of Home and back evicted rows the user had just looked at, so every
+/// return trip re-downloaded their pictures through a grey placeholder. A byte cap is the
+/// honest unit for a GPU cache: a 256x144 RGBA card is ~147 KB, so 96 MB holds roughly 650
+/// cards - every row Home and Charts keep on screen, plus a long scroll behind them - while
+/// staying far inside the launcher's 192 MB total. Gallery and pass pictures have their own
+/// lanes and never count against it.
+pub const CARD_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 
 /// The size a card's wide thumbnail is decoded to. The grid card is ~220 px wide, so this
 /// covers a 2x display without holding the 384x216 download in memory.
@@ -81,6 +89,74 @@ pub fn decode_fits(width: u32, height: u32) -> bool {
     (width as u64).saturating_mul(height as u64) <= MAX_DECODE_PIXELS
 }
 
+/// Whether two image URLs point at the same picture, ignoring the CDN's signed query.
+///
+/// Roblox hands out a fresh `?t=...` signature every time a thumbnail is re-resolved, so a
+/// plain string comparison calls the same picture a new image and downloads it again. The
+/// path carries the content hash: it changes when the art changes, and only then.
+pub fn same_image(a: &str, b: &str) -> bool {
+    fn path(url: &str) -> &str {
+        let end = url.find(|c| c == '?' || c == '#').unwrap_or(url.len());
+        &url[..end]
+    }
+    path(a) == path(b)
+}
+
+/// What to do with a freshly resolved image URL for a card that may already have one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptUrl {
+    /// The same picture (or the same URL): keep the cached entry untouched.
+    Keep,
+    /// A genuinely new picture while the old texture is loaded: keep painting the old one
+    /// until the replacement is uploaded, then swap on one frame.
+    Alias,
+    /// Nothing is loaded for the old URL: just take the new one.
+    Replace,
+}
+
+/// Decides whether a re-resolved URL replaces, aliases or leaves a card's cached image.
+///
+/// A rotated signature is not a new picture, so it must not cost a request or a placeholder
+/// frame. `cached_loaded` says a texture for the cached URL is already in RAM.
+pub fn adopt_url(cached: Option<&str>, incoming: &str, cached_loaded: bool) -> AdoptUrl {
+    match cached {
+        None => AdoptUrl::Replace,
+        Some(old) if old == incoming || same_image(old, incoming) => AdoptUrl::Keep,
+        Some(_) if cached_loaded => AdoptUrl::Alias,
+        Some(_) => AdoptUrl::Replace,
+    }
+}
+
+/// Replaces each freshly resolved gallery URL with the one already on screen when only the
+/// CDN signature changed.
+///
+/// Without this a Game Details revalidation looks like a brand-new gallery on every visit:
+/// every picture is re-downloaded and the hero passes through a placeholder even though the
+/// same art is already uploaded.
+pub fn adopt_media(fresh: &mut [String], old: &[String]) {
+    for (fresh, old) in fresh.iter_mut().zip(old.iter()) {
+        if same_image(old, fresh) {
+            *fresh = old.clone();
+        }
+    }
+}
+
+/// Whether an id whose thumbnail was asked for before needs the network again.
+///
+/// Strict load-once: a texture that exists is never re-resolved, re-downloaded or reset,
+/// however often a list refreshes, a tab changes or a row scrolls back into view. `owned`
+/// covers a download already in flight or queued, and `last` is the retry clock for a
+/// picture that genuinely failed to arrive.
+pub fn should_request(
+    loaded: bool,
+    owned: bool,
+    last: Option<Instant>,
+    retry: Duration,
+    now: Instant,
+) -> bool {
+    !loaded && !owned && last.is_none_or(|at| now.saturating_duration_since(at) >= retry)
+}
+
 /// The two texture budgets share one map but never each other's evictions.
 ///
 /// Card thumbnails and Game Details gallery pictures are both `TextureHandle`s in
@@ -89,15 +165,45 @@ pub fn decode_fits(width: u32, height: u32) -> bool {
 /// are an order of magnitude bigger, so they get their own queue and their own, smaller budget.
 #[derive(Debug, Default, Clone)]
 pub struct TextureBudget {
-    cards: VecDeque<String>,
+    /// Card thumbnails, oldest use first, with their real uploaded byte size.
+    cards: VecDeque<(String, usize)>,
+    card_bytes: usize,
     passes: VecDeque<String>,
     gallery: VecDeque<String>,
 }
 
 impl TextureBudget {
-    /// Records an uploaded card thumbnail.
-    pub fn insert_card(&mut self, url: &str) {
-        Self::insert(&mut self.cards, url);
+    /// Records an uploaded card thumbnail and its uploaded size in bytes.
+    pub fn insert_card(&mut self, url: &str, bytes: usize) {
+        if let Some(pos) = self.cards.iter().position(|(seen, _)| seen == url) {
+            self.card_bytes = self.card_bytes.saturating_sub(self.cards[pos].1);
+            if let Some((url, _)) = self.cards.remove(pos) {
+                self.cards.push_back((url, bytes));
+            }
+            self.card_bytes = self.card_bytes.saturating_add(bytes);
+            return;
+        }
+        self.card_bytes = self.card_bytes.saturating_add(bytes);
+        self.cards.push_back((url.to_string(), bytes));
+    }
+
+    /// Marks a card thumbnail as just used, so it is the last one evicted.
+    ///
+    /// Cards on screen are touched every frame; a row that scrolled away stops being touched
+    /// and therefore falls to the front of the eviction queue.
+    pub fn touch_card(&mut self, url: &str) {
+        if let Some(pos) = self.cards.iter().position(|(seen, _)| seen == url) {
+            if pos + 1 != self.cards.len() {
+                if let Some(card) = self.cards.remove(pos) {
+                    self.cards.push_back(card);
+                }
+            }
+        }
+    }
+
+    /// Bytes of uploaded card thumbnails currently held.
+    pub fn card_bytes(&self) -> usize {
+        self.card_bytes
     }
 
     /// Records an uploaded Game Store pass picture.
@@ -119,19 +225,25 @@ impl TextureBudget {
 
     pub fn clear(&mut self) {
         self.cards.clear();
+        self.card_bytes = 0;
         self.passes.clear();
         self.gallery.clear();
     }
 
-    /// The URLs to drop now, oldest first: over-budget card thumbnails, then pass pictures,
-    /// then gallery pictures. A lane is only ever asked to give up its own entries, so opening
-    /// game pages and stores cannot push card thumbnails out of the cache.
+    /// The URLs to drop now, oldest use first: over-budget card thumbnails, then pass
+    /// pictures, then gallery pictures. A lane is only ever asked to give up its own entries,
+    /// so opening game pages and stores cannot push card thumbnails out of the cache.
+    ///
+    /// Cards are evicted only while their lane is strictly over [`CARD_TEXTURE_BYTES`], so a
+    /// cache that fits is never trimmed at all.
     pub fn evictions(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        while self.cards.len() > TEXTURE_CAP {
-            if let Some(old) = self.cards.pop_front() {
-                out.push(old);
-            }
+        while self.card_bytes > CARD_TEXTURE_BYTES {
+            let Some((old, bytes)) = self.cards.pop_front() else {
+                break;
+            };
+            self.card_bytes = self.card_bytes.saturating_sub(bytes);
+            out.push(old);
         }
         while self.passes.len() > PASS_TEXTURE_CAP {
             if let Some(old) = self.passes.pop_front() {

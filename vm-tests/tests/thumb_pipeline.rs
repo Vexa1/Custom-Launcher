@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use creblox_vm_tests::chart_feed::visible_rows;
 use creblox_vm_tests::thumb_pipeline::{
-    chunks, ThumbQueue, ICON_REQUEST, ICON_TARGET, LOOKAHEAD_ROWS, MAX_BATCH, TEXTURE_CAP,
-    UPLOADS_PER_FRAME, WIDE_REQUEST, WIDE_TARGET, WORKERS,
+    chunks, ThumbQueue, CARD_TEXTURE_BYTES, ICON_REQUEST, ICON_TARGET, LOOKAHEAD_ROWS,
+    MAX_BATCH, UPLOADS_PER_FRAME, WIDE_REQUEST, WIDE_TARGET, WORKERS,
 };
 
 // ---------------------------------------------------------------------------
@@ -163,7 +163,10 @@ fn a_few_textures_are_uploaded_per_frame() {
         "the spec asks for 6-8 uploads per frame"
     );
     assert!(WORKERS >= 8 && WORKERS <= 12, "8-12 download connections");
-    assert!(TEXTURE_CAP >= 64, "the RAM texture budget is worth caching");
+    assert!(
+        CARD_TEXTURE_BYTES >= 80 * 1024 * 1024 && CARD_TEXTURE_BYTES <= 110 * 1024 * 1024,
+        "the card texture lane gets 80-110 MB, inside the 192 MB total"
+    );
 }
 
 #[test]
