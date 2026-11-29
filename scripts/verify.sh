@@ -22,8 +22,42 @@ cd "$(dirname "$0")/.."
 if [[ -z "${CC_x86_64_apple_darwin:-}" && -x /tmp/cc-darwin ]]; then
     export CC_x86_64_apple_darwin=/tmp/cc-darwin
     export CFLAGS_x86_64_apple_darwin="-I/tmp/cc-include"
+    export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=/tmp/cc-darwin
     if [[ -x /tmp/zig-linux-x86_64-0.13.0/zig ]]; then
         export AR_x86_64_apple_darwin="/tmp/zig-linux-x86_64-0.13.0/zig ar"
+    fi
+fi
+
+# cc-rs hands the zig shim `--target=<rust triple>`, which zig's own target query cannot
+# parse ("unable to parse target query 'x86_64-pc-windows-gnu'"), so the Windows C parts
+# build through a shim that drops that flag and pins zig's mingw target instead. Created
+# here, once, so a fresh sandbox does not fail the Windows check on a shim detail.
+CC_WIN_SHIM=/tmp/creblox-cc-win
+if [[ -z "${CC_x86_64_pc_windows_gnu:-}" && -x /tmp/zig-linux-x86_64-0.13.0/zig && -x /tmp/cc-win ]]; then
+    if [[ ! -x "$CC_WIN_SHIM" ]]; then
+        cat > "$CC_WIN_SHIM" <<'SHIM' || true
+#!/usr/bin/env bash
+out=()
+for a in "$@"; do
+  case "$a" in
+    --target=*) ;;
+    *) out+=("$a") ;;
+  esac
+done
+exec /tmp/zig-linux-x86_64-0.13.0/zig cc -target x86_64-windows-gnu "${out[@]}"
+SHIM
+        chmod +x "$CC_WIN_SHIM" 2>/dev/null || true
+    fi
+    if [[ -x "$CC_WIN_SHIM" ]]; then
+        export CC_x86_64_pc_windows_gnu="$CC_WIN_SHIM"
+        export CXX_x86_64_pc_windows_gnu="$CC_WIN_SHIM"
+        export AR_x86_64_pc_windows_gnu="/tmp/zig-linux-x86_64-0.13.0/zig ar"
+    else
+        export CC_x86_64_pc_windows_gnu=/tmp/cc-win
+        export CXX_x86_64_pc_windows_gnu=/tmp/cc-win
+        if [[ -x /tmp/zig-linux-x86_64-0.13.0/zig ]]; then
+            export AR_x86_64_pc_windows_gnu="/tmp/zig-linux-x86_64-0.13.0/zig ar"
+        fi
     fi
 fi
 
@@ -70,15 +104,8 @@ fi
 echo "== creblox: every target compiles for the macOS release target"
 cargo check --locked --target x86_64-apple-darwin --all-targets
 
-# Same trick as above for Windows: the C parts of the Windows build (ring, mimalloc) need a
-# cross cc, and zig's mingw-w64 backend is one. On a Windows host these variables are unset,
-# the paths do not exist, and the native build is what counts.
-if [[ -z "${CC_x86_64_pc_windows_gnu:-}" && -x /tmp/cc-win ]]; then
-    export CC_x86_64_pc_windows_gnu=/tmp/cc-win
-    if [[ -x /tmp/zig-linux-x86_64-0.13.0/zig ]]; then
-        export AR_x86_64_pc_windows_gnu="/tmp/zig-linux-x86_64-0.13.0/zig ar"
-    fi
-fi
+# The Windows C cross cc (ring, mimalloc) is set up at the top of this script. On a Windows
+# host these variables are unset, the paths do not exist, and the native build is what counts.
 WINDOWS_STD="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-gnu"
 if [[ -d "$WINDOWS_STD" ]]; then
     echo "== creblox: compiles for the Windows x64 target (warnings denied)"
