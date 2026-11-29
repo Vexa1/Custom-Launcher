@@ -509,6 +509,25 @@ fn scan_roblox_processes() -> (Vec<RbxProc>, HashMap<u32, PathBuf>) {
     (players, crash_logs)
 }
 
+/// Cheap liveness check for a PID remembered by a watchdog.
+///
+/// `kill(pid, 0)` creates no process and allocates nothing; `EPERM` still means the process
+/// exists but belongs to someone else, which is enough to keep probing its window.
+#[cfg(unix)]
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The Windows overlay does not need the idle skip; keep the same API there.
+#[cfg(not(unix))]
+pub fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
 #[cfg(target_os = "macos")]
 pub fn terminate_roblox_process(pid: u32) -> bool {
     // SIGKILL (not SIGTERM): Roblox ignores / delays polite quit requests, which left its

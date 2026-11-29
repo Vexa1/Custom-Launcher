@@ -68,6 +68,31 @@ const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 #[cfg(target_os = "macos")]
 const CF_NUMBER_SINT32: i32 = 3;
 
+/// Owns a CoreFoundation `Copy`/`Create` return until it leaves scope.
+///
+/// `CGWindowListCopyWindowInfo` returns a +1 array; wrapping it here means every early
+/// return, `?`, or panic in the scan still calls `CFRelease` exactly once.
+#[cfg(target_os = "macos")]
+struct CfOwned(*const c_void);
+
+#[cfg(target_os = "macos")]
+impl CfOwned {
+    /// # Safety
+    /// `ptr` must be a +1 CoreFoundation object or null.
+    unsafe fn from_create(ptr: *const c_void) -> Option<Self> {
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
 /// Bounds (in points, origin top-left of the primary display) of the largest Roblox window.
 ///
 /// Every window is listed, not only the ones on the current Space: Roblox in fullscreen
@@ -76,15 +101,12 @@ const CF_NUMBER_SINT32: i32 = 3;
 /// right there. CREBLOX's own windows are skipped.
 #[cfg(target_os = "macos")]
 fn find_roblox_window() -> Option<CGRect> {
-    unsafe {
-        let list = CGWindowListCopyWindowInfo(EXCLUDE_DESKTOP_ELEMENTS, 0);
-        if list.is_null() {
-            return None;
-        }
+    crate::autorelease::autoreleasepool(|| unsafe {
+        let list = CfOwned::from_create(CGWindowListCopyWindowInfo(EXCLUDE_DESKTOP_ELEMENTS, 0))?;
         let mut best: Option<(CGRect, i32, f64)> = None;
-        let count = CFArrayGetCount(list);
+        let count = CFArrayGetCount(list.0);
         for i in 0..count {
-            let dict = CFArrayGetValueAtIndex(list, i);
+            let dict = CFArrayGetValueAtIndex(list.0, i);
             if dict.is_null() {
                 continue;
             }
@@ -145,9 +167,8 @@ fn find_roblox_window() -> Option<CGRect> {
                 best = Some((rect, layer, area));
             }
         }
-        CFRelease(list);
         best.map(|(rect, _, _)| rect)
-    }
+    })
 }
 
 /// Bounds of the main display, used when the Roblox window itself cannot be located.
@@ -789,7 +810,7 @@ fn set_accessory_policy() {
 /// e.g. `("roblox", 1234)`.
 #[cfg(target_os = "macos")]
 fn frontmost_application() -> Option<(String, i32)> {
-    unsafe {
+    crate::autorelease::autoreleasepool(|| unsafe {
         let class = objc_getClass(c"NSWorkspace".as_ptr());
         if class.is_null() {
             return None;
@@ -815,7 +836,7 @@ fn frontmost_application() -> Option<(String, i32)> {
             CStr::from_ptr(utf8).to_string_lossy().to_ascii_lowercase(),
             pid,
         ))
-    }
+    })
 }
 
 /// Shows or hides the overlay window without destroying it.
@@ -857,6 +878,34 @@ fn set_overlay_visible(visible: bool) {
     }
 }
 
+/// The real macOS/Windows probe used by the overlay's UI poll and state watcher.
+struct SystemProbe;
+
+impl crate::watchdog::Platform for SystemProbe {
+    type Front = (String, i32);
+    type Window = CGRect;
+
+    fn scan_processes(&mut self) -> Vec<u32> {
+        crate::roblox_process::enumerate_roblox_processes_cached()
+            .0
+            .iter()
+            .map(|process| process.pid)
+            .collect()
+    }
+
+    fn pid_alive(&mut self, pid: u32) -> bool {
+        crate::roblox_process::pid_alive(pid)
+    }
+
+    fn frontmost(&mut self) -> Option<Self::Front> {
+        frontmost_application()
+    }
+
+    fn roblox_window(&mut self) -> Option<Self::Window> {
+        find_roblox_window()
+    }
+}
+
 struct OverlayWindowApp {
     spec_path: PathBuf,
     panels: Vec<Panel>,
@@ -873,9 +922,9 @@ struct OverlayWindowApp {
     applied_bounds: Option<CGRect>,
     last_poll: Instant,
     last_tweak: Option<Instant>,
-    /// The frontmost app and the Roblox window rectangle. Both are OS lookups, so they are
-    /// refreshed on their own slower clock instead of on every poll.
-    last_lookup: Instant,
+    /// The frontmost app and the Roblox window rectangle. Both are OS lookups, so the
+    /// watchdog refreshes them only while Roblox is running, on their own slower clock.
+    watch: crate::watchdog::PollState,
     front: Option<(String, i32)>,
     roblox_window: Option<CGRect>,
     /// Size + modification time of the spec we last parsed.
@@ -894,9 +943,6 @@ struct OverlayWindowApp {
     started: Instant,
     /// True while the Roblox window could not be found and the display is used instead.
     using_fallback: bool,
-    /// Cached "is a game running at all" check, refreshed every 1.5 s.
-    last_proc_check: Instant,
-    roblox_running: bool,
     /// A Roblox player log contains a join banner right now. Checked here, in this process,
     /// so the HUD never depends on the launcher having parsed a place id.
     session_active: bool,
@@ -953,7 +999,7 @@ impl OverlayWindowApp {
             applied_bounds: None,
             last_poll: Instant::now() - Duration::from_secs(10),
             last_tweak: None,
-            last_lookup: Instant::now() - Duration::from_secs(10),
+            watch: crate::watchdog::PollState::new(),
             front: None,
             roblox_window: None,
             last_spec_stamp: None,
@@ -968,8 +1014,6 @@ impl OverlayWindowApp {
             image_tex: None,
             started: Instant::now(),
             using_fallback: false,
-            last_proc_check: Instant::now() - Duration::from_secs(10),
-            roblox_running: false,
             session_active: false,
             game_active: true,
             edit: false,
@@ -1205,39 +1249,32 @@ impl OverlayWindowApp {
         // Only draw while Roblox is the front app: switching to another window or Space
         // hides the overlay instead of leaving it floating for a few seconds.
         //
-        // These two are the expensive half of a poll: `frontmostApplication` goes through
-        // AppKit and `CGWindowListCopyWindowInfo` walks every window on the machine. The
-        // editor and a drag re-poll at frame rate, so asking about seven times a second
-        // (the 150 ms floor below) bought nothing - neither answer changes that fast. They
-        // now share a half-second clock, still twice the cadence of a visible HUD frame.
-        if self.last_lookup.elapsed() >= Duration::from_millis(500) {
-            self.last_lookup = Instant::now();
-            self.front = frontmost_application();
-            self.roblox_window = find_roblox_window();
-        }
-        let front = self.front.clone();
-        // Is a game running at all? This is what stops the overlay from appearing over the
-        // desktop when nothing was joined, and makes it vanish once the game closes.
-        // A freshly appeared Roblox window wakes this process before the 1.5 s scan timer is
-        // due; force the scan then so the new game is not held back by a stale "not running".
-        let window_seen = self.roblox_window.is_some();
-        if self.last_proc_check.elapsed() >= Duration::from_millis(1500)
-            || (window_seen && !self.roblox_running)
-        {
-            self.last_proc_check = Instant::now();
-            // Cached: the answer is one tick old at most, and a full scan here ran twice
-            // per poll (`session_banner_active` below scans too).
-            let (procs, _) = crate::roblox_process::enumerate_roblox_processes_cached();
-            self.roblox_running = !procs.is_empty();
+        // The expensive half is `frontmostApplication` (AppKit) and
+        // `CGWindowListCopyWindowInfo` (every window on the machine). The shared watchdog
+        // creates an autorelease pool for each tick, keeps them on a half-second clock, and
+        // skips both entirely while no Roblox process exists. A freshly appeared window
+        // forces one process rescan so a new game is not held back by a stale "not running".
+        let now = self.started.elapsed();
+        let previous_window = self.roblox_window.is_some();
+        let force_scan = previous_window && !self.watch.roblox_running;
+        let mut probe = SystemProbe;
+        let tick = crate::watchdog::poll(&mut self.watch, now, &mut probe, force_scan);
+        if tick.scanned {
             // Independent of the launcher: a join banner in the player log is a session.
             self.session_active = crate::roblox_process::session_banner_active();
         }
+        if tick.queried {
+            self.front = tick.front;
+            self.roblox_window = tick.window;
+        } else if !tick.active {
+            self.front = None;
+            self.roblox_window = None;
+        }
+        let front = self.front.clone();
         // A Roblox window that exists proves the game runs even when the process scan
         // misses it (helper names, sandboxing, permissions).
         let found = self.roblox_window;
-        if found.is_some() {
-            self.roblox_running = true;
-        }
+        let roblox_running = self.watch.roblox_running || found.is_some();
         let self_pid = std::process::id() as i32;
         let roblox_in_front = match &front {
             // Our own overlay window floats above the game and may briefly report itself
@@ -1246,7 +1283,7 @@ impl OverlayWindowApp {
             Some((name, _)) => name.contains("roblox"),
             // Reading the front app needs Screen Recording permission on macOS; without it
             // fall back to "a game is running" so the overlay still appears.
-            None => self.roblox_running,
+            None => roblox_running,
         };
         // Locate the game window: it decides both where the overlay sits and whether
         // we can trust our idea of what is on screen.
@@ -1260,7 +1297,7 @@ impl OverlayWindowApp {
         // Visible only while a game runs (not the Roblox menu), and only while it is the
         // front app - with a short grace period so it appears with the game instead of a
         // few seconds later.
-        let grace = self.roblox_running && self.started.elapsed() < Duration::from_secs(10);
+        let grace = roblox_running && self.started.elapsed() < Duration::from_secs(10);
         // Editing wins over every "should it show" rule: the user asked for it from the tray,
         // possibly with no game running at all.
         // Two independent signals, either of which is enough. `game_active` comes from the
@@ -1270,12 +1307,12 @@ impl OverlayWindowApp {
         let want = if self.edit {
             true
         } else {
-            (self.game_active || self.session_active) && self.roblox_running && (roblox_in_front || grace)
+            (self.game_active || self.session_active) && roblox_running && (roblox_in_front || grace)
         };
         if want != self.visible {
             let reason = format!(
                 "overlay: show={want} (edit={}, game_active={}, session={}, roblox={}, in_front={roblox_in_front}, grace={grace}, front={front:?})",
-                self.edit, self.game_active, self.session_active, self.roblox_running
+                self.edit, self.game_active, self.session_active, roblox_running
             );
             // The helper's stderr goes to overlay.log, but log.txt is the file people read
             // when the HUD does not appear - so the one line that explains the decision goes
@@ -2634,34 +2671,52 @@ fn spawn_state_watcher(ctx: egui::Context, spec_path: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("creblox-overlay-watch".to_string())
         .spawn(move || {
+            let started = Instant::now();
             let mut stamp = spec_stamp(&spec_path);
-            let mut running =
-                !crate::roblox_process::enumerate_roblox_processes_cached().0.is_empty();
-            let mut front = frontmost_application();
-            let mut window = find_roblox_window();
+            let mut running = false;
+            let mut front: Option<(String, i32)> = None;
+            let mut window: Option<CGRect> = None;
+            let mut state = crate::watchdog::PollState::new();
+            let mut probe = SystemProbe;
             loop {
                 std::thread::sleep(Duration::from_millis(1000));
-                let next_stamp = spec_stamp(&spec_path);
-                let next_running =
-                    !crate::roblox_process::enumerate_roblox_processes_cached().0.is_empty();
-                let next_front = frontmost_application();
-                let next_window = find_roblox_window();
-                // A vanished spec needs the poll's missing-file counter to keep running, so
-                // the helper can exit instead of lingering forever with no launcher.
-                if next_stamp.is_none() {
-                    ctx.request_repaint();
-                }
-                if next_stamp != stamp
-                    || next_running != running
-                    || next_front != front
-                    || next_window != window
-                {
-                    stamp = next_stamp;
-                    running = next_running;
-                    front = next_front;
-                    window = next_window;
-                    ctx.request_repaint();
-                }
+                // A background thread has no run-loop pool. Without this every second's
+                // NSRunningApplication/NSArray/NSString temporaries survived until exit.
+                crate::autorelease::autoreleasepool(|| {
+                    let next_stamp = spec_stamp(&spec_path);
+                    let tick = crate::watchdog::poll(
+                        &mut state,
+                        started.elapsed(),
+                        &mut probe,
+                        true,
+                    );
+                    let next_running = tick.active;
+                    let (next_front, next_window) = if tick.active {
+                        if tick.queried {
+                            (tick.front, tick.window)
+                        } else {
+                            (front.clone(), window)
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    // A vanished spec needs the poll's missing-file counter to keep running,
+                    // so the helper can exit instead of lingering forever with no launcher.
+                    if next_stamp.is_none() {
+                        ctx.request_repaint();
+                    }
+                    if next_stamp != stamp
+                        || next_running != running
+                        || next_front != front
+                        || next_window != window
+                    {
+                        stamp = next_stamp;
+                        running = next_running;
+                        front = next_front;
+                        window = next_window;
+                        ctx.request_repaint();
+                    }
+                });
             }
         });
 }

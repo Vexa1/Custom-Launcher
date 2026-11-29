@@ -1169,55 +1169,62 @@ pub fn start_reopen_watcher(tx: Sender<Msg>, ctx: egui::Context) {
                 // 400 ms keeps "left the game -> launcher back" under a second while the
                 // hidden window is doing nothing; the checks are two objc calls.
                 thread::sleep(Duration::from_millis(400));
-                // Either state means "the launcher is not on screen": an ordered-out window
-                // (the old hide) or a hidden app (the new one, whose window stays ordered in).
-                let no_window = !any_window_visible() || app_is_hidden();
-                if !no_window {
-                    idle_checks = 0;
-                    continue;
-                }
-                // Tucked into the menu bar on purpose: a finished game, a Dock click and
-                // an app activation are all explicitly not a request to reopen. The watcher
-                // exists for a window the *user* hid; a game tuck is undone only by
-                // "Open CREBLOX", which arrives through the app's own channel.
-                if tucked_in_menu_bar() {
-                    idle_checks = 0;
-                    continue;
-                }
-                // "No visible window" alone is not enough: hiding to the menu bar also
-                // leaves no window, and the app is inactive then, so requiring an active app
-                // means the user really did click the Dock icon or the app in Finder.
-                let dock_click = app_is_active();
-                if !dock_click {
-                    idle_checks = 0;
-                    continue;
-                }
-                idle_checks = idle_checks.saturating_add(1);
-                // Two consecutive checks (~0.8 s): activation lags behind a hide, and a
-                // single sample could snatch the window back the instant it was hidden.
-                if idle_checks < 2 {
-                    continue;
-                }
-                if last_restore.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-                    continue;
-                }
-                last_restore = Some(std::time::Instant::now());
-                // Nothing to restore anywhere: this process owns no window at all. Hand over
-                // to a fresh launcher from the bundle (the same thing `--companion` does
-                // when it finishes) instead of leaving a Dock dot that can never open.
-                if key_window_count() == 0 && started.elapsed() > Duration::from_secs(5) {
-                    crate::auth::log("dock: no window in this process - relaunching the launcher");
-                    dispatch_main(relaunch_app_bundle);
-                    thread::sleep(Duration::from_millis(800));
-                    std::process::exit(0);
-                }
-                crate::auth::log("dock: reopen requested while the app had no visible window");
-                // AppKit does the real work, on the main thread, right now. Sending the
-                // message alone was the bug: with no visible window eframe never ticks, so
-                // `request_repaint()` wakes nothing and the message waits forever.
-                dispatch_main(show_launcher_window);
-                let _ = tx.send(Msg::TrayAction(TrayEvent::ShowAndFocus));
-                ctx.request_repaint();
+                // This is a background thread: AppKit does not give it a run-loop pool, so
+                // every `isActive`/`windows`/`canBecomeKeyWindow` call would autorelease
+                // objects until the app exits. Drain them before the next sleep.
+                crate::autorelease::autoreleasepool(|| {
+                    // Either state means "the launcher is not on screen": an ordered-out window
+                    // (the old hide) or a hidden app (the new one, whose window stays ordered in).
+                    let no_window = !any_window_visible() || app_is_hidden();
+                    if !no_window {
+                        idle_checks = 0;
+                        return;
+                    }
+                    // Tucked into the menu bar on purpose: a finished game, a Dock click and
+                    // an app activation are all explicitly not a request to reopen. The watcher
+                    // exists for a window the *user* hid; a game tuck is undone only by
+                    // "Open CREBLOX", which arrives through the app's own channel.
+                    if tucked_in_menu_bar() {
+                        idle_checks = 0;
+                        return;
+                    }
+                    // "No visible window" alone is not enough: hiding to the menu bar also
+                    // leaves no window, and the app is inactive then, so requiring an active app
+                    // means the user really did click the Dock icon or the app in Finder.
+                    let dock_click = app_is_active();
+                    if !dock_click {
+                        idle_checks = 0;
+                        return;
+                    }
+                    idle_checks = idle_checks.saturating_add(1);
+                    // Two consecutive checks (~0.8 s): activation lags behind a hide, and a
+                    // single sample could snatch the window back the instant it was hidden.
+                    if idle_checks < 2 {
+                        return;
+                    }
+                    if last_restore.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                        return;
+                    }
+                    last_restore = Some(std::time::Instant::now());
+                    // Nothing to restore anywhere: this process owns no window at all. Hand over
+                    // to a fresh launcher from the bundle (the same thing `--companion` does
+                    // when it finishes) instead of leaving a Dock dot that can never open.
+                    if key_window_count() == 0 && started.elapsed() > Duration::from_secs(5) {
+                        crate::auth::log(
+                            "dock: no window in this process - relaunching the launcher",
+                        );
+                        dispatch_main(relaunch_app_bundle);
+                        thread::sleep(Duration::from_millis(800));
+                        std::process::exit(0);
+                    }
+                    crate::auth::log("dock: reopen requested while the app had no visible window");
+                    // AppKit does the real work, on the main thread, right now. Sending the
+                    // message alone was the bug: with no visible window eframe never ticks, so
+                    // `request_repaint()` wakes nothing and the message waits forever.
+                    dispatch_main(show_launcher_window);
+                    let _ = tx.send(Msg::TrayAction(TrayEvent::ShowAndFocus));
+                    ctx.request_repaint();
+                });
             }
         });
     if let Err(e) = spawned {

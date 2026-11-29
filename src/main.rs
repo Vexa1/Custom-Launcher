@@ -3,6 +3,7 @@
 
 mod api;
 mod app;
+mod autorelease;
 mod auto_update;
 mod auth;
 mod avatar_anim;
@@ -57,6 +58,7 @@ mod ui;
 mod window_lifecycle;
 mod updater;
 mod video_preview;
+mod watchdog;
 
 #[cfg(windows)]
 mod zip_update;

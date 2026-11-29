@@ -78,6 +78,12 @@ pub mod update_card;
 #[path = "../../src/overlay_spec.rs"]
 pub mod overlay_spec;
 
+#[path = "../../src/autorelease.rs"]
+pub mod autorelease;
+
+#[path = "../../src/watchdog.rs"]
+pub mod watchdog;
+
 #[path = "../../src/settings.rs"]
 pub mod settings;
 

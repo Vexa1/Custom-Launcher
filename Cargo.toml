@@ -1,6 +1,6 @@
 [package]
 name = "creblox"
-version = "0.5.85"
+version = "0.5.86"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "CREBLOX — a fast native Roblox launcher with an in-game HUD overlay for macOS"
@@ -76,6 +76,9 @@ libc = "0.2"
 aes-gcm = "0.10"
 getrandom = "0.2"
 tray-icon = "0.26"
+# Explicit autorelease pools for the overlay/tray watchdog threads. objc2 is already in the
+# tree through winit/tray-icon; this only makes the existing runtime symbols directly usable.
+objc2 = "0.6"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"
