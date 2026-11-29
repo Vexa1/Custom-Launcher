@@ -182,11 +182,9 @@ impl Creblox {
                         kind_color.b(),
                         170,
                     );
-                    let card_fill = if self.settings.dark {
-                        Color32::from_rgba_unmultiplied(18, 22, 30, 248)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 250)
-                    };
+                    // The card is a raised surface, not a hard-coded near-black: it follows
+                    // whichever of the six themes is active, like every other component.
+                    let card_fill = crate::theme::tokens(ui).card;
 
                     let frame_resp = egui::Frame::new()
                         .fill(card_fill)

@@ -1065,7 +1065,7 @@ fn hex_points(center: egui::Pos2, radius: f32) -> Vec<egui::Pos2> {
     pts
 }
 
-pub use crate::ui::controls::{segmented, toggle_switch};
+pub use crate::ui::controls::{segmented, segmented_click, toggle_switch};
 
 /// The real Robux mark: a solid gold hexagon, a white inset gap, a gold inner plate and a
 /// white square punched out of the middle.

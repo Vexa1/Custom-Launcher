@@ -931,6 +931,25 @@ impl Creblox {
         self.ctx.request_repaint();
     }
 
+    /// A short, non-blocking confirmation for something the user just did.
+    ///
+    /// It uses the same top-centre toast host as background alerts: no focus change, no
+    /// dimmed page, auto-dismiss, the countdown pauses on hover and the card can be closed
+    /// early. Silent mode still suppresses the popup, where the status line remains.
+    pub fn toast(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.push_toast(
+            NotificationSource::Creblox,
+            ToastKind::Success,
+            title,
+            body,
+            None,
+            None,
+            None,
+            4.2,
+            true,
+        );
+    }
+
     pub fn check_updates(&mut self, manual: bool) {
         let player = self.player_path.clone();
         if manual {
@@ -7002,8 +7021,8 @@ impl eframe::App for Creblox {
                                         crate::ui::icons::Icon::Search,
                                         p.muted,
                                     );
-                                    // Frame padding + magnifier + shortcut + two 9 px gaps.
-                                    let edit_w = (search_w - 86.0).max(80.0);
+                                    // Frame padding + magnifier + shortcut chip + gaps.
+                                    let edit_w = (search_w - 98.0).max(80.0);
                                     // Fixed height + centred row: the placeholder used to sit
                                     // a pixel or two low next to the magnifier.
                                     let r = ui.add_sized(
@@ -7032,16 +7051,27 @@ impl eframe::App for Creblox {
                                     {
                                         self.search.clear();
                                     }
-                                    ui.label(
-                                        RichText::new(if cfg!(target_os = "macos") {
-                                            "\u{2318}K"
-                                        } else {
-                                            "Ctrl K"
-                                        })
-                                        .font(crate::theme::font_tabular(10.5))
-                                        .color(p.muted),
-                                    )
-                                    .on_hover_text("Open the command palette");
+                                    // A padded keycap instead of a bare 10.5 px glyph run:
+                                    // the shortcut reads at a glance without looking squeezed
+                                    // against the search field.
+                                    let keycap = egui::Frame::new()
+                                        .fill(p.surface_bg)
+                                        .stroke(egui::Stroke::new(1.0, p.border))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(if cfg!(target_os = "macos") {
+                                                    "\u{2318}K"
+                                                } else {
+                                                    "Ctrl K"
+                                                })
+                                                .font(crate::theme::font_tabular(11.0))
+                                                .strong()
+                                                .color(p.muted),
+                                            );
+                                        });
+                                    let _ = keycap.response.on_hover_text("Open the command palette");
                                 });
                             });
                         ui.add_space(8.0);

@@ -119,17 +119,31 @@ fn topbar(ui: &mut egui::Ui, probe: &mut Probe) {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    probe.label(
-                                        ui,
-                                        "topbar.shortcut",
-                                        if cfg!(target_os = "macos") {
-                                            "Cmd K"
-                                        } else {
-                                            "Ctrl K"
-                                        },
-                                        mono(10.0),
-                                        muted(),
-                                        elevated(),
+                                    // The shipping top bar wraps the shortcut in a padded
+                                    // keycap; match it so the capture checks the real size.
+                                    let keycap = egui::Frame::new()
+                                        .fill(card())
+                                        .stroke(Stroke::new(1.0, border()))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            probe.label(
+                                                ui,
+                                                "topbar.shortcut",
+                                                if cfg!(target_os = "macos") {
+                                                    "\u{2318}K"
+                                                } else {
+                                                    "Ctrl K"
+                                                },
+                                                bold(11.0),
+                                                muted(),
+                                                card(),
+                                            );
+                                        });
+                                    probe.widget(
+                                        "topbar.shortcut.keycap",
+                                        keycap.response.rect,
+                                        false,
                                     );
                                 },
                             );
@@ -1532,16 +1546,16 @@ pub fn notifications(ui: &mut egui::Ui, probe: &mut Probe) {
 // Settings
 // ---------------------------------------------------------------------------
 
-const SETTINGS_TABS: [&str; 9] = [
-    "Accounts",
-    "Appearance",
-    "Performance",
-    "Overlay",
-    "FastFlags",
-    "Tray",
-    "Discord",
-    "Updates",
-    "Logs",
+const SETTINGS_TABS: [(&str, Icon); 9] = [
+    ("Accounts", Icon::Users),
+    ("Appearance", Icon::Star),
+    ("Performance", Icon::Charts),
+    ("Overlay", Icon::Play),
+    ("FastFlags", Icon::Sliders),
+    ("Tray", Icon::Notifications),
+    ("Discord", Icon::Party),
+    ("Updates", Icon::Download),
+    ("Logs", Icon::Terminal),
 ];
 
 fn settings_shell(
@@ -1555,9 +1569,11 @@ fn settings_shell(
     shell(ui, probe, "Settings", |ui, probe| {
     title(ui, probe, "settings.title", "Settings");
     ui.add_space(10.0);
-    let content_width = (ui.available_width() - 154.0 - 16.0).max(300.0);
+    // 170 px fixed rail: the longest label ("Performance") plus icon fits without wrapping,
+    // and the content column keeps its 360 px minimum at the 900 px window floor.
+    let content_width = (ui.available_width() - 170.0 - 16.0).max(300.0);
     ui.horizontal_top(|ui| {
-        let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(154.0, 370.0), Sense::hover());
+        let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 370.0), Sense::hover());
         ui.painter().rect(
             tabs_rect,
             CornerRadius::same(12),
@@ -1570,7 +1586,7 @@ fn settings_shell(
                 .max_rect(tabs_rect.shrink2(Vec2::new(8.0, 10.0)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        for (i, tab) in SETTINGS_TABS.iter().enumerate() {
+        for (i, (tab, icon)) in SETTINGS_TABS.iter().enumerate() {
             let active_tab = i == active;
             let (rect, resp) =
                 child.allocate_exact_size(Vec2::new(child.available_width(), 31.0), Sense::click());
@@ -1591,15 +1607,24 @@ fn settings_shell(
                     .painter()
                     .rect_filled(rect, CornerRadius::same(8), elevated());
             }
+            paint_icon(
+                child.painter(),
+                Rect::from_center_size(
+                    Pos2::new(rect.left() + 16.0, rect.center().y),
+                    Vec2::splat(15.0),
+                ),
+                *icon,
+                if active_tab { accent() } else { muted() },
+            );
             child.painter().text(
-                Pos2::new(rect.left() + 12.0, rect.center().y),
+                Pos2::new(rect.left() + 35.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 *tab,
                 font(12.0),
                 if active_tab { text() } else { muted() },
             );
             probe.widget(format!("settings.tab.{i}"), rect, true);
-            child.add_space(3.0);
+            child.add_space(4.0);
         }
         // Give the content an explicit rectangle that starts at the tab rail's right edge.
         // A plain `vertical` here inherits the whole page's width and pushes cards past the
@@ -2206,22 +2231,17 @@ pub fn settings_overlay(ui: &mut egui::Ui, probe: &mut Probe) {
 pub fn settings_fastflags(ui: &mut egui::Ui, probe: &mut Probe) {
     settings_shell(ui, probe, 4, |ui, probe| {
         settings_card(ui, probe, "settings.fastflags.card", "FastFlags", |ui, probe| {
-            // Wrapped, not a fixed row plus a right-aligned cluster: at 900 px the presets
-            // and the Add/Import/Export actions would otherwise overlap.
+            // The three presets are one segmented control in the shipping page; mirror that
+            // here so the captures show the same control at every window size.
+            segmented_visual(
+                ui,
+                &["Max FPS", "Quality", "Reset"],
+                0,
+                ui.available_width().min(300.0),
+            );
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
-                for (i, option) in ["Max FPS", "Quality", "Reset"].iter().enumerate() {
-                    let active = i == 0;
-                    probe.button(
-                        ui,
-                        format!("settings.fastflags.preset.{i}"),
-                        option,
-                        Vec2::new(92.0, 28.0),
-                        if active { accent() } else { elevated() },
-                        if active { on_accent() } else { text() },
-                    );
-                }
-                ui.add_space(8.0);
                 pill_button(ui, probe, "settings.fastflags.add", "+ Add", true);
                 pill_button(ui, probe, "settings.fastflags.import", "Import", false);
                 pill_button(ui, probe, "settings.fastflags.export", "Export JSON", false);

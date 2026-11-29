@@ -252,6 +252,29 @@ fn arrow_keys_move_the_segmented_selection_and_stop_at_the_ends() {
 }
 
 #[test]
+fn segmented_click_reports_the_segment_the_arrow_key_activated() {
+    let mut ctx = egui::Context::default();
+    let mut selected = 0usize;
+    let (_, _) = frame(&mut ctx, Vec::new(), |ui| {
+        ui.add_enabled_ui(true, |ui| {
+            let id = ui.make_persistent_id(("corner", 0));
+            ui.memory_mut(|m| m.request_focus(id));
+            controls::segmented_click(ui, "corner", &OPTIONS, &mut selected);
+        });
+    });
+    let (activated, _) = frame(&mut ctx, vec![key(Key::ArrowRight)], |ui| {
+        ui.add_enabled_ui(true, |ui| {
+            let id = ui.make_persistent_id(("corner", 0));
+            ui.memory_mut(|m| m.request_focus(id));
+            controls::segmented_click(ui, "corner", &OPTIONS, &mut selected)
+        })
+        .inner
+    });
+    assert_eq!(activated, Some(1));
+    assert_eq!(selected, 1);
+}
+
+#[test]
 fn a_disabled_segmented_control_ignores_the_arrow_keys() {
     let mut ctx = egui::Context::default();
     let mut selected = 1usize;

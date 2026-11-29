@@ -13,6 +13,7 @@ use crate::theme::{
 };
 use crate::tray::set_startup;
 use crate::types::{Action, BgMode, Settings, TextColorMode};
+use crate::ui::icons::{paint as paint_icon, Icon};
 use crate::ui::page_login::draw_login_marquee;
 use crate::ui::update_card;
 use crate::ui::widgets::*;
@@ -31,6 +32,19 @@ pub const SETTINGS_SECTIONS: [&str; 9] = [
     "Discord",
     "Updates",
     "Logs",
+];
+
+/// One 1.5 px painter icon per rail row, in `SETTINGS_SECTIONS` order.
+const SETTINGS_ICONS: [Icon; 9] = [
+    Icon::Users,
+    Icon::Star,
+    Icon::Charts,
+    Icon::Play,
+    Icon::Sliders,
+    Icon::Notifications,
+    Icon::Party,
+    Icon::Download,
+    Icon::Terminal,
 ];
 
 /// Bytes as a short human string for the cache readout: `912 B`, `41.2 KB`, `17.3 MB`.
@@ -119,47 +133,67 @@ impl Creblox {
 
         let mut section = (self.settings_section as usize).min(SETTINGS_SECTIONS.len() - 1);
         let available = ui.available_width();
-        let rail_width = if available < 820.0 { 126.0 } else { 142.0 };
+        // A fixed rail width keeps every category on one line. 170 px fits the longest
+        // label ("Performance") plus its icon with room to spare, and the content column
+        // still holds its 360 px minimum at the 900 px window floor.
+        let rail_width = 170.0;
         let content_width = (available - rail_width - 16.0).clamp(360.0, 980.0);
 
         ui.horizontal_top(|ui| {
             // Left category rail: the page tree stays put while the cards on the right swap.
             card_frame(ui, 8).show(ui, |ui| {
-                ui.set_width(rail_width - 16.0);
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for (i, label) in SETTINGS_SECTIONS.iter().enumerate() {
-                    let active = section == i;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 31.0),
-                        Sense::click(),
-                    );
-                    if active {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(8), p.selected_bg);
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 2.0, rect.center().y - 8.0),
-                                egui::pos2(rect.left() + 4.0, rect.center().y + 8.0),
-                            ),
-                            CornerRadius::same(2),
-                            accent_color(ui),
+                // `card_frame` inherits its parent's layout, and this rail sits inside a
+                // horizontal page row. Without this explicit top-down child every category
+                // is allocated side by side, which crushed all nine into one line.
+                ui.vertical(|ui| {
+                    ui.set_width(rail_width - 16.0);
+                    ui.set_min_width(rail_width - 16.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (i, label) in SETTINGS_SECTIONS.iter().enumerate() {
+                        let active = section == i;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 31.0),
+                            Sense::click(),
                         );
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(8), p.hover_bg);
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if active {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(8), p.selected_bg);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(rect.left() + 2.0, rect.center().y - 8.0),
+                                    egui::pos2(rect.left() + 4.0, rect.center().y + 8.0),
+                                ),
+                                CornerRadius::same(2),
+                                accent_color(ui),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(8), p.hover_bg);
+                        }
+                        let icon_color = if active { accent_color(ui) } else { p.muted };
+                        paint_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 16.0, rect.center().y),
+                                egui::vec2(15.0, 15.0),
+                            ),
+                            SETTINGS_ICONS[i],
+                            icon_color,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 35.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *label,
+                            egui::FontId::proportional(12.0),
+                            if active { p.text } else { p.muted },
+                        );
+                        if resp.clicked() {
+                            section = i;
+                            self.scroll_to_top = true;
+                        }
                     }
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 12.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        *label,
-                        egui::FontId::proportional(12.0),
-                        if active { p.text } else { p.muted },
-                    );
-                    if resp.clicked() {
-                        section = i;
-                        self.scroll_to_top = true;
-                    }
-                }
+                });
             });
             ui.add_space(16.0);
 
@@ -231,13 +265,60 @@ impl Creblox {
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let _ = thumb_styled(
-                                        ui,
-                                        Some(&acc.headshot),
-                                        egui::vec2(28.0, 28.0),
-                                        14,
-                                        true,
-                                    );
+                                    // The headshot is a downloaded texture, so a fresh
+                                    // account (or one whose image is still in flight) used
+                                    // to show a blank black disc. Fall back to a coloured
+                                    // initial badge until the real picture is available.
+                                    let headshot = acc.headshot.trim();
+                                    if !headshot.is_empty()
+                                        && thumb_texture(ui.ctx(), headshot).is_some()
+                                    {
+                                        let _ = thumb_styled(
+                                            ui,
+                                            Some(&acc.headshot),
+                                            egui::vec2(28.0, 28.0),
+                                            14,
+                                            true,
+                                        );
+                                    } else {
+                                        let (avatar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(28.0, 28.0),
+                                            Sense::hover(),
+                                        );
+                                        let badge = if is_active {
+                                            accent_color(ui)
+                                        } else {
+                                            crate::theme::BLUE
+                                        };
+                                        ui.painter().circle_filled(
+                                            avatar_rect.center(),
+                                            14.0,
+                                            badge.gamma_multiply(0.22),
+                                        );
+                                        ui.painter().circle_stroke(
+                                            avatar_rect.center(),
+                                            13.5,
+                                            egui::Stroke::new(1.0, badge.gamma_multiply(0.65)),
+                                        );
+                                        let initial = acc
+                                            .display
+                                            .trim()
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_uppercase()
+                                            .to_string();
+                                        ui.painter().text(
+                                            avatar_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            initial,
+                                            egui::FontId::new(
+                                                12.0,
+                                                egui::FontFamily::Name("Bold".into()),
+                                            ),
+                                            p.text,
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1566,27 +1647,51 @@ impl Creblox {
             let mut changed = false;
             let mut removed_keys: Vec<String> = Vec::new();
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("FastFlags").size(17.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Reset").clicked() {
+            ui.label(RichText::new("FastFlags").size(17.0).strong());
+            ui.add_space(8.0);
+            ui.label(RichText::new("Preset").size(12.0).color(p.muted));
+            ui.add_space(4.0);
+            // The three presets share the one segmented control instead of three loose
+            // buttons, so the active preset is visible at a glance. `segmented_click` also
+            // reports a click on the segment that is already selected: Reset must still
+            // clear a hand-edited config, which reads as the Reset state.
+            let mut preset = self.fastflags.preset_index();
+            let mut preset_note: Option<(&'static str, &'static str)> = None;
+            if let Some(chosen) = segmented_click(
+                ui,
+                "fastflags_preset",
+                &["Max FPS", "Quality", "Reset"],
+                &mut preset,
+            ) {
+                match chosen {
+                    0 => {
+                        self.fastflags.apply_competitive_preset();
+                        preset_note = Some((
+                            "Max FPS preset applied",
+                            "Competitive renderer, Voxel lighting and shadows off.",
+                        ));
+                    }
+                    1 => {
+                        self.fastflags.apply_quality_preset();
+                        preset_note = Some((
+                            "Quality preset applied",
+                            "Automatic renderer and Future lighting, full quality.",
+                        ));
+                    }
+                    _ => {
                         for k in self.fastflags.custom_flags.keys() {
                             removed_keys.push(k.clone());
                         }
                         self.fastflags.reset_all();
-                        changed = true;
+                        preset_note = Some((
+                            "FastFlags reset",
+                            "Every built-in and custom FastFlag was cleared.",
+                        ));
                     }
-                    if ui.button("Quality").clicked() {
-                        self.fastflags.apply_quality_preset();
-                        changed = true;
-                    }
-                    if ui.button("Max FPS").clicked() {
-                        self.fastflags.apply_competitive_preset();
-                        changed = true;
-                    }
-                });
-            });
-            ui.add_space(8.0);
+                }
+                changed = true;
+            }
+            ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.label("Renderer:");
@@ -1857,6 +1962,9 @@ impl Creblox {
                         Ok(()) => {
                             self.ff_err = None;
                             self.status = "FastFlags updated.".to_string();
+                            if let Some((title, body)) = preset_note {
+                                self.toast(title, body);
+                            }
                         }
                         Err(e) => {
                             self.ff_err = Some(e);

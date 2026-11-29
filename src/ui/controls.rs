@@ -169,8 +169,31 @@ pub fn segmented(
     options: &[&str],
     selected: &mut usize,
 ) -> bool {
+    let before = *selected;
+    let _ = segmented_impl(ui, id_salt, options, selected);
+    *selected != before
+}
+
+/// The same segmented control, reporting the segment the pointer or keyboard activated,
+/// including one that was already selected. Callers that run an action per segment (rather
+/// than just moving a selection) use this; `None` means nothing was activated.
+pub fn segmented_click(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    options: &[&str],
+    selected: &mut usize,
+) -> Option<usize> {
+    segmented_impl(ui, id_salt, options, selected)
+}
+
+fn segmented_impl(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    options: &[&str],
+    selected: &mut usize,
+) -> Option<usize> {
     if options.is_empty() {
-        return false;
+        return None;
     }
     let enabled = ui.is_enabled();
     let p = pal(ui);
@@ -190,7 +213,7 @@ pub fn segmented(
         egui::StrokeKind::Inside,
     );
     let seg_w = width / options.len() as f32;
-    let mut changed = false;
+    let mut activated: Option<usize> = None;
     for (i, option) in options.iter().enumerate() {
         let seg = egui::Rect::from_min_size(
             egui::pos2(rect.left() + seg_w * i as f32, rect.top()),
@@ -212,9 +235,11 @@ pub fn segmented(
         );
         ui.painter()
             .galley(seg.center() - galley.size() * 0.5, galley, color);
-        if enabled && response.clicked() && !active {
-            *selected = i;
-            changed = true;
+        if enabled && response.clicked() {
+            activated = Some(i);
+            if !active {
+                *selected = i;
+            }
         }
         // Left/Right move the selection while a segment has focus, the same way a native
         // segmented control behaves. Clamped, so the ends do not wrap past the options.
@@ -233,7 +258,7 @@ pub fn segmented(
                 let next = (*selected as i32 + step).clamp(0, last) as usize;
                 if next != *selected {
                     *selected = next;
-                    changed = true;
+                    activated = Some(next);
                 }
             }
         }
@@ -246,5 +271,5 @@ pub fn segmented(
             );
         }
     }
-    changed
+    activated
 }

@@ -172,6 +172,33 @@ impl FastFlagsConfig {
     pub fn reset_all(&mut self) {
         *self = Self::default();
     }
+
+    /// Which built-in preset the current values represent: `0` Max FPS (competitive),
+    /// `1` Quality, `2` Reset/custom. Only the fields a preset owns are compared, so a
+    /// custom flag or an unrelated toggle does not hide the preset that is in effect.
+    pub fn preset_index(&self) -> usize {
+        let mut competitive = Self::default();
+        competitive.apply_competitive_preset();
+        let mut quality = Self::default();
+        quality.apply_quality_preset();
+        if self.same_preset_fields(&competitive) {
+            0
+        } else if self.same_preset_fields(&quality) {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn same_preset_fields(&self, other: &Self) -> bool {
+        self.renderer == other.renderer
+            && self.lighting == other.lighting
+            && self.disable_shadows == other.disable_shadows
+            && self.low_quality_textures == other.low_quality_textures
+            && self.disable_post_fx == other.disable_post_fx
+            && self.disable_grass == other.disable_grass
+            && self.disable_telemetry == other.disable_telemetry
+    }
 }
 
 pub fn load_fastflags() -> FastFlagsConfig {
@@ -606,6 +633,25 @@ mod tests {
             Some(&Value::Bool(true))
         );
         assert_eq!(out.get("FFlagCustomFlag"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn preset_index_matches_the_preset_in_effect() {
+        let mut cfg = FastFlagsConfig::default();
+        assert_eq!(cfg.preset_index(), 2, "a default config is the Reset state");
+        cfg.apply_quality_preset();
+        assert_eq!(cfg.preset_index(), 1);
+        cfg.apply_competitive_preset();
+        assert_eq!(cfg.preset_index(), 0);
+        cfg.disable_shadows = false;
+        assert_eq!(cfg.preset_index(), 2, "an edited preset is custom again");
+
+        // Fields a preset does not own must not hide the preset that is in effect.
+        cfg.apply_quality_preset();
+        cfg.show_fps = true;
+        cfg.custom_flags
+            .insert("FFlagCustom".to_string(), Value::Bool(true));
+        assert_eq!(cfg.preset_index(), 1);
     }
 
     #[test]
