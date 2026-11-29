@@ -244,20 +244,21 @@ for a in d['assets']:
     print(a['size'], a['name'], a['browser_download_url'])
 print('assets:', len(d['assets']))"
 
-# 5. the asset list: no Windows asset while Windows is paused; the macOS prebuilt may be here
+# 5. the asset list: the macOS prebuilt may be here, Windows must not be. The source fallback
+#    is the update overlay even though GitHub lists -full.zip first.
 curl -s https://api.github.com/repos/Vexa1/Custom-Launcher/releases/latest \
   | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 for a in d['assets']:
     print(a['size'], a['name'], a.get('digest'))
-for plat in ('macos','windows'):
-    pick = next((a['name'] for a in d['assets']
-                 if a['name'].lower().endswith('.zip')
-                 and ('windows' in a['name'].lower() if plat == 'windows'
-                      else 'windows' not in a['name'].lower()
-                      and ('creblox' in a['name'].lower() or 'macos' in a['name'].lower()))), None)
-    print(plat, '->', pick)"
+mac=[a['name'] for a in d['assets']
+     if a['name'].lower().endswith('.zip') and 'windows' not in a['name'].lower()
+     and 'creblox' in a['name'].lower()]
+print('macOS prebuilt:', next((n for n in mac if 'macos' in n.lower() and 'x64' in n.lower()), None))
+print('macOS source fallback:', next((n for n in mac if 'update' in n.lower() and 'full' not in n.lower()), None))
+print('windows:', next((a['name'] for a in d['assets']
+                        if 'windows' in a['name'].lower() and a['name'].lower().endswith('.zip')), None))"
 ```
 
 When the prebuilt job has finished, `macOS prebuilt (release asset):` is the last line of the
@@ -267,10 +268,12 @@ is the complete fallback path. The Windows pick must stay `None`.
 
 The third check must show `...-update.zip` first and the hash printed for *that* file. Its
 pattern matches a Markdown link as well as a bare URL, exactly as the updater does (`find("https://")`
-inside each whitespace token). The fifth must print `None` for both platforms while Windows is
-paused: there are no assets, so the updater falls back to the notes link the third check verified,
-and a Windows build finds no Windows zip there and reports no update instead of installing the
-macOS one. Do not look for, download or verify a Windows asset - there is none to check.
+inside each whitespace token). The fifth must show the prebuilt app and the update overlay among
+the macOS assets, and `windows: None` while Windows is paused: a Windows build finds no Windows
+zip in the notes either and reports no update instead of installing the macOS one. After the
+prebuilt job runs, its line's size and SHA-256 must equal the attached asset's; before it runs,
+only the raw update link is present, which is the complete fallback. Do not look for, download or
+verify a Windows asset - there is none to check.
 
 Also confirm the release is public: the repository `Vexa1/Custom-Launcher` is **public**
 (flipped during the audit), so anonymous `curl`/raw downloads must return `200` without a token.
@@ -335,11 +338,14 @@ the parser prefers on both platforms.
 
 How the parser reads it (`src/updater.rs`, platform rules in `src/release_links.rs`):
 
-- **Assets first, notes second.** `release_links::pick_zip_asset` walks `assets` in GitHub's order
-  and takes the first `.zip` that is this platform's build (`is_windows_zip`: ends `.zip` and
-  contains `windows`; `is_macos_zip`: ends `.zip`, contains `creblox`/`macos` and not `windows`).
-  Every other zip is ignored, not installed, so the Windows asset cannot break a Mac. No usable
-  asset means the notes are scanned instead.
+- **Assets first, notes second.** `release_links::pick_zip_asset` takes this platform's build
+  (`is_windows_zip`: ends `.zip` and contains `windows`; `is_macos_zip`: ends `.zip`, contains
+  `creblox`/`macos`, not `windows`). On macOS it prefers the `...-update.zip` overlay over the
+  full project zip even though GitHub lists assets alphabetically and puts `-full.zip` first.
+  Every other zip is ignored, not installed, so the Windows asset cannot break a Mac. The
+  prebuilt `-macos-x64.zip` is chosen separately and is never treated as a source archive. No
+  usable asset means the notes are scanned instead.
+
 - **The two platforms never borrow each other's link.** The parser picks its platform through
   `#[cfg(target_os = …)]` (`WINDOWS_BUILD` in `src/updater.rs`), and `pick_zip_url` skips a link
   for the other OS instead of falling back to it: a body with only the Windows zip gives macOS
