@@ -162,16 +162,29 @@ git ls-files -s release | wc -l
 
 ### 3.5 Create the GitHub release
 
-Tag `v<ver>`, target `main`, title `CREBLOX <ver> — <short human summary>`.
+Tag `v<ver>`, target `main`, title `CREBLOX <ver> — <short human summary>`. Create it as a
+**draft** - the prebuilt macOS asset must be attached before clients can see it.
 
-Via the GitHub integration tool (`GITHUB_UPDATE_A_RELEASE` updates an existing one; a create call
-makes the tag):
+Via the GitHub integration tool (`GITHUB_UPDATE_A_RELEASE` updates an existing one):
 
 - `owner: Vexa1`, `repo: Custom-Launcher`
 - `tag_name: v<ver>`, `target_commitish: main`
 - `name: CREBLOX <ver> — …`
 - `body:` the notes from §3.2
-- `make_latest: "true"` **only for this new release**
+- `draft: true`
+- leave `make_latest` unset: the prebuilt workflow publishes with `--latest`
+
+Then dispatch `.github/workflows/release-macos-prebuilt.yml` with
+`GITHUB_CREATE_A_WORKFLOW_DISPATCH_EVENT` (`ref: main`, `inputs: {"release_tag": "v<ver>",
+"ref": "main"}`) and wait for it to finish. GitHub Actions does not fire `release: created` for
+draft releases, so this dispatch is the normal trigger. The job builds
+`CREBLOX-<ver>-macos-x64.zip`, uploads it to the draft, replaces its notes line, and only then
+un-drafts with `gh release edit "$tag" --draft=false --latest`. Do not un-draft by hand, and do
+not call the release done while the job is running or failed: fix and re-dispatch it while the
+release is still a draft.
+
+After the run is green, verify the asset, the single prebuilt line, and `/releases/latest` (see
+§3.6). A draft left unpublished is not a release.
 
 **Windows is paused (see `AGENTS.md`).** Do not dispatch `build-windows`, do not wait for it, and
 do not attach or mention `CREBLOX-<ver>-windows-x64.zip`. The two macOS archives from §3.4 are the
@@ -262,18 +275,19 @@ print('windows:', next((a['name'] for a in d['assets']
 ```
 
 When the prebuilt job has finished, `macOS prebuilt (release asset):` is the last line of the
-body and its size + SHA-256 must equal the attached asset's size and `digest`. Before it runs,
-the asset list has no app zip and the macOS download in the body is the raw `...-update.zip`, which
-is the complete fallback path. The Windows pick must stay `None`.
+body and its size + SHA-256 must equal the attached asset's size and `digest`. A **published**
+release must have both the asset and that line: the draft is un-drafted by the workflow only
+after both are in place. If they are missing, the job failed and the release should still be a
+draft. The Windows pick must stay `None`.
 
 The third check must show `...-update.zip` first and the hash printed for *that* file. Its
 pattern matches a Markdown link as well as a bare URL, exactly as the updater does (`find("https://")`
 inside each whitespace token). The fifth must show the prebuilt app and the update overlay among
 the macOS assets, and `windows: None` while Windows is paused: a Windows build finds no Windows
 zip in the notes either and reports no update instead of installing the macOS one. After the
-prebuilt job runs, its line's size and SHA-256 must equal the attached asset's; before it runs,
-only the raw update link is present, which is the complete fallback. Do not look for, download or
-verify a Windows asset - there is none to check.
+prebuilt job runs, its line's size and SHA-256 must equal the attached asset's. A published
+release with no asset or no line is a failed draft gate, not the old fallback path. Do not look
+for, download or verify a Windows asset - there is none to check.
 
 Also confirm the release is public: the repository `Vexa1/Custom-Launcher` is **public**
 (flipped during the audit), so anonymous `curl`/raw downloads must return `200` without a token.
@@ -323,14 +337,14 @@ Format, in this order:
 ```
 
 **While Windows is paused the body has no `Windows x64:` line** — no `windows-x64.zip` URL and no
-hash for one. The macOS prebuilt job may append one line after publishing:
+hash for one. The macOS prebuilt job appends one line before it publishes the draft:
 
 ```text
 macOS prebuilt (release asset): https://github.com/Vexa1/Custom-Launcher/releases/download/v<ver>/CREBLOX-<ver>-macos-x64.zip — 3,400,000 B — sha256 <hash>
 ```
 
-That line is written by the workflow from the bytes it built, never by hand; until the job has
-run the body is exactly the block above. When Windows is turned back on, the Windows job appends
+That line is written by the workflow from the bytes it built, never by hand. It is added to the
+draft body before the workflow publishes; a published release always carries it. When Windows is turned back on, the Windows job appends
 its own `macOS update (release asset):` / `Windows x64:` lines with the `sha256` on the following
 line (§3.5). Those are appended, not substituted: the `### Downloads` block above stays the one
 you write, and the asset lines only add the identical archives under their release URLs, which
@@ -501,7 +515,9 @@ The repository was audited end to end; it came back clean and must stay that way
 [ ] archives built; link gate NOT skipped (or explicitly marked unverified)
 [ ] zips moved to release/CREBLOX-<ver>-{update,full}.zip; hashes and sizes recorded
 [ ] committed "release: <ver> archives" and pushed to main via cloud_git
-[ ] GitHub release v<ver> created on main, make_latest true only for this one
+[ ] GitHub release v<ver> created as a draft on main
+[ ] release-macos-prebuilt dispatched, green, prebuilt zip attached, one SHA-256 line in notes
+[ ] release then published by the workflow and marked latest (not un-drafted by hand)
 [ ] no Windows job dispatched, no Windows zip attached or mentioned (Windows is paused)
 [ ] both raw URLs return 200 with the exact byte sizes
 [ ] /releases/latest returns v<ver>, not draft

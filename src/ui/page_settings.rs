@@ -3131,7 +3131,14 @@ impl Creblox {
             } else if let Some(rel) = self.app_update_available.clone() {
                 ui.add_space(10.0);
                 let is_patch = rel.kind == UpdateKind::Patch && rel.zip_url.is_none();
-                let can_zip = cfg!(target_os = "macos") && crate::updater::has_update_zip(&rel);
+                // A fresh release may be visible before its prebuilt app has uploaded. Keep the
+                // card on the wait state so the source fallback cannot start a slow local build.
+                let waiting_prebuilt = cfg!(target_os = "macos")
+                    && crate::updater::waits_for_prebuilt(&rel)
+                    && !crate::updater::cached_update_is_prebuilt(&rel.version);
+                let can_zip = cfg!(target_os = "macos")
+                    && crate::updater::has_update_zip(&rel)
+                    && !waiting_prebuilt;
                 let downloaded = can_zip && self.app_update_zip.is_some();
                 let already_patched =
                     self.app_patch_applied.as_deref() == Some(rel.version.as_str());
@@ -3143,7 +3150,9 @@ impl Creblox {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let heading = if downloaded {
+                            let heading = if waiting_prebuilt {
+                                format!("New version building: v{}", rel.version)
+                            } else if downloaded {
                                 format!("Update v{} downloaded", rel.version)
                             } else if already_patched {
                                 format!("Patch v{} active (no restart needed)", rel.version)
@@ -3159,7 +3168,7 @@ impl Creblox {
                             } else {
                                 rel.exe_size
                             };
-                            if shown_size > 0 && !already_patched {
+                            if shown_size > 0 && !already_patched && !waiting_prebuilt {
                                 let name_prefix = crate::updater::update_download_name(&rel)
                                     .or(rel.exe_name.as_deref())
                                     .map(|n| format!("{n} · "))
@@ -3176,7 +3185,15 @@ impl Creblox {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if downloaded && !self.app_update_installing {
+                                    if waiting_prebuilt {
+                                        ui.label(
+                                            RichText::new(
+                                                crate::updater::PREBUILT_WAIT_STATUS,
+                                            )
+                                            .size(11.5)
+                                            .color(p.muted),
+                                        );
+                                    } else if downloaded && !self.app_update_installing {
                                         if ui
                                             .add(
                                                 egui::Button::new(

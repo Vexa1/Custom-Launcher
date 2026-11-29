@@ -80,15 +80,25 @@ A release is complete only when all of these are true:
 2. `release/CREBLOX-<ver>-update.zip` and `release/CREBLOX-<ver>-full.zip` are committed,
    pushed, and their byte size + SHA-256 are printed in the notes.
 3. No `build-windows` run was required, and no Windows asset is attached or mentioned.
-4. The release is published (not a draft) and is the repository's latest.
+4. `release-macos-prebuilt` finished green for the tag: `CREBLOX-<ver>-macos-x64.zip` is attached
+   and its single line (byte size + SHA-256) is in the notes.
+5. The release is published (not a draft) and is the repository's latest.
 
-The macOS updater installs a **prebuilt app** before it compiles anything: when
-`.github/workflows/release-macos-prebuilt.yml` has run for the tag, its
-`CREBLOX-<ver>-macos-x64.zip` is attached to the release and listed in the notes with its byte
-size and SHA-256. The job attaches on `release: published`, so a fresh release picks it up on its
-own. A release without that asset is still complete: the updater falls back to building
-`CREBLOX-<ver>-update.zip` on the user's Mac. Never block or delay a release waiting for the
-prebuilt job, and never hand-write its hash - the workflow prints it from the bytes it built.
+The macOS updater installs a **prebuilt app** before it compiles anything. A release is created
+as a **draft** first, then `.github/workflows/release-macos-prebuilt.yml` runs for that draft:
+
+- It builds `CREBLOX-<ver>-macos-x64.zip`, uploads it, appends the single-line
+  `macOS prebuilt (release asset): ...` SHA-256 entry, and only then publishes with
+  `gh release edit v<ver> --draft=false --latest`. Clients therefore never see a release before
+  the asset is ready.
+- GitHub Actions does **not** fire `release: created` for draft releases (a documented GitHub
+  limitation), so dispatch the workflow after creating the draft (`release_tag: v<ver>`). The
+  `release: created` trigger still covers a release published directly without a draft.
+- Do not publish the draft by hand, and do not skip this job: the old "a release without the
+  prebuilt asset is still complete" rule is gone. The updater's ten-minute wait is only a safety
+  net for a release that slipped out early or an asset that is still uploading; it is not a
+  substitute for the draft gate.
+- Never hand-write the prebuilt hash - the workflow prints it from the bytes it built.
 
 While Windows is paused, Windows users get no update: the Windows updater treats a release with
 no Windows zip as "no update" (`release_links::is_windows_zip_for`), never as an invitation to

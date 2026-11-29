@@ -113,6 +113,73 @@ pub fn macos_app_zip_name(version: &str) -> String {
     format!("CREBLOX-{version}-macos-x64.zip")
 }
 
+/// How long a newly published release is given to attach its prebuilt macOS app before a Mac
+/// stops waiting and falls back to compiling the source overlay.
+pub const MACOS_PREBUILT_WAIT_SECS: u64 = 10 * 60;
+
+/// Parse GitHub's `published_at` / `created_at` timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix
+/// seconds. GitHub always sends UTC with a trailing `Z` for release timestamps.
+pub fn github_timestamp_epoch(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+
+    let year: i64 = raw.get(0..4)?.parse().ok()?;
+    let month: i64 = raw.get(5..7)?.parse().ok()?;
+    let day: i64 = raw.get(8..10)?.parse().ok()?;
+    let hour: i64 = raw.get(11..13)?.parse().ok()?;
+    let minute: i64 = raw.get(14..16)?.parse().ok()?;
+    let second: i64 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    // Days since 1970-01-01, from Howard Hinnant's civil-date algorithm. Kept here instead of
+    // pulling a date crate in for one timestamp comparison.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hour as u64 * 3_600 + minute as u64 * 60 + second as u64)
+}
+
+/// Whether a macOS release without a prebuilt app is still inside the grace period after it was
+/// published. A fresh release can be visible for a few minutes while CI is still uploading its
+/// app; during that window a Mac must wait instead of compiling the source overlay. Once the
+/// window passes, an old release without the asset falls back as before.
+pub fn waits_for_macos_prebuilt(
+    app_url: Option<&str>,
+    published_at: Option<&str>,
+    now_epoch: u64,
+) -> bool {
+    if app_url.is_some_and(|url| !url.trim().is_empty()) {
+        return false;
+    }
+    published_at
+        .and_then(github_timestamp_epoch)
+        .is_some_and(|published| now_epoch.saturating_sub(published) < MACOS_PREBUILT_WAIT_SECS)
+}
+
 /// A prebuilt macOS app archive (`CREBLOX-<version>-macos-x64.zip`): the CI-built `.app` bundle,
 /// installed in seconds with no Rust build on the user's Mac.
 ///

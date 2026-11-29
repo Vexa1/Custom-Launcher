@@ -42,6 +42,56 @@ fn notes_without_prebuilt() -> String {
 }
 
 #[test]
+fn a_fresh_release_without_the_prebuilt_app_waits_before_falling_back() {
+    // GitHub publishes the release object before the macOS CI job finishes uploading. A Mac
+    // that checks during those minutes must wait instead of compiling the source overlay.
+    let published = "2026-11-29T15:05:00Z";
+    let published_epoch = release_links::github_timestamp_epoch(published).expect("GitHub time");
+
+    assert_eq!(
+        release_links::github_timestamp_epoch("1970-01-01T00:00:00Z"),
+        Some(0),
+        "the timestamp parser uses Unix seconds"
+    );
+    assert!(release_links::waits_for_macos_prebuilt(
+        None,
+        Some(published),
+        published_epoch
+    ));
+    assert!(release_links::waits_for_macos_prebuilt(
+        None,
+        Some(published),
+        published_epoch + 9 * 60 + 59
+    ));
+    assert!(
+        !release_links::waits_for_macos_prebuilt(
+            None,
+            Some(published),
+            published_epoch + release_links::MACOS_PREBUILT_WAIT_SECS
+        ),
+        "after ten minutes an old release must still be able to fall back"
+    );
+
+    // A listed prebuilt app never waits; nor does a release with no usable publish time, which
+    // is how older release JSON stays on the source-overlay path.
+    assert!(!release_links::waits_for_macos_prebuilt(
+        Some(APP_URL),
+        Some(published),
+        published_epoch + 30
+    ));
+    assert!(!release_links::waits_for_macos_prebuilt(
+        None,
+        None,
+        published_epoch
+    ));
+    assert!(!release_links::waits_for_macos_prebuilt(
+        None,
+        Some("not-a-timestamp"),
+        published_epoch
+    ));
+}
+
+#[test]
 fn the_prebuilt_name_is_the_one_the_workflow_publishes() {
     assert_eq!(release_links::macos_app_zip_name(VERSION), APP_NAME);
     assert!(release_links::is_macos_app_zip_for(APP_NAME, VERSION));

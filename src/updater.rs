@@ -123,6 +123,9 @@ pub struct CrebloxRelease {
     pub title: String,
     pub notes: String,
     pub html_url: String,
+    /// GitHub's `published_at` (or `created_at` when it is absent), kept as the raw RFC 3339
+    /// timestamp so the updater can tell a just-published release from an old one.
+    pub published_at: Option<String>,
     pub exe_url: Option<String>,
     pub exe_name: Option<String>,
     pub exe_size: u64,
@@ -230,6 +233,10 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<C
         .unwrap_or(CREBLOX_RELEASES_URL)
         .to_string();
     let kind = classify_update_kind(&tag_name, current_version, &title, &notes);
+    let published_at = v["published_at"]
+        .as_str()
+        .or_else(|| v["created_at"].as_str())
+        .map(str::to_string);
 
     let mut chosen_exe: Option<(String, String, u64, bool)> = None;
     let mut zip_assets: Vec<crate::release_links::ZipAsset> = Vec::new();
@@ -339,6 +346,7 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<C
         title,
         notes,
         html_url,
+        published_at,
         exe_url,
         exe_name,
         exe_size,
@@ -493,6 +501,12 @@ pub fn downloaded_macos_app_path(version: &str) -> PathBuf {
     updates_dir().join(crate::release_links::macos_app_zip_name(version))
 }
 
+/// Whether the cached update for `version` is the prebuilt macOS app rather than the source
+/// overlay. A prebuilt app is the fast path and is never delayed by the wait guard.
+pub fn cached_update_is_prebuilt(version: &str) -> bool {
+    downloaded_macos_app_path(version).is_file()
+}
+
 /// The update already downloaded for `version`: the prebuilt app when it is the one that was
 /// fetched, otherwise the source overlay.
 pub fn cached_update_zip(version: &str) -> Option<PathBuf> {
@@ -518,6 +532,28 @@ pub fn update_download_name(release: &CrebloxRelease) -> Option<&str> {
 /// update that this Mac can install.
 pub fn has_update_zip(release: &CrebloxRelease) -> bool {
     release.zip_url.is_some() || (cfg!(target_os = "macos") && release.app_url.is_some())
+}
+
+/// The exact status shown while a new macOS release has not attached its prebuilt app yet.
+pub const PREBUILT_WAIT_STATUS: &str = "Waiting for prebuilt macOS binary...";
+
+/// Whether this Mac should wait for the release's prebuilt app instead of downloading the source
+/// overlay. Only a release published in the last ten minutes gets the grace period; an older
+/// release still falls back so a broken CI job cannot strand updates forever. Windows (and a
+/// host build on Linux) never waits for the macOS asset.
+pub fn waits_for_prebuilt(release: &CrebloxRelease) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    crate::release_links::waits_for_macos_prebuilt(
+        release.app_url.as_deref(),
+        release.published_at.as_deref(),
+        now,
+    )
 }
 
 /// The size the update card shows and the progress bar starts from.

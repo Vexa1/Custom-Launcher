@@ -111,6 +111,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings", settings),
         ("settings-animations", settings_animations),
         ("settings-updates", settings_updates),
+        ("settings-updates-prebuilt", settings_updates_prebuilt_wait),
         ("settings-auto-update", settings_auto_update),
         ("updater", updater),
         ("overlay", overlay),
@@ -1293,6 +1294,42 @@ pub fn settings_updates(ui: &mut egui::Ui, probe: &mut Probe) {
             let lines: Vec<String> = LOG.iter().map(|line| line.to_string()).collect();
             crate::update_card::paint_log(ui, &lines);
         });
+    });
+}
+
+/// A fresh release that is still waiting for its prebuilt macOS app: the card shows the wait
+/// status instead of a Download/Install button, so the source overlay cannot start a build.
+pub fn settings_updates_prebuilt_wait(ui: &mut egui::Ui, probe: &mut Probe) {
+    const NOTES: &str = "## What changed\n\n- Releases stay drafts until the prebuilt macOS app is attached.\n- A fresh release waits for its prebuilt app before falling back to source.\n";
+    shell(ui, probe, "settings", |ui, probe| {
+        heading(ui, probe, "settings.title", "Settings", 22.0);
+        ui.add_space(10.0);
+        card_min(
+            ui,
+            probe,
+            "settings.updates.prebuilt",
+            940.0,
+            0.0,
+            |ui, probe| {
+                heading(
+                    ui,
+                    probe,
+                    "settings.updates.prebuilt.title",
+                    "New version building: v0.5.78",
+                    14.0,
+                );
+                ui.add_space(6.0);
+                body(
+                    ui,
+                    probe,
+                    "settings.updates.prebuilt.status",
+                    "Waiting for prebuilt macOS binary...",
+                    MUTED(),
+                );
+                ui.add_space(6.0);
+                crate::update_card::paint_notes(ui, NOTES);
+            },
+        );
     });
 }
 

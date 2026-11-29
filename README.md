@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.77
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.78
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -981,12 +981,16 @@ paths and the workflow stay in the tree, so bringing it back is a dispatch rathe
 1. Bump `Cargo.toml` / `README.md`, refresh `Cargo.lock`, and package the macOS archives with
    `scripts/package-release.sh`; commit `release/CREBLOX-<ver>-update.zip` and
    `release/CREBLOX-<ver>-full.zip` and push `main`.
-2. Create the GitHub release for tag `v<ver>` with the notes (byte size + SHA-256 per archive,
-   update archive linked first).
-3. Verify the release before calling it done: the raw archives return `200` at the printed
-   sizes, `/releases/latest` is this tag and not a draft, and the first zip in the notes is the
-   update archive with a hash that matches the file. No Windows asset is expected, so its
-   absence is not a failure.
+2. Create the GitHub release for tag `v<ver>` as a **draft** with the notes (byte size +
+   SHA-256 per archive, update archive linked first).
+3. Dispatch `.github/workflows/release-macos-prebuilt.yml` with `release_tag: v<ver>`. It builds
+   and attaches `CREBLOX-<ver>-macos-x64.zip`, appends its size and SHA-256 line, and only then
+   un-drafts the release. GitHub does not fire `release: created` for drafts, so the dispatch is
+   the trigger; the release stays a draft until the asset is attached.
+4. Verify the release before calling it done: the prebuilt asset is attached with its notes
+   line, the raw archives return `200` at the printed sizes, `/releases/latest` is this tag and
+   not a draft, and the first zip in the notes is the update archive with a hash that matches
+   the file. No Windows asset is expected, so its absence is not a failure.
 
 `MACOSX_DEPLOYMENT_TARGET` is pinned to `10.15` in `.cargo/config.toml`, so
 `MACOSX_DEPLOYMENT_TARGET=10.15 cargo check` and a bare `cargo check` are equivalent (an

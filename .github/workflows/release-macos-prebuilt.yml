@@ -1,24 +1,36 @@
 name: release-macos-prebuilt
 
-# Builds CREBLOX.app for Intel Catalina on Apple's runner and attaches it to the release as
-# CREBLOX-<version>-macos-x64.zip. That asset is the macOS updater's fast path: the app installs
-# a finished bundle in seconds instead of compiling the source overlay on the user's Mac.
+# Builds CREBLOX.app for Intel Catalina on Apple's runner, attaches it to the release as
+# CREBLOX-<version>-macos-x64.zip, appends its one-line checksum to the body, and only then
+# publishes the draft. That asset is the macOS updater's fast path: the app installs a finished
+# bundle in seconds instead of compiling the source overlay on the user's Mac.
 #
-# - `release: published` builds and attaches the tag that was just published.
-# - `workflow_dispatch` backfills an existing tag; the input is required.
+# The draft is created first, so clients never see a release before this job has finished.
+# GitHub Actions does not fire `release: created` for draft releases (a documented limitation),
+# so the normal path is `workflow_dispatch` with `release_tag` after creating the draft. The
+# `release: created` trigger still covers a release that is published directly without a draft.
 #
-# Runs after the two source archives are committed and the release exists, so the notes edit
-# below appends to the final body rather than racing the publisher. It never creates a release.
+# The job never creates a release, and the source archives are already committed, so the notes
+# edit below appends to the final body. Publishing is the last step and is idempotent.
 
 on:
   release:
-    types: [published]
+    types: [created]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Attach the prebuilt app to this existing tag's release (for example v0.5.75)"
+        description: "Attach the prebuilt app to this release and publish it once ready (for example v0.5.78)"
         required: true
         type: string
+      ref:
+        description: "Branch, tag, or commit to build (the release is still found by release_tag)"
+        required: false
+        default: "main"
+        type: string
+
+concurrency:
+  group: release-macos-prebuilt-${{ github.event.release.tag_name || inputs.release_tag }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -31,6 +43,8 @@ jobs:
       TARGET_TRIPLE: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref_name }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -125,18 +139,26 @@ jobs:
           # older installs read.
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$ZIP"
           body="$(gh release view "$tag" --json body -q .body)"
-          if grep -qF "$url" <<<"$body"; then
-            echo "$ZIP is already listed in the release notes"
-            exit 0
-          fi
+          # Remove a stale line for this URL before appending the freshly built size and hash.
+          # A re-run after --clobber must not leave the notes quoting the replaced bytes.
+          cleaned="$(grep -vF "$url" <<<"$body" || true)"
           entry="macOS prebuilt (release asset): $url — $SIZE B — sha256 $SHA"
           notes="release-notes-prebuilt.md"
-          if [[ -n "${body//[[:space:]]/}" ]]; then
-            printf '%s\n\n%s\n' "$body" "$entry" > "$notes"
+          if [[ -n "${cleaned//[[:space:]]/}" ]]; then
+            printf '%s\n\n%s\n' "$cleaned" "$entry" > "$notes"
           else
             printf '%s\n' "$entry" > "$notes"
           fi
           gh release edit "$tag" --notes-file "$notes"
+
+          # Only now may clients see the release. The asset and its notes line are in place,
+          # so an updater can never observe the tag without the prebuilt app.
+          if [[ "$(gh release view "$tag" --json isDraft -q .isDraft)" == "true" ]]; then
+            gh release edit "$tag" --draft=false --latest
+            echo "Published $tag after attaching $ZIP"
+          else
+            echo "$tag is already published; refreshed $ZIP and its notes line"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

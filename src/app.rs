@@ -216,6 +216,12 @@ pub struct Creblox {
     pub app_update_checking: bool,
     pub app_update_checked: bool,
     pub app_update_status: Option<String>,
+    /// True while a fresh macOS release has not attached its prebuilt app yet. The check loop
+    /// skips the ETag in this state so the next poll sees the newly uploaded asset.
+    pub app_update_waiting_prebuilt: bool,
+    /// When the wait loop should ask GitHub again. Waiting must keep re-checking even when
+    /// automatic updates are off, because the user asked for this update manually.
+    pub app_update_wait_next: Option<Instant>,
     pub app_update_downloading: bool,
     pub app_update_progress: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
     pub app_update_zip: Option<PathBuf>,
@@ -591,6 +597,8 @@ impl Creblox {
             app_update_checking: false,
             app_update_checked: false,
             app_update_status: None,
+            app_update_waiting_prebuilt: false,
+            app_update_wait_next: None,
             app_update_downloading: false,
             app_update_progress: None,
             app_update_zip: None,
@@ -934,6 +942,21 @@ impl Creblox {
         else {
             return;
         };
+        // A cached source overlay from an earlier attempt must not start the slow compile while
+        // the release is still inside its prebuilt-app grace period. A cached prebuilt app is
+        // always safe to install.
+        if self
+            .app_update_available
+            .as_ref()
+            .is_some_and(crate::updater::waits_for_prebuilt)
+            && !zip
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::release_links::is_macos_app_zip)
+        {
+            self.begin_prebuilt_wait();
+            return;
+        }
         self.app_update_error = None;
         self.app_update_error_log.clear();
         self.app_update_error_open = false;
@@ -1008,12 +1031,40 @@ impl Creblox {
             || (self.roblox_running && crate::roblox_process::session_banner_active())
     }
 
+    /// Puts the update card into the prebuilt-wait state and schedules a re-check. Called from
+    /// both the automatic check and a manual download press.
+    fn begin_prebuilt_wait(&mut self) {
+        self.app_update_waiting_prebuilt = true;
+        self.app_update_wait_next = Some(Instant::now() + Duration::from_secs(30));
+        self.app_update_status = Some(crate::updater::PREBUILT_WAIT_STATUS.to_string());
+    }
+
+    fn clear_prebuilt_wait(&mut self) {
+        self.app_update_waiting_prebuilt = false;
+        self.app_update_wait_next = None;
+    }
+
     /// The automatic-update loop, called once per frame.
     ///
     /// It starts a check when 30 seconds have passed, resumes a release that was deferred
     /// during a match, and otherwise arms one repaint for the moment the next check is due.
     /// Nothing here runs continuous work while the launcher is idle.
     pub fn maybe_auto_update(&mut self, ctx: &egui::Context) {
+        // A release seen before its prebuilt app was attached must be polled even when the
+        // automatic-update setting is off: this is a manual update the user is waiting on.
+        if self.app_update_waiting_prebuilt {
+            let now = Instant::now();
+            if self.app_update_wait_next.map_or(true, |next| now >= next) {
+                self.app_update_wait_next = Some(now + Duration::from_secs(30));
+                if !self.app_update_checking
+                    && !self.app_update_downloading
+                    && !self.app_update_installing
+                {
+                    self.check_app_updates(false);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if !self.settings.auto_update {
             self.auto_updater.set_enabled(false);
             return;
@@ -1077,7 +1128,7 @@ impl Creblox {
         }
         // An automatic check sends the last ETag: an unchanged latest release answers 304,
         // which costs no download and does not count against GitHub's rate limit.
-        let etag = if manual {
+        let etag = if manual || self.app_update_waiting_prebuilt {
             None
         } else {
             self.auto_update_etag
@@ -1119,6 +1170,10 @@ impl Creblox {
         let Some(release) = self.app_update_available.clone() else {
             return;
         };
+        if crate::updater::waits_for_prebuilt(&release) {
+            self.begin_prebuilt_wait();
+            return;
+        }
         // Both platforms update from the release zip: macOS rebuilds from the source overlay,
         // Windows swaps its single exe out of `CREBLOX-<ver>-windows-x64.zip`. It is downloaded
         // inside the app, verified, then installed when the user presses Install & Restart.
@@ -4660,15 +4715,30 @@ impl Creblox {
                         Ok(Some(release)) => {
                             let ver = release.version.clone();
                             let key = format!("creblox:{}", release.tag_name);
-                            self.app_update_status = Some(format!("Update available: v{ver}"));
+                            let cached =
+                                crate::updater::cached_update_zip(&release.version);
+                            // A brand-new release can be listed for a few minutes before the
+                            // prebuilt asset finishes uploading. Wait for it instead of
+                            // downloading the source overlay and starting a local cargo build.
+                            // A cached prebuilt app is already the fast path and is never
+                            // delayed; a cached source overlay still waits.
+                            let waiting = crate::updater::waits_for_prebuilt(&release)
+                                && !crate::updater::cached_update_is_prebuilt(&release.version);
                             self.app_update_available = Some(release.clone());
                             // A prebuilt app download is cached beside the source overlay;
                             // either one is an update this build can install.
-                            self.app_update_zip =
-                                crate::updater::cached_update_zip(&release.version);
+                            self.app_update_zip = cached;
+                            if waiting {
+                                self.begin_prebuilt_wait();
+                            } else {
+                                self.clear_prebuilt_wait();
+                                self.app_update_status = Some(format!("Update available: v{ver}"));
+                            }
                             // Automatic updates: install at once when the player is in the
                             // lobby, or remember the tag and install when the match ends.
-                            let decision = if self.settings.auto_update {
+                            let decision = if waiting {
+                                crate::auto_update::Decision::Skip
+                            } else if self.settings.auto_update {
                                 self.auto_updater.on_release(
                                     &release.tag_name,
                                     self.in_active_game(),
@@ -4690,17 +4760,18 @@ impl Creblox {
                                     self.start_auto_update_download();
                                 }
                             }
-                            if decision != crate::auto_update::Decision::Defer
+                            if !waiting
+                                && decision != crate::auto_update::Decision::Defer
                                 && self.settings.auto_download_updates
                                 && crate::updater::has_update_zip(&release)
                                 && self.app_update_zip.is_none()
                             {
                                 self.start_app_update_download(false);
                             }
-                            if manual && !self.app_update_downloading {
+                            if manual && !waiting && !self.app_update_downloading {
                                 self.status = format!("Update v{ver} is available!");
                             }
-                            if self.seen_notifications.update_uploads.insert(key) {
+                            if !waiting && self.seen_notifications.update_uploads.insert(key) {
                                 save_seen_notifications(&self.seen_notifications);
                                 self.push_toast(
                                     NotificationSource::Creblox,
@@ -4734,6 +4805,7 @@ impl Creblox {
                         Ok(None) => {
                             self.app_update_available = None;
                             self.app_update_zip = None;
+                            self.clear_prebuilt_wait();
                             if manual {
                                 let msg = format!(
                                     "You are on the latest version (v{}).",
@@ -4763,6 +4835,7 @@ impl Creblox {
                         Ok(path) => {
                             let auto = self.auto_update_download;
                             self.auto_update_download = false;
+                            self.clear_prebuilt_wait();
                             if matches!(&self.app_update_available, Some(r) if r.version == ver) {
                                 self.app_update_zip = Some(path);
                                 if auto {
