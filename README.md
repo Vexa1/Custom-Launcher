@@ -514,7 +514,7 @@ disabled unless the log watcher has published a live session (place and job id).
 | **Launch at login** (`set_startup`) | Writes a login item/LaunchAgent for the resolved bundle path. |
 | **Discord Rich Presence** (`discord_rpc.rs`) | A hand-written Discord IPC client (Unix socket / named pipe, 8-byte frame header, `SET_ACTIVITY`), so no `discord-rich-presence` dependency. Shows the game being played; default app id `1005469189907173486`, overridable in Settings. |
 | **Notifications** (`ui/notifications.rs`, `auth.rs:730-745`) | Roblox notifications, friend requests and system alerts, with unread badges on the nav rail, top-centre toast popups, a "silent" mode and a `seen_notifications.json` ledger. The page also shows two status cards (Roblox API health, background Roblox processes). |
-| **Updates** | In-app: **Settings → Updates** checks GitHub Releases and installs after SHA-256 verification — macOS rebuilds from `CREBLOX-<version>-update.zip`, Windows swaps in `CREBLOX-<version>-windows-x64.zip` and reopens. The manual path still works: download `CREBLOX-<version>-update.zip` and double-click **`Update CREBLOX.command`**, which rebuilds your source folder in place and keeps settings, logins, playtime and FastFlags. |
+| **Updates** | In-app: **Settings → Updates** checks GitHub Releases and installs after SHA-256 verification — macOS installs the prebuilt `CREBLOX-<version>-macos-x64.zip` app in seconds and falls back to rebuilding from `CREBLOX-<version>-update.zip` when a release has no prebuilt app; Windows swaps in `CREBLOX-<version>-windows-x64.zip` and reopens. The manual path still works: download `CREBLOX-<version>-update.zip` and double-click **`Update CREBLOX.command`**, which installs a prebuilt app when one is present or rebuilds your source folder in place, keeping settings, logins, playtime and FastFlags. |
 | **Live `hotfix.json`** (`updater.rs`) | Dormant with the rest of the update subsystem: no client fetches it. |
 | **Theme packs** (`ui/page_settings.rs:37-110`) | Light, Dark, Mint, Rose, Ocean, Sand, plus fully custom: background (theme default / solid colour / wallpaper with drag-and-drop image and dim overlay), text colour mode, per-surface border colours, corner roundness, and the "Liquid Glass" edition (opacity + highlight), all persisted. |
 | **Animations toggle** | Global: `animation_time = 0` in egui plus the page cross-fade is skipped. |
@@ -816,12 +816,14 @@ window, instead of starting a duplicate that would fight over the status item.
 
 ### Installing from the release page
 
-Both assets on a release are **source archives**, not signed installers. Pick one:
+The source archives are **not signed installers**; `CREBLOX-<version>-macos-x64.zip`, when a
+release carries it, is the finished Intel app built on GitHub's Mac runners. Pick one:
 
 | Archive | Use it when | What you do |
 |---|---|---|
 | **`CREBLOX-<version>-full.zip`** | You have never installed CREBLOX, or you want a clean source tree (new machine, or you deleted the old folder). | Unzip it, double-click **`Build CREBLOX.command`**, and it builds the app and installs `CREBLOX.app`. |
 | **`CREBLOX-<version>-update.zip`** | You already have a CREBLOX source folder and want the new version. It carries only the changed files. | Unzip it, double-click **`Update CREBLOX.command`**, and it copies the files into the folder it remembers, rebuilds, and replaces the installed app. `settings.json`, saved accounts, playtime and FastFlags are kept. |
+| **`CREBLOX-<version>-macos-x64.zip`** | You want the update without a compiler. It is attached to the release when the macOS build job has run. | Let the in-app updater download it, or put the zip beside **`Update CREBLOX.command`** from the update archive and double-click that. Either path installs `CREBLOX.app` in seconds, with no Cargo build. |
 
 The update archive is listed first in the notes because the in-app updater downloads the first zip link it finds. Each archive's byte size and SHA-256 are printed next to its link; check a download with
 `shasum -a 256 CREBLOX-<version>-update.zip` before running it.
@@ -834,12 +836,15 @@ is installed, and the build needs no network beyond the crate downloads.
 
 Updates are pulled from GitHub by hand — that is the supported path today.
 
-1. Open **Releases** and download the *quick update* archive for the version you want
-   (`CREBLOX-<version>-update.zip`). The notes list it first with its size and SHA-256;
-   check it with `shasum -a 256 CREBLOX-<version>-update.zip`.
-2. Double-click **`Update CREBLOX.command`** inside the unzipped folder. It locates your
-   source folder (the one holding `build.rs` and `name = "creblox"` in `Cargo.toml`),
-   copies the changed files into it, rebuilds, and replaces the installed `.app`.
+1. Open **Releases** and download either the *quick update* archive
+   (`CREBLOX-<version>-update.zip`) or, when it is attached, the prebuilt Intel app
+   (`CREBLOX-<version>-macos-x64.zip`). Every download lists its size and SHA-256 in the
+   notes; check it with `shasum -a 256 <archive>`.
+2. Double-click **`Update CREBLOX.command`** inside the unzipped update folder. If the
+   prebuilt app zip is beside the command or already in the launcher's update folder, it
+   installs that bundle and reopens CREBLOX in seconds. Otherwise it locates your source
+   folder (the one holding `build.rs` and `name = "creblox"` in `Cargo.toml`), copies the
+   changed files into it, rebuilds, and replaces the installed `.app`.
    `settings.json`, saved accounts, playtime and FastFlags are kept.
 3. It remembers the folder in `~/Library/Application Support/CREBLOX/source-folder`. If
    that pointer is missing it searches Desktop, Documents, Downloads and Developer, and
@@ -850,8 +855,9 @@ On a machine that has never run CREBLOX, use the *full build* archive and double
 
 The in-app updater is the primary path. Settings → Launcher Updates checks GitHub, and
 **Automatic updates** (`auto_update` in `settings.json`) checks every 30 seconds with an
-`If-None-Match` ETag, downloads and verifies the release, and rebuilds/restarts without a
-click once no Roblox match is running. It waits for the lobby when a match starts mid-update,
+`If-None-Match` ETag, downloads and verifies the release, and installs/restarts without a
+click once no Roblox match is running. macOS takes the prebuilt app when the release has one
+and otherwise builds the source overlay locally. It waits for the lobby when a match starts mid-update,
 keeps retrying after the restart it performs, and remembers a failed tag for the session so
 the 30-second loop cannot rebuild it forever; a newer tag is still tried. `src/updater.rs`
 and `src/auto_update.rs` hold the install flow and the scheduler rules.
