@@ -21,6 +21,7 @@ mod fastflags;
 mod friend_names;
 mod live_refresh;
 mod game_log;
+mod log_tail;
 mod home_hydrate;
 mod inventory;
 mod sha256;

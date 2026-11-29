@@ -419,6 +419,24 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> bool {
     std::fs::rename(&tmp, path).is_ok()
 }
 
+/// Installs the spec only when its bytes differ from the last one the launcher published.
+///
+/// The overlay loop can run once a second for a whole session; most of those ticks produce
+/// the same panels (only the live ping changes every other second). Comparing the complete
+/// serialized bytes first keeps an unchanged frame from touching the disk or the overlay
+/// window's `stat` clock.
+pub fn write_if_changed(path: &std::path::Path, text: &str, last: &str) -> bool {
+    if !needs_write(last, text) {
+        return false;
+    }
+    write_atomic(path, text)
+}
+
+/// Whether new serialized bytes differ from the last published bytes.
+pub fn needs_write(last: &str, text: &str) -> bool {
+    last != text
+}
+
 /// One HUD panel's position, in points from its own corner anchor.
 ///
 /// Every panel moves on its own: the server card, the stats card and the rest each carry one

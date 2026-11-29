@@ -1050,6 +1050,10 @@ impl Creblox {
     /// during a match, and otherwise arms one repaint for the moment the next check is due.
     /// Nothing here runs continuous work while the launcher is idle.
     pub fn maybe_auto_update(&mut self, ctx: &egui::Context) {
+        // A tucked launcher has no window to draw. Its background workers already request a
+        // repaint when they have something the user must see; scheduling one here kept a
+        // full invisible egui frame running every few seconds for the whole game session.
+        let tucked = crate::window_lifecycle::hidden_to_tray();
         // A release seen before its prebuilt app was attached must be polled even when the
         // automatic-update setting is off: this is a manual update the user is waiting on.
         if self.app_update_waiting_prebuilt {
@@ -1063,7 +1067,9 @@ impl Creblox {
                     self.check_app_updates(false);
                 }
             }
-            ctx.request_repaint_after(Duration::from_secs(1));
+            if !tucked {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
         }
         if !self.settings.auto_update {
             self.auto_updater.set_enabled(false);
@@ -1109,8 +1115,11 @@ impl Creblox {
             self.check_app_updates(false);
         }
         if let Some(wait) = self.auto_updater.time_until_due(now) {
-            // One wake-up per check: an idle launcher still draws no settled frames.
-            ctx.request_repaint_after(wait.max(Duration::from_millis(250)));
+            // One wake-up per check: an idle launcher still draws no settled frames. While
+            // tucked there is nothing to draw at all, so the check waits for the next open.
+            if !tucked {
+                ctx.request_repaint_after(wait.max(Duration::from_millis(250)));
+            }
         }
     }
 
@@ -1303,14 +1312,19 @@ impl Creblox {
         if self.cookie.is_none() {
             return;
         }
+        // A menu-bar tuck runs no UI frames at all. The watcher, tray and background fetch
+        // threads wake the loop when they have a message; the only reason this used to arm a
+        // 2 s timer was the in-frame Dock watchdogs, which this state never needs.
+        if crate::window_lifecycle::hidden_to_tray() {
+            return;
+        }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         let gained_focus = focused && !self.was_focused;
         self.was_focused = focused;
 
         // Wake often while the window is in use; rarely while it is hidden / in the background.
-        // While hidden, still tick a couple of times a second: the Dock-activation and
-        // "game closed" watchdogs only run inside a frame, and a 30 s tick left a hidden
-        // launcher looking dead until the app was quit and reopened.
+        // A manually hidden window (not a game tuck) still ticks twice a second so its Dock
+        // activation watchdog can reopen it.
         ctx.request_repaint_after(if !self.window_visible {
             Duration::from_secs(2)
         } else if focused {
@@ -6641,7 +6655,12 @@ impl eframe::App for Creblox {
         for ev in self.tray.drain_events() {
             let _ = self.tx.send(Msg::TrayAction(ev));
         }
-        if self.poll() {
+        let polled = self.poll();
+        // A message that did not bring the window back (a background fetch finishing while
+        // tucked into the menu bar) has nothing to paint. Asking for a frame there would undo
+        // the zero-frame idle state for the rest of the game session.
+        let tucked = crate::window_lifecycle::hidden_to_tray();
+        if polled && (!tucked || self.window_visible) {
             ui.ctx().request_repaint();
         }
         self.maybe_auto_update(ui.ctx());
@@ -6840,6 +6859,14 @@ impl eframe::App for Creblox {
                 apply_theme(ui.ctx(), &self.settings);
                 self.request_wallpaper_load(s);
             }
+        }
+        // A menu-bar tuck paints nothing. Skipping the whole egui tree here is what keeps a
+        // single watcher message from restarting page animations, skeleton pulses or texture
+        // uploads and leaving an invisible launcher drawing frames for the rest of the game.
+        if crate::window_lifecycle::hidden_to_tray() && !self.window_visible {
+            self.thumb_pixels.clear();
+            self.enforce_ram_cache_budget(false);
+            return;
         }
         self.paint_app_background(ui.ctx());
         let logged_in = self.cookie.is_some();

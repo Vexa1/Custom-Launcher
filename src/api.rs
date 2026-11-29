@@ -1975,7 +1975,11 @@ fn decode_images(
             crate::auth::log(&format!("thumb: refused an oversized decode for {url}"));
             return None;
         }
+        // The encoded bytes are dead after the decode. Dropping them here releases the
+        // download buffer before the resize below allocates its own full-size image, so a
+        // batch of large pictures cannot stack encoded and decoded copies in one worker.
         let image = image::load_from_memory(&bytes).ok()?;
+        drop(bytes);
         // Downscale once, on the worker: the texture the UI uploads is never bigger than the
         // size it is drawn at. A card thumbnail fills its tile; a gallery picture is fitted.
         let image = if crop {

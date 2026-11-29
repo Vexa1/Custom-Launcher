@@ -9,6 +9,9 @@
 use creblox_vm_tests::overlay_spec::{
     self, GamePanel, HudToggles, Live, LiveServer, Panels, ServerPanel, StatsPanel, TrayToggle,
 };
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fixed Unix-ms anchor. Every timer assertion below is arithmetic on this, never on the
 /// wall clock, so a slow CI machine cannot change what the HUD is expected to say.
@@ -250,6 +253,57 @@ fn the_next_repaint_lands_on_the_next_whole_second() {
     // A clock that reads behind the anchor is a zero, not an overflow.
     assert_eq!(overlay_spec::ms_until_next_second(ANCHOR, ANCHOR - 5), 1000);
     assert_eq!(overlay_spec::elapsed_secs(ANCHOR, ANCHOR - 5), 0);
+}
+
+/// The overlay loop can run once a second for a whole session while most ticks produce the
+/// same panels. Identical bytes must not open a temporary file, rename it, or touch the spec
+/// the overlay window is watching.
+#[test]
+fn an_identical_spec_skips_the_atomic_write() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "creblox-overlay-spec-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path: PathBuf = dir.join("overlay-panels-1.json");
+    let text = spec(&resolved());
+
+    assert!(
+        overlay_spec::write_if_changed(&path, &text, "{\"panels\":[]}"),
+        "the first different spec is installed"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("spec exists"), text);
+    let before = fs::metadata(&path).expect("metadata").modified().ok();
+
+    assert!(
+        !overlay_spec::write_if_changed(&path, &text, &text),
+        "the same bytes are a no-op before any file is opened"
+    );
+    assert!(!overlay_spec::needs_write(&text, &text));
+    assert_eq!(
+        fs::metadata(&path).expect("metadata").modified().ok(),
+        before,
+        "the unchanged spec keeps its modification time"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("spec still exists"), text);
+    assert!(
+        !dir.join("overlay-panels-1.json.tmp").exists(),
+        "no temporary file is left behind"
+    );
+
+    let changed = spec(&unresolved());
+    assert!(overlay_spec::needs_write(&text, &changed));
+    assert!(
+        overlay_spec::write_if_changed(&path, &changed, &text),
+        "changed bytes are written"
+    );
+    assert_eq!(fs::read_to_string(&path).expect("updated spec"), changed);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

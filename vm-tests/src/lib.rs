@@ -56,6 +56,9 @@ pub mod thumb_pipeline;
 #[path = "../../src/game_log.rs"]
 pub mod game_log;
 
+#[path = "../../src/log_tail.rs"]
+pub mod log_tail;
+
 #[path = "../../src/inventory.rs"]
 pub mod inventory;
 

@@ -2,6 +2,7 @@ use crate::api::{enc, post_csrf};
 #[cfg(windows)]
 use crate::auth::data_dir;
 use crate::auth::load_settings;
+use crate::log_tail::TailFollower;
 use crate::types::Msg;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -616,13 +617,20 @@ pub fn inspect_player_log_session(path: &Path) -> (LogSessionState, bool, Option
 
 type FullLogInspection = (LogSessionState, bool, Option<u64>, Option<ServerInfo>);
 
+/// One log's inspection state. The follower keeps the byte offset and the parsed lifecycle
+/// state, so an append costs only the new bytes instead of another 512 KB scan.
+struct LogCacheEntry {
+    len: u64,
+    mtime: Option<SystemTime>,
+    follower: TailFollower,
+    result: FullLogInspection,
+}
+
 /// Last inspection per log file, valid while the file's size and mtime are unchanged.
-/// While a game runs the log is polled constantly but rarely changes, so this avoids
-/// re-reading and re-scanning up to 512 KB twice a second.
-fn log_inspection_cache()
--> &'static Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, FullLogInspection)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, Option<SystemTime>, FullLogInspection)>>> =
-        OnceLock::new();
+/// While a game runs the log is polled constantly but rarely changes, so an unchanged file
+/// costs one `stat` and a changed one costs only its appended bytes.
+fn log_inspection_cache() -> &'static Mutex<HashMap<PathBuf, LogCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, LogCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -630,21 +638,76 @@ pub fn inspect_player_log_full(path: &Path) -> FullLogInspection {
     let meta = fs::metadata(path).ok();
     let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
     if let Some((len, mtime)) = stamp {
-        if let Ok(cache) = log_inspection_cache().lock() {
-            if let Some((clen, cmtime, result)) = cache.get(path) {
-                if *clen == len && *cmtime == mtime {
-                    return result.clone();
+        if let Ok(mut cache) = log_inspection_cache().lock() {
+            if let Some(entry) = cache.get_mut(path) {
+                if entry.len == len && entry.mtime == mtime {
+                    return entry.result.clone();
+                }
+                // A rewrite of the same length is not an append: drop the old state and
+                // seed the file again rather than keeping markers from the previous bytes.
+                if entry.len == len {
+                    entry.follower.reset();
+                }
+                if entry.follower.refresh(path, len).is_ok() {
+                    let snapshot = entry.follower.snapshot(len);
+                    let result = (
+                        snapshot.state,
+                        snapshot.is_handoff,
+                        snapshot.place_id,
+                        snapshot.server,
+                    );
+                    entry.len = len;
+                    entry.mtime = mtime;
+                    entry.result = result.clone();
+                    return result;
+                }
+            } else {
+                let mut follower = TailFollower::new();
+                if follower.refresh(path, len).is_ok() {
+                    let snapshot = follower.snapshot(len);
+                    let result = (
+                        snapshot.state,
+                        snapshot.is_handoff,
+                        snapshot.place_id,
+                        snapshot.server,
+                    );
+                    if cache.len() > 16 {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        path.to_path_buf(),
+                        LogCacheEntry {
+                            len,
+                            mtime,
+                            follower,
+                            result: result.clone(),
+                        },
+                    );
+                    return result;
                 }
             }
         }
     }
+    // Unreadable or racing file: fall back to the old bounded read rather than reporting a
+    // false "no session" from a half-observed cache.
     let result = inspect_player_log_full_uncached(path);
     if let Some((len, mtime)) = stamp {
         if let Ok(mut cache) = log_inspection_cache().lock() {
-            if cache.len() > 16 {
-                cache.clear();
+            let mut follower = TailFollower::new();
+            if follower.refresh(path, len).is_ok() {
+                if cache.len() > 16 {
+                    cache.clear();
+                }
+                cache.insert(
+                    path.to_path_buf(),
+                    LogCacheEntry {
+                        len,
+                        mtime,
+                        follower,
+                        result: result.clone(),
+                    },
+                );
             }
-            cache.insert(path.to_path_buf(), (len, mtime, result.clone()));
         }
     }
     result

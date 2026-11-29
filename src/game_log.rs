@@ -117,6 +117,58 @@ const NETWORK_MARKERS: [&str; 7] = [
     "raknet",
 ];
 
+/// Whether one line is a network line that can name a server address.
+///
+/// The incremental watcher uses this to avoid running the full parser on every
+/// unrelated line a Roblox log appends.
+pub fn line_names_server(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    NETWORK_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// The job id and place id on a join banner line.
+///
+/// Kept separate from [`extract_server_info_from_log`] so the incremental scanner can
+/// remember the banner without re-parsing the whole tail.
+pub fn join_banner_parts(line: &str) -> Option<(String, u64)> {
+    let idx = line.find("Joining game ")?;
+    let tail = &line[idx + "Joining game ".len()..];
+    let first = tail.lines().next().unwrap_or(tail);
+    let job_id = first
+        .trim_start()
+        .trim_start_matches('\'')
+        .split(|c: char| c == '\'' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let place_id = first
+        .split(" place ")
+        .nth(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0);
+    Some((job_id, place_id))
+}
+
+/// `universeId` written on one line, for the incremental scanner.
+pub fn universe_id_from_line(line: &str) -> u64 {
+    universe_id_from_log(line)
+}
+
+/// A public address on one network line, using the same spellings as the full parser.
+pub fn public_addr_from_network_line(line: &str) -> Option<(String, u16)> {
+    addr_from_network_lines(line)
+}
+
+/// A loopback address on one network line: the last-resort server for a local session.
+pub fn loopback_addr_from_network_line(line: &str) -> Option<(String, u16)> {
+    loopback_from_network_lines(line)
+}
+
 fn addr_from_network_lines(text: &str) -> Option<(String, u16)> {
     network_line_addr(text, public_addr_in_line)
 }

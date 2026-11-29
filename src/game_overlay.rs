@@ -1693,12 +1693,17 @@ fn build_spec(g: &Shared) -> Value {
 /// Writes the panels file when its bytes changed; `true` when it did.
 fn write_current_spec(g: &mut Shared) -> bool {
     let text = build_spec(g).to_string();
-    if text == g.last_spec {
+    if !crate::overlay_spec::needs_write(&g.last_spec, &text) {
         return false;
     }
-    write_spec(&g.spec_path, &text);
-    g.last_spec = text;
-    true
+    // The temporary file, rename and overlay-window wake-up only happen for changed bytes.
+    // A failed write is not remembered, so the next tick retries instead of silently
+    // leaving the HUD on an old spec forever.
+    if crate::overlay_spec::write_if_changed(&g.spec_path, &text, &g.last_spec) {
+        g.last_spec = text;
+        return true;
+    }
+    false
 }
 
 fn run_loop(shared: Arc<Mutex<Shared>>) {
