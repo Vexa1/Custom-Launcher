@@ -2119,6 +2119,9 @@ impl Creblox {
 
     /// Whether either lane for `id` already has an uploaded texture.
     fn thumb_loaded(&self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
         crate::thumb_pipeline::lane_settled(
             [
                 self.wide.get(&id).map(String::as_str),
@@ -2140,6 +2143,9 @@ impl Creblox {
     /// Both lanes count: a card can be painted from its square icon while its wide cover is
     /// missing, and a Home icon row must not re-resolve it on every background refresh.
     fn thumb_settled(&self, id: u64) -> bool {
+        if id == 0 {
+            return false;
+        }
         crate::thumb_pipeline::lane_settled(
             [
                 self.wide.get(&id).map(String::as_str),
@@ -2195,7 +2201,16 @@ impl Creblox {
         }
         // Remember what is actually on screen (or in the lookahead band) before the settled
         // filter below: `Msg::Thumbs` uses this to download only pictures that are wanted.
-        self.thumb_visible_ids = visible.iter().chain(lookahead.iter()).copied().collect();
+        let next_visible: HashSet<u64> = visible.iter().chain(lookahead.iter()).copied().collect();
+        let visible_changed = next_visible != self.thumb_visible_ids;
+        self.thumb_visible_ids = next_visible;
+        if visible_changed {
+            // A URL can have been resolved while its card was off screen (a Home icon row
+            // that only appeared after the wide grid). The old `Msg::Thumbs` pass had no
+            // permission to download it, so entering the viewport is the moment to hand
+            // every resolved URL for these ids to the download pool.
+            self.enqueue_thumb_downloads();
+        }
         // Every card still on screen counts as a use of its texture, so the byte-capped LRU
         // evicts a row the user scrolled away from - never one they are looking at.
         let mut used: Vec<String> = Vec::new();
@@ -2362,7 +2377,7 @@ impl Creblox {
             !url.trim().is_empty() && !app.thumb_busy(url)
         };
         for (uid, url) in &self.wide {
-            if !self.thumb_visible_ids.contains(uid) {
+            if *uid == 0 || !self.thumb_visible_ids.contains(uid) {
                 continue;
             }
             if wanted(url, self) {
@@ -2373,7 +2388,7 @@ impl Creblox {
             }
         }
         for (uid, url) in &self.icon {
-            if !self.thumb_visible_ids.contains(uid) {
+            if *uid == 0 || !self.thumb_visible_ids.contains(uid) {
                 continue;
             }
             if wanted(url, self) {
@@ -3143,7 +3158,7 @@ impl Creblox {
                         sync.fallback_recent
                     };
                     if let Some(v) = next_recent {
-                        thumb_ids.extend(v.iter().map(|g| g.universe_id));
+                        thumb_ids.extend(crate::home_hydrate::thumbnail_ids(&v));
                         let next_ids: Vec<u64> = v
                             .iter()
                             .filter(|g| g.place_id > 0)
@@ -3179,7 +3194,7 @@ impl Creblox {
                         sync.fallback_favs
                     };
                     if let Some(v) = next_favs {
-                        thumb_ids.extend(v.iter().map(|g| g.universe_id));
+                        thumb_ids.extend(crate::home_hydrate::thumbnail_ids(&v));
                         let next_ids: Vec<u64> = v
                             .iter()
                             .filter(|g| g.place_id > 0)
@@ -3208,7 +3223,7 @@ impl Creblox {
                     }
                     let mut replaced = false;
                     for (uid, url) in wide {
-                        if url.trim().is_empty() {
+                        if uid == 0 || url.trim().is_empty() {
                             continue;
                         }
                         let cached = self.wide.get(&uid).cloned();
@@ -3248,7 +3263,7 @@ impl Creblox {
                         }
                     }
                     for (uid, url) in icon {
-                        if url.trim().is_empty() {
+                        if uid == 0 || url.trim().is_empty() {
                             continue;
                         }
                         let cached = self.icon.get(&uid).cloned();

@@ -394,7 +394,7 @@ impl BodyColorTarget {
 
 #[derive(Clone, Debug, Default)]
 pub struct OmniHome {
-    pub continue_unis: Option<Vec<u64>>,
+    pub continue_refs: Option<Vec<crate::home_hydrate::OmniGameRef>>,
     pub topics: Vec<(String, Vec<u64>)>,
 }
 

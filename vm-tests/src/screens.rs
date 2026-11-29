@@ -1315,7 +1315,7 @@ pub fn settings_updates_prebuilt_wait(ui: &mut egui::Ui, probe: &mut Probe) {
                     ui,
                     probe,
                     "settings.updates.prebuilt.title",
-                    "New version building: v0.5.78",
+                    "New version building: v0.5.79",
                     14.0,
                 );
                 ui.add_space(6.0);

@@ -546,7 +546,7 @@ pub fn fetch_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
         Some("https://www.roblox.com/"),
     )?;
     let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-    let mut continue_unis = None;
+    let mut continue_refs = None;
     let mut topics = Vec::new();
     for s in v["sorts"].as_array().into_iter().flatten() {
         let topic = str_of(&s["topic"]);
@@ -556,9 +556,18 @@ pub fn fetch_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
         if treatment.eq_ignore_ascii_case("Sponsored") || lower_topic.contains("sponsored") {
             continue;
         }
+        let is_continue = topic.eq_ignore_ascii_case("Continue") || topic_id == 100000003;
+        let recommendation_list = s["recommendationList"].as_array().into_iter().flatten();
+        if is_continue {
+            if continue_refs.is_none() {
+                let items: Vec<Value> = recommendation_list.cloned().collect();
+                continue_refs = Some(crate::home_hydrate::refs_from_recommendation_list(&items));
+            }
+            continue;
+        }
         let mut row_unis = Vec::new();
         let mut seen = HashSet::new();
-        for item in s["recommendationList"].as_array().into_iter().flatten() {
+        for item in recommendation_list {
             if item["contentType"].as_str() != Some("Game") {
                 continue;
             }
@@ -574,17 +583,12 @@ pub fn fetch_omni_home(sid: &str, cookie: &str) -> Result<OmniHome, String> {
                 }
             }
         }
-        let is_continue = topic.eq_ignore_ascii_case("Continue") || topic_id == 100000003;
-        if is_continue {
-            if continue_unis.is_none() {
-                continue_unis = Some(row_unis);
-            }
-        } else if !topic.is_empty() && !row_unis.is_empty() {
+        if !topic.is_empty() && !row_unis.is_empty() {
             topics.push((topic, row_unis));
         }
     }
     Ok(OmniHome {
-        continue_unis,
+        continue_refs,
         topics,
     })
 }
@@ -794,37 +798,16 @@ pub fn games_by_universe(ids: &[u64]) -> Vec<Game> {
             .collect()
     });
     for (games_json, votes_json) in fetched {
-        if let Some(v) = games_json {
-            for g in v["data"].as_array().into_iter().flatten() {
-                let Some(id) = g["id"].as_u64() else { continue };
-                let place_id = g["rootPlaceId"].as_u64().unwrap_or(0);
-                remember_place_universe(place_id, id);
-                let mut game = Game {
-                    universe_id: id,
-                    place_id,
-                    name: str_of(&g["name"]),
-                    creator: str_of(&g["creator"]["name"]),
-                    creator_verified: g["creator"]["hasVerifiedBadge"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    playing: g["playing"].as_u64().unwrap_or(0),
-                    up: 0,
-                    down: 0,
-                    description: str_of(&g["description"]),
-                    ..Game::default()
-                };
-                // Votes arrive in a second response; the label is refreshed after they do.
-                crate::chart_feed::fill_labels(&mut game);
-                by_id.insert(id, game);
-            }
+        let Some(v) = games_json else { continue };
+        let mut games = crate::home_hydrate::games_from_details(&v);
+        if let Some(votes) = votes_json {
+            // Votes arrive in a second response. Both labels are refreshed after they are
+            // applied, so a Continue card never keeps the details-only `--` rating.
+            crate::home_hydrate::apply_votes(&mut games, &votes);
         }
-        if let Some(v) = votes_json {
-            for x in v["data"].as_array().into_iter().flatten() {
-                if let Some(game) = x["id"].as_u64().and_then(|id| by_id.get_mut(&id)) {
-                    game.up = x["upVotes"].as_u64().unwrap_or(0);
-                    game.down = x["downVotes"].as_u64().unwrap_or(0);
-                }
-            }
+        for game in games {
+            remember_place_universe(game.place_id, game.universe_id);
+            by_id.insert(game.universe_id, game);
         }
     }
     ids.iter().filter_map(|id| by_id.get(id).cloned()).collect()
@@ -852,6 +835,97 @@ pub fn games_by_places(places: &[u64]) -> Vec<Game> {
         .filter_map(|p| universe_of_place(*p))
         .collect();
     games_by_universe(&unis)
+}
+
+/// Resolves place ids to universe ids for the Continue row.
+///
+/// `multiget-place-details` takes the whole batch and, when the cookie is accepted, returns
+/// each place's universe id in one request. Anything Roblox leaves out is resolved through
+/// the public place-to-universe endpoint in parallel. Only positive ids are remembered.
+pub fn resolve_place_universes(
+    places: &[u64],
+    cookie: Option<&str>,
+) -> HashMap<u64, u64> {
+    let mut resolved = HashMap::new();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for &place in places {
+        if place == 0 || !seen.insert(place) {
+            continue;
+        }
+        if let Some(universe) = cached_universe_of_place(place) {
+            resolved.insert(place, universe);
+        } else {
+            missing.push(place);
+        }
+    }
+
+    let mut batch_missing = Vec::new();
+    for chunk in missing.chunks(50) {
+        let list = join(chunk);
+        let url = format!(
+            "https://games.roblox.com/v1/games/multiget-place-details?placeIds={list}"
+        );
+        let response = match cookie {
+            Some(c) => auth_get_json(&url, Some(c)),
+            None => get_json(&url),
+        };
+        let Some(value) = response.ok() else {
+            batch_missing.extend_from_slice(chunk);
+            continue;
+        };
+        let items = value
+            .as_array()
+            .map(Vec::as_slice)
+            .or_else(|| value["data"].as_array().map(Vec::as_slice))
+            .unwrap_or(&[]);
+        for item in items {
+            let place = val_u64(&item["placeId"]).unwrap_or(0);
+            let universe = val_u64(&item["universeId"]).unwrap_or(0);
+            if place > 0 && universe > 0 {
+                remember_place_universe(place, universe);
+                resolved.insert(place, universe);
+            }
+        }
+        batch_missing.extend(chunk.iter().copied().filter(|p| !resolved.contains_key(p)));
+    }
+
+    let fallback: Vec<(u64, Option<u64>)> = thread::scope(|s| {
+        let jobs: Vec<_> = batch_missing
+            .iter()
+            .map(|place| s.spawn(move || (*place, universe_of_place(*place))))
+            .collect();
+        jobs.into_iter()
+            .filter_map(|job| job.join().ok())
+            .collect()
+    });
+    for (place, universe) in fallback {
+        if let Some(universe) = universe.filter(|u| *u > 0) {
+            remember_place_universe(place, universe);
+            resolved.insert(place, universe);
+        }
+    }
+    resolved
+}
+
+/// Turns Continue refs into cards, resolving place-only entries first.
+fn hydrate_continue_refs(refs: &[crate::home_hydrate::OmniGameRef], cookie: &str) -> Vec<Game> {
+    use crate::home_hydrate::{ordered_universe_ids, plan_hydration};
+
+    let mut place_universe = HashMap::new();
+    let (_, missing) = plan_hydration(refs, &place_universe);
+    if !missing.is_empty() {
+        let found = resolve_place_universes(&missing, Some(cookie));
+        for game in refs {
+            if game.universe_id == 0 && game.place_id > 0 {
+                if let Some(&universe) = found.get(&game.place_id) {
+                    place_universe.insert(game.place_id, universe);
+                }
+            }
+        }
+    }
+    let universe_ids = ordered_universe_ids(refs, &place_universe);
+    games_by_universe(&universe_ids)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1230,7 +1304,7 @@ pub fn fetch_saved_synced(
         let h_omni = s.spawn(|| {
             fetch_omni_home(&new_session_id(), cookie)
                 .ok()
-                .and_then(|o| o.continue_unis)
+                .and_then(|o| o.continue_refs)
         });
         let favs = uid.and_then(|id| fetch_user_favorite_games(id, cookie).ok());
         (h_omni.join().ok().flatten(), favs)
@@ -1260,10 +1334,9 @@ pub fn fetch_saved_synced(
 
     let mut all_unis = Vec::new();
     let mut seen = HashSet::new();
-    for &u in omni_continue
+    for &u in remote_fav_unis
         .iter()
         .flatten()
-        .chain(remote_fav_unis.iter().flatten())
         .chain(local_recent_unis.iter())
         .chain(local_fav_unis.iter())
     {
@@ -1290,7 +1363,17 @@ pub fn fetch_saved_synced(
         }
     };
 
-    let remote_recent = omni_continue.as_deref().and_then(resolve_list);
+    let remote_recent = omni_continue.as_deref().and_then(|refs| {
+        if refs.is_empty() {
+            return Some(Vec::new());
+        }
+        let cards = hydrate_continue_refs(refs, cookie);
+        if cards.is_empty() {
+            None
+        } else {
+            Some(cards)
+        }
+    });
     let fallback_recent = if local_recent_unis.is_empty() {
         None
     } else {

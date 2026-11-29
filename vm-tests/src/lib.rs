@@ -38,6 +38,9 @@ pub mod avatar_sync;
 #[path = "../../src/chart_feed.rs"]
 pub mod chart_feed;
 
+#[path = "../../src/home_hydrate.rs"]
+pub mod home_hydrate;
+
 #[path = "../../src/friend_names.rs"]
 pub mod friend_names;
 
