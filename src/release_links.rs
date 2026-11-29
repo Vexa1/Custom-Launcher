@@ -99,6 +99,15 @@ pub fn zip_checksum(notes: &str, zip_url: &str, from_asset: bool) -> Option<Stri
     }
 }
 
+/// A macOS source overlay: the small `...-update.zip`, not the full project zip.
+pub fn is_macos_update_zip(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        && lower.contains("update")
+        && !lower.contains("full")
+        && is_macos_zip(name)
+}
+
 /// The one file name a release must use for its prebuilt Intel macOS app.
 pub fn macos_app_zip_name(version: &str) -> String {
     format!("CREBLOX-{version}-macos-x64.zip")
@@ -186,14 +195,19 @@ pub fn pick_zip_asset<'a>(
     windows: bool,
     version: Option<&str>,
 ) -> Option<ZipAsset<'a>> {
-    assets.iter().copied().find(|asset| {
-        if !windows {
-            return is_macos_zip(asset.name);
-        }
-        match version {
-            Some(version) => is_windows_zip_for(asset.name, version),
-            None => is_windows_zip(asset.name),
-        }
+    if !windows {
+        // Prefer the overlay even when the full project zip is listed first: the overlay is
+        // the archive the in-app update was designed around, and GitHub returns assets
+        // alphabetically, which puts `-full.zip` ahead of `-update.zip`.
+        return assets
+            .iter()
+            .copied()
+            .find(|asset| is_macos_update_zip(asset.name))
+            .or_else(|| assets.iter().copied().find(|asset| is_macos_zip(asset.name)));
+    }
+    assets.iter().copied().find(|asset| match version {
+        Some(version) => is_windows_zip_for(asset.name, version),
+        None => is_windows_zip(asset.name),
     })
 }
 

@@ -96,6 +96,36 @@ fn without_a_prebuilt_app_the_source_overlay_is_the_only_candidate() {
 }
 
 #[test]
+fn the_source_fallback_is_the_small_update_zip_not_the_full_build() {
+    // GitHub lists release assets alphabetically, so `-full.zip` comes before `-update.zip`.
+    // Both are source trees; only the overlay is the in-app update's fallback.
+    let full_name = format!("CREBLOX-{VERSION}-full.zip");
+    let assets = [
+        release_links::ZipAsset {
+            name: &full_name,
+            url: FULL_URL,
+            size: 730_944,
+        },
+        release_links::ZipAsset {
+            name: UPDATE_NAME,
+            url: UPDATE_URL,
+            size: 412_345,
+        },
+        release_links::ZipAsset {
+            name: APP_NAME,
+            url: APP_URL,
+            size: 3_400_000,
+        },
+    ];
+
+    let picked =
+        release_links::pick_zip_asset(&assets, false, Some(VERSION)).expect("the source fallback");
+    assert_eq!(picked.name, UPDATE_NAME);
+    assert_eq!(picked.url, UPDATE_URL);
+    assert_ne!(picked.name, full_name.as_str());
+}
+
+#[test]
 fn the_source_link_never_becomes_the_prebuilt_one() {
     let notes = notes_with_prebuilt();
 
