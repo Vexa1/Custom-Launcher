@@ -1,22 +1,22 @@
 use crate::app::Creblox;
 use crate::auth::{data_dir, save_settings, write_ids};
 use crate::fastflags::{
-    LightingMode, RendererMode, export_effective_flags_json, format_flag_value,
-    import_custom_flags_json, parse_flag_value, save_fastflags, sync_client_fastflags,
+    export_effective_flags_json, format_flag_value, import_custom_flags_json, parse_flag_value,
+    save_fastflags, sync_client_fastflags, LightingMode, RendererMode,
 };
 use crate::roblox_process::{
     apply_fps_setting, close_tray_roblox_processes, find_player, handler_status, register, restore,
 };
 use crate::theme::{
-    BLUE, GREEN, ORANGE, Palette, RED, THEME_PRESETS, accent_color, apply_theme, card_frame,
-    effective_dark_mode, is_dark_color, pal,
+    accent_color, apply_theme, card_frame, effective_dark_mode, is_dark_color, pal, Palette, BLUE,
+    GREEN, ORANGE, RED, THEME_PRESETS,
 };
 use crate::tray::set_startup;
 use crate::types::{Action, BgMode, Settings, TextColorMode};
 use crate::ui::page_login::draw_login_marquee;
 use crate::ui::update_card;
 use crate::ui::widgets::*;
-use crate::updater::{CREBLOX_RELEASES_URL, UpdateKind};
+use crate::updater::{UpdateKind, CREBLOX_RELEASES_URL};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 use std::sync::atomic::Ordering;
 
@@ -34,6 +34,21 @@ pub const SETTINGS_SECTIONS: [&str; 9] = [
 ];
 
 /// Bytes as a short human string for the cache readout: `912 B`, `41.2 KB`, `17.3 MB`.
+/// One overlay panel: a real collapsing section so a long Overlay tab stays scannable.
+/// `default_open` only seeds the first frame; the user's expand/collapse choice is kept
+/// by egui after that.
+fn overlay_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    egui::CollapsingHeader::new(egui::RichText::new(title).size(14.0).strong())
+        .id_salt(title)
+        .default_open(default_open)
+        .show(ui, body);
+}
+
 fn cache_size(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -91,8 +106,7 @@ fn launcher_meter(
             track.min,
             egui::vec2(track.width() * ratio.clamp(0.0, 1.0), track.height()),
         );
-        ui.painter()
-            .rect_filled(fill, CornerRadius::same(4), color);
+        ui.painter().rect_filled(fill, CornerRadius::same(4), color);
     });
 }
 
@@ -985,13 +999,11 @@ impl Creblox {
             );
             ui.add_space(6.0);
             let master = self.settings.animations_enabled;
-            changed |= toggle_switch(
-                ui,
-                &mut self.settings.animations_enabled,
-                "All animations",
-            )
-            .on_hover_text("Master switch: off means no fades, no slides and no moving UI at all.")
-            .changed();
+            changed |= toggle_switch(ui, &mut self.settings.animations_enabled, "All animations")
+                .on_hover_text(
+                    "Master switch: off means no fades, no slides and no moving UI at all.",
+                )
+                .changed();
             ui.add_enabled_ui(master, |ui| {
                 ui.indent("anim_details", |ui| {
                     changed |= toggle_switch(
@@ -1040,6 +1052,11 @@ impl Creblox {
             ui.label(RichText::new("In-Game Overlay & Launch Behavior").size(17.0).strong());
             ui.add_space(6.0);
 
+            overlay_section(
+                ui,
+                "Server popup",
+                self.settings.overlay_enabled,
+                |ui| {
             changed |= ui
                 .checkbox(
                     &mut self.settings.overlay_enabled,
@@ -1104,6 +1121,8 @@ impl Creblox {
                 "Overlays are drawn above the game window (including fullscreen), only while Roblox is in front, and cannot be clicked. Changes apply live, even in the middle of a game."
                     .to_string(),
             );
+                },
+            );
 
             ui.add_space(10.0);
             ui.separator();
@@ -1111,6 +1130,11 @@ impl Creblox {
 
             let corner_labels = ["Top left", "Top right", "Bottom left", "Bottom right"];
 
+            overlay_section(
+                ui,
+                "Party HUD",
+                self.settings.party_overlay,
+                |ui| {
             changed |= toggle_switch(
                 ui,
                 &mut self.settings.party_overlay,
@@ -1138,7 +1162,15 @@ impl Creblox {
                 "Green means the member is in this exact server, grey that they are still loading in, red that their connection dropped."
                     .to_string(),
             );
+                },
+            );
 
+            ui.add_space(8.0);
+            overlay_section(
+                ui,
+                "Live stats",
+                self.settings.overlay_stats_enabled,
+                |ui| {
             changed |= ui
                 .checkbox(
                     &mut self.settings.overlay_stats_enabled,
@@ -1202,8 +1234,15 @@ impl Creblox {
                     );
                 });
             });
+                },
+            );
 
             ui.add_space(8.0);
+            overlay_section(
+                ui,
+                "FastFlags overlay",
+                self.settings.overlay_flags_enabled,
+                |ui| {
             changed |= ui
                 .checkbox(
                     &mut self.settings.overlay_flags_enabled,
@@ -1236,8 +1275,15 @@ impl Creblox {
                     });
                 });
             });
+                },
+            );
 
             ui.add_space(8.0);
+            overlay_section(
+                ui,
+                "Game info",
+                self.settings.overlay_game_enabled,
+                |ui| {
             changed |= ui
                 .checkbox(
                     &mut self.settings.overlay_game_enabled,
@@ -1262,8 +1308,15 @@ impl Creblox {
                     });
                 });
             });
+                },
+            );
 
             ui.add_space(8.0);
+            overlay_section(
+                ui,
+                "Crosshair",
+                self.settings.crosshair_enabled,
+                |ui| {
             changed |= ui
                 .checkbox(
                     &mut self.settings.crosshair_enabled,
@@ -1329,6 +1382,8 @@ impl Creblox {
                     );
                 });
             });
+                },
+            );
 
             ui.add_space(10.0);
             ui.separator();
@@ -1632,7 +1687,11 @@ impl Creblox {
                 "Disable post-processing (bloom/blur)",
             );
             toggle_switch(ui, &mut self.fastflags.disable_grass, "Disable 3D grass");
-            toggle_switch(ui, &mut self.fastflags.disable_telemetry, "Disable telemetry");
+            toggle_switch(
+                ui,
+                &mut self.fastflags.disable_telemetry,
+                "Disable telemetry",
+            );
             toggle_switch(
                 ui,
                 &mut self.fastflags.show_fps,
@@ -1728,7 +1787,11 @@ impl Creblox {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .button(RichText::new("Remove").size(11.0).color(crate::theme::text_ink(ui, RED)))
+                                .button(
+                                    RichText::new("Remove")
+                                        .size(11.0)
+                                        .color(crate::theme::text_ink(ui, RED)),
+                                )
                                 .clicked()
                             {
                                 self.fastflags.custom_flags.remove(&k);
@@ -1865,11 +1928,7 @@ impl Creblox {
                             self.settings.bg_color == pack.bg_color
                         };
 
-                    let dot = Color32::from_rgb(
-                        pack.accent[0],
-                        pack.accent[1],
-                        pack.accent[2],
-                    );
+                    let dot = Color32::from_rgb(pack.accent[0], pack.accent[1], pack.accent[2]);
                     // A miniature of the real UI: chrome strip, canvas, one card and the
                     // preset accent. It answers "what will this look like?" without making
                     // the user apply all six in turn.
@@ -1877,11 +1936,7 @@ impl Creblox {
                     let canvas = if pack.bg_mode == BgMode::ThemeDefault {
                         preview.bg
                     } else {
-                        Color32::from_rgb(
-                            pack.bg_color[0],
-                            pack.bg_color[1],
-                            pack.bg_color[2],
-                        )
+                        Color32::from_rgb(pack.bg_color[0], pack.bg_color[1], pack.bg_color[2])
                     };
                     let resp = egui::Frame::new()
                         .fill(if is_active {
@@ -1898,10 +1953,8 @@ impl Creblox {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(96.0, 58.0),
-                                    Sense::hover(),
-                                );
+                                let (rect, _) =
+                                    ui.allocate_exact_size(egui::vec2(96.0, 58.0), Sense::hover());
                                 let painter = ui.painter_at(rect);
                                 painter.rect_filled(rect, 6.0, canvas);
                                 let chrome = egui::Rect::from_min_size(
@@ -3461,7 +3514,11 @@ fn choose_image_file() -> Option<String> {
             return None;
         }
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() { None } else { Some(path) }
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
