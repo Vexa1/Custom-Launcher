@@ -4,13 +4,16 @@
 //! * a tab is fetched only when it is opened, and only if it is not cached (LRU, 8 tabs);
 //! * the grid is `ScrollArea::show_rows`, so only the visible rows are laid out, whatever
 //!   the inventory size;
-//! * thumbnails are started for visible cards only, three per frame, so a scroll cannot
-//!   enqueue thousands of texture uploads at once. The launcher's RAM budget
-//!   ([`crate::app`]'s `enforce_ram_cache_budget`) still owns eviction.
+//! * thumbnails are started for visible cards only, newest row first, so a scroll cannot
+//!   enqueue thousands of texture requests at once;
+//! * decoded thumbnails wait in a byte-capped queue and are uploaded a handful per frame, the
+//!   CPU pixels dropped the moment the GPU has them;
+//! * the uploaded lane is byte-capped and evicts assets the user scrolled past before any
+//!   card that is still on screen, exactly like the game-card lane.
 //!
 //! A private inventory is a terminal state: the error is cached, so the tab never retries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -28,9 +31,6 @@ use crate::types::Action;
 /// Ids per inventory thumbnail batch: the same 100 the metadata endpoints accept, so a
 /// full grid page costs one call per kind instead of one per card.
 pub const THUMBS_PER_BATCH: usize = crate::thumb_pipeline::MAX_BATCH;
-/// Decoded thumbnails kept alive. Beyond this the oldest texture is dropped; scrolling back
-/// re-fetches, which is cheaper than an unbounded texture atlas on a RAM-budgeted launcher.
-pub const THUMB_TEXTURE_CAP: usize = 320;
 /// Tabs kept in memory (most recent last). One user's five tabs fit with room for a second.
 pub const TAB_CACHE_CAPACITY: usize = 8;
 
@@ -54,10 +54,18 @@ pub struct InventoryView {
     retry_at: Option<Instant>,
     /// Decoded thumbnails, keyed by asset id.
     thumbs: HashMap<u64, egui::TextureHandle>,
+    /// Exact RGBA bytes held by `thumbs`, so the lane can enforce its own byte cap.
+    thumb_bytes: usize,
     /// Ids already requested (in flight, done or failed): an asset is asked for once.
     thumb_requested: HashSet<u64>,
     /// Insertion order, so the texture cap can drop the oldest one.
     thumb_order: Vec<u64>,
+    /// Decoded thumbnails waiting for an upload slot.
+    thumb_pending: VecDeque<(u64, egui::ColorImage)>,
+    /// Bytes held by `thumb_pending`.
+    thumb_pending_bytes: usize,
+    /// Asset ids the grid drew this frame; their textures survive eviction.
+    thumb_visible: HashSet<u64>,
     /// The thumbnail batch in flight, if any.
     thumb_rx: Option<Receiver<Vec<(u64, egui::ColorImage)>>>,
     cookie: Option<String>,
@@ -75,15 +83,19 @@ impl InventoryView {
             in_flight: None,
             retry_at: None,
             thumbs: HashMap::new(),
+            thumb_bytes: 0,
             thumb_requested: HashSet::new(),
             thumb_order: Vec::new(),
+            thumb_pending: VecDeque::new(),
+            thumb_pending_bytes: 0,
+            thumb_visible: HashSet::new(),
             thumb_rx: None,
             cookie,
             open: true,
         }
     }
 
-    /// Uploads the thumbnails a worker finished decoding, and keeps the atlas bounded.
+    /// Queues the thumbnails a worker finished decoding; `pump_thumbs` uploads them.
     fn poll_thumbs(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.thumb_rx.take() else {
             return;
@@ -91,18 +103,17 @@ impl InventoryView {
         match rx.try_recv() {
             Ok(batch) => {
                 for (id, image) in batch {
-                    let texture = ctx.load_texture(
-                        format!("creblox-inventory-thumb-{id}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    if self.thumbs.insert(id, texture).is_none() {
-                        self.thumb_order.push(id);
+                    let bytes = image.width() * image.height() * 4;
+                    // Past the pending cap the picture is dropped instead of decoded into a
+                    // growing queue; forgetting it lets a later frame ask again.
+                    if self.thumb_pending_bytes + bytes
+                        > crate::thumb_pipeline::INVENTORY_PENDING_BYTES
+                    {
+                        self.thumb_requested.remove(&id);
+                        continue;
                     }
-                }
-                while self.thumb_order.len() > THUMB_TEXTURE_CAP {
-                    let oldest = self.thumb_order.remove(0);
-                    self.thumbs.remove(&oldest);
+                    self.thumb_pending_bytes += bytes;
+                    self.thumb_pending.push_back((id, image));
                 }
                 ctx.request_repaint();
             }
@@ -112,6 +123,94 @@ impl InventoryView {
             }
             Err(TryRecvError::Disconnected) => {}
         }
+    }
+
+    /// Uploads a few ready textures, then evicts the oldest off-screen ones over the cap.
+    ///
+    /// The CPU `ColorImage` is moved into `load_texture` and dropped right there: a decoded
+    /// picture never lives in a second map beside its GPU handle, which is what used to double
+    /// the inventory's memory while scrolling.
+    fn pump_thumbs(&mut self, ctx: &egui::Context) {
+        use crate::thumb_pipeline::UPLOADS_PER_FRAME;
+        // A row the user has already scrolled past does not get its picture uploaded.
+        if !self.thumb_visible.is_empty() && !self.thumb_pending.is_empty() {
+            let visible = std::mem::take(&mut self.thumb_visible);
+            let pending = std::mem::take(&mut self.thumb_pending);
+            let mut kept_bytes = 0;
+            for (id, image) in pending {
+                if visible.contains(&id) {
+                    kept_bytes += image.width() * image.height() * 4;
+                    self.thumb_pending.push_back((id, image));
+                } else {
+                    self.thumb_requested.remove(&id);
+                }
+            }
+            self.thumb_pending_bytes = kept_bytes;
+            self.thumb_visible = visible;
+        }
+        let mut uploaded = 0;
+        while uploaded < UPLOADS_PER_FRAME {
+            let Some((id, image)) = self.thumb_pending.pop_front() else {
+                break;
+            };
+            let bytes = image.width() * image.height() * 4;
+            self.thumb_pending_bytes = self.thumb_pending_bytes.saturating_sub(bytes);
+            if self.thumbs.contains_key(&id) {
+                continue;
+            }
+            let texture = ctx.load_texture(
+                format!("creblox-inventory-thumb-{id}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.thumb_bytes = self.thumb_bytes.saturating_add(bytes);
+            if self.thumbs.insert(id, texture).is_none() {
+                self.thumb_order.push(id);
+            }
+            uploaded += 1;
+        }
+        // Off-screen first, exactly like the card lane.
+        let mut protected = false;
+        while self.thumb_bytes > crate::thumb_pipeline::INVENTORY_TEXTURE_BYTES {
+            let pick = self
+                .thumb_order
+                .iter()
+                .position(|id| protected || !self.thumb_visible.contains(id));
+            let Some(pos) = pick else {
+                if protected {
+                    break;
+                }
+                // Everything left is on screen: the byte cap still wins, oldest first.
+                protected = true;
+                continue;
+            };
+            let id = self.thumb_order.remove(pos);
+            if let Some(tex) = self.thumbs.remove(&id) {
+                let [w, h] = tex.size();
+                self.thumb_bytes = self.thumb_bytes.saturating_sub(w * h * 4);
+            }
+            self.thumb_requested.remove(&id);
+        }
+        if !self.thumb_pending.is_empty() {
+            // Keep uploading while there is work: the grid fills in over the next frames.
+            ctx.request_repaint();
+        }
+    }
+
+    /// Every uploaded inventory texture's RGBA bytes, for the launcher-wide RAM budget.
+    pub fn texture_bytes(&self) -> usize {
+        self.thumb_bytes
+    }
+
+    /// Drops every decoded and uploaded inventory thumbnail.
+    pub fn reset_thumbs(&mut self) {
+        self.thumbs.clear();
+        self.thumb_bytes = 0;
+        self.thumb_order.clear();
+        self.thumb_pending.clear();
+        self.thumb_pending_bytes = 0;
+        self.thumb_requested.clear();
+        self.thumb_rx = None;
     }
 
     /// Starts one thumbnail batch for the cards that are on screen right now.
@@ -124,7 +223,9 @@ impl InventoryView {
             return;
         }
         let mut batch: Vec<(u64, ThumbKind)> = Vec::new();
-        for (id, kind) in visible {
+        // LIFO like the game grid: the last card drawn is the one that just scrolled into
+        // view, so it is asked for first.
+        for (id, kind) in visible.iter().rev() {
             if *id == 0 || self.thumbs.contains_key(id) {
                 continue;
             }
@@ -306,6 +407,7 @@ impl InventoryView {
         }
 
         self.poll_thumbs(ctx);
+        self.pump_thumbs(ctx);
         let screen = ctx.input(|i| i.content_rect());
         // The scrim belongs on the *middle* layer: above the page, strictly below this
         // foreground modal. Painted on the foreground layer it was ordered against the modal
@@ -433,6 +535,7 @@ impl InventoryView {
             *open = false;
             return acts;
         }
+        self.thumb_visible = visible.iter().map(|(id, _)| *id).collect();
         self.request_thumbs(ctx, &visible);
         if tab_changed {
             self.start(false);

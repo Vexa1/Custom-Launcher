@@ -756,7 +756,7 @@ pub enum Msg {
     MyProfile(u64, Result<FriendProfile, String>),
     /// Decoded, card-sized thumbnails from the download pool: `(imageUrl, pixels)`. Pixels
     /// are uploaded a few per frame, never all at once.
-    ThumbPixels(Vec<(String, egui::ColorImage)>),
+    ThumbPixels(Vec<(u64, String, egui::ColorImage)>),
     BioSaved(Result<String, String>),
     FriendProfile(u64, Result<FriendProfile, String>),
     FriendSearchResult(bool, Result<UserSearchPage, String>),

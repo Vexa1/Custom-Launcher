@@ -99,6 +99,9 @@ pub struct Creblox {
     /// download a resolved URL, so a refresh cannot pull hundreds of off-screen pictures
     /// back into RAM (and evict the rows the user is looking at).
     pub thumb_visible_ids: HashSet<u64>,
+    /// The same ids, shared with the download workers: a job for a row the user has already
+    /// scrolled past is dropped before its request or decode starts.
+    pub thumb_viewport: crate::thumb_pipeline::Viewport,
     /// Image URLs the launcher downloads itself. Cards show a placeholder for these instead
     /// of handing them back to egui's loader, so nothing is fetched twice.
     pub thumb_owned: HashSet<String>,
@@ -523,6 +526,7 @@ impl Creblox {
             profile_cache: crate::profile_cache::ProfileCache::new(),
             thumb_queue: crate::thumb_pipeline::ThumbQueue::new(),
             thumb_visible_ids: HashSet::new(),
+            thumb_viewport: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             thumb_owned: HashSet::new(),
             thumb_owned_dirty: false,
             thumb_pixels: std::collections::VecDeque::new(),
@@ -2254,8 +2258,13 @@ impl Creblox {
         // filter below: `Msg::Thumbs` uses this to download only pictures that are wanted.
         let next_visible: HashSet<u64> = visible.iter().chain(lookahead.iter()).copied().collect();
         let visible_changed = next_visible != self.thumb_visible_ids;
-        self.thumb_visible_ids = next_visible;
+        self.thumb_visible_ids = next_visible.clone();
         if visible_changed {
+            // The download workers see the same set: a job for a row that is no longer here
+            // is dropped before its request or decode instead of finishing invisibly.
+            if let Ok(mut alive) = self.thumb_viewport.lock() {
+                *alive = next_visible;
+            }
             // A URL can have been resolved while its card was off screen (a Home icon row
             // that only appeared after the wide grid). The old `Msg::Thumbs` pass had no
             // permission to download it, so entering the viewport is the moment to hand
@@ -2329,9 +2338,24 @@ impl Creblox {
             self.thumb_tex_dirty = true;
             uploaded += 1;
         }
+        // The cards the grid is drawing this frame keep their textures: over the byte cap,
+        // eviction takes a row the user scrolled past, and only falls back to an on-screen
+        // one if those alone exceed 64 MB.
+        let keep: HashSet<String> = if self.thumb_budget.card_bytes()
+            > crate::thumb_pipeline::CARD_TEXTURE_BYTES
+        {
+            self.thumb_visible_ids
+                .iter()
+                .flat_map(|id| [self.wide.get(id), self.icon.get(id)])
+                .flatten()
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut evicted_shown = false;
         let mut evicted_pass = false;
-        for old in self.thumb_budget.evictions() {
+        for old in self.thumb_budget.evictions_keeping(&keep) {
             if self.thumb_gallery.remove(&old)
                 && self.shown_gallery_url().as_deref() == Some(old.as_str())
             {
@@ -2372,6 +2396,15 @@ impl Creblox {
             // Keep uploading while there is work: the grid fills in over the next frames
             // instead of waiting for the next input event.
             self.ctx.request_repaint();
+        }
+        // A screen can resolve more URLs than one download batch may take. When that batch
+        // finishes, hand the rest of the visible set over instead of waiting for the user to
+        // scroll; the check is for an empty pool, not a spare slot, so this is one extra pass
+        // per batch rather than one per frame.
+        if self.thumb_downloading.is_empty()
+            && self.thumb_pixels.len() < crate::thumb_pipeline::MAX_PENDING_IMAGES
+        {
+            self.enqueue_thumb_downloads();
         }
 
         // 2. One batch at a time, pruned to what is still on screen. Ids already resolved
@@ -2420,31 +2453,29 @@ impl Creblox {
     /// Hands every resolved thumbnail URL that we do not already have to the download pool.
     fn enqueue_thumb_downloads(&mut self) {
         use crate::thumb_pipeline::{ICON_TARGET, WIDE_TARGET};
-        let mut jobs: Vec<(String, [u32; 2])> = Vec::new();
+        let mut jobs: Vec<(u64, String, [u32; 2])> = Vec::new();
         // A texture that is already uploaded is never downloaded again, even if its "owned"
         // bookkeeping was dropped somewhere: the picture on screen is what matters. A URL
         // already being fetched is not started twice either.
         let wanted = |url: &String, app: &Self| {
             !url.trim().is_empty() && !app.thumb_busy(url)
         };
-        for (uid, url) in &self.wide {
-            if *uid == 0 || !self.thumb_visible_ids.contains(uid) {
-                continue;
-            }
-            if wanted(url, self) {
-                // Ownership survives an eviction so the widget keeps our placeholder while
-                // this URL is fetched again; it must not gate the fetch itself.
-                self.thumb_owned.insert(url.clone());
-                jobs.push((url.clone(), WIDE_TARGET));
-            }
-        }
-        for (uid, url) in &self.icon {
-            if *uid == 0 || !self.thumb_visible_ids.contains(uid) {
-                continue;
-            }
-            if wanted(url, self) {
-                self.thumb_owned.insert(url.clone());
-                jobs.push((url.clone(), ICON_TARGET));
+        // Walk the visible ids, not every resolved URL ever seen: this runs whenever a
+        // download slot frees up, so a 20 000-game map must not be scanned per frame.
+        for uid in &self.thumb_visible_ids {
+            for (url, target) in [
+                (self.wide.get(uid), WIDE_TARGET),
+                (self.icon.get(uid), ICON_TARGET),
+            ]
+            .into_iter()
+            .filter_map(|(url, target)| url.map(|url| (url, target)))
+            {
+                if wanted(url, self) {
+                    // Ownership survives an eviction so the widget keeps our placeholder
+                    // while this URL is fetched again; it must not gate the fetch itself.
+                    self.thumb_owned.insert(url.clone());
+                    jobs.push((*uid, url.clone(), target));
+                }
             }
         }
         self.spawn_thumb_downloads(jobs);
@@ -2455,19 +2486,19 @@ impl Creblox {
     /// The cap is what keeps a 100-id scroll from decoding 200 pictures into one message.
     /// Anything past it is dropped from the "owned" set, so a later frame asks for it again
     /// instead of the batch - and the decoded pixels it would bring - growing without bound.
-    fn spawn_thumb_downloads(&mut self, mut jobs: Vec<(String, [u32; 2])>) {
+    fn spawn_thumb_downloads(&mut self, mut jobs: Vec<(u64, String, [u32; 2])>) {
         const CAP: usize = crate::thumb_pipeline::MAX_DOWNLOADS_PER_BATCH;
         if jobs.len() > CAP {
             // Kept owned (so the card stays on our placeholder) but not in flight, so a
             // later frame can ask for it again.
-            for (url, _) in jobs.split_off(CAP) {
+            for (_, url, _) in jobs.split_off(CAP) {
                 self.thumb_downloading.remove(&url);
             }
         }
         if jobs.is_empty() {
             return;
         }
-        for (url, _) in &jobs {
+        for (_, url, _) in &jobs {
             self.thumb_downloading.insert(url.clone());
         }
         self.thumb_owned_dirty = true;
@@ -2477,12 +2508,20 @@ impl Creblox {
             &self.ctx,
             std::sync::Arc::new(self.thumb_owned.clone()),
         );
-        self.spawn(move || Msg::ThumbPixels(crate::api::download_thumbnails(jobs)));
+        let viewport = self.thumb_viewport.clone();
+        self.spawn(move || {
+            Msg::ThumbPixels(crate::api::download_thumbnails(jobs, viewport))
+        });
     }
 
     /// Every rebuildable image cache, in bytes.
     pub fn ram_usage(&self) -> crate::ram_budget::Usage {
-        let thumbnail_textures = self.thumb_bytes.values().copied().sum();
+        let thumbnail_textures = self
+            .thumb_bytes
+            .values()
+            .copied()
+            .sum::<usize>()
+            .saturating_add(self.inventory.as_ref().map_or(0, |inv| inv.texture_bytes()));
         let pending_images = self
             .thumb_pixels
             .iter()
@@ -2537,6 +2576,10 @@ impl Creblox {
         if plan.clear_thumbnails {
             self.reset_thumb_pipeline();
             self.thumb_pixels.clear();
+            // The Player Inventory has its own texture map; it is part of the same budget.
+            if let Some(inv) = self.inventory.as_mut() {
+                inv.reset_thumbs();
+            }
             self.ctx.forget_all_images();
         }
         crate::auth::log("ram: enforced the image cache budget");
@@ -2549,6 +2592,9 @@ impl Creblox {
     pub fn flush_image_caches(&mut self) {
         self.reset_thumb_pipeline();
         self.thumb_pixels.clear();
+        if let Some(inv) = self.inventory.as_mut() {
+            inv.reset_thumbs();
+        }
         self.decoded_videos.clear();
         self.video_lru.clear();
         self.video_id_requested.clear();
@@ -2646,7 +2692,7 @@ impl Creblox {
             &self.ctx,
             std::sync::Arc::new(self.thumb_owned.clone()),
         );
-        self.spawn(move || Msg::ThumbPixels(crate::api::download_thumbnails(jobs)));
+        self.spawn(move || Msg::ThumbPixels(crate::api::download_pictures(jobs)));
     }
 
     /// Hands user headshots to the same texture pool the cards use.
@@ -2679,7 +2725,7 @@ impl Creblox {
             &self.ctx,
             std::sync::Arc::new(self.thumb_owned.clone()),
         );
-        self.spawn(move || Msg::ThumbPixels(crate::api::download_thumbnails(jobs)));
+        self.spawn(move || Msg::ThumbPixels(crate::api::download_pictures(jobs)));
     }
 
     /// Republishes the texture map straight away instead of waiting for the frame's upload
@@ -2707,6 +2753,9 @@ impl Creblox {
         self.thumb_owned_dirty = true;
         self.thumb_queue.clear();
         self.thumb_visible_ids.clear();
+        if let Ok(mut alive) = self.thumb_viewport.lock() {
+            alive.clear();
+        }
         self.thumb_in_flight = false;
         self.thumb_downloading.clear();
         crate::ui::widgets::publish_thumb_owned(&self.ctx, std::sync::Arc::new(HashSet::new()));
@@ -3359,7 +3408,7 @@ impl Creblox {
                     // that we own it, so the card can ask for it again (and keep its
                     // placeholder in the meantime) instead of waiting forever.
                     let got: HashSet<&str> =
-                        batch.iter().map(|(url, _)| url.as_str()).collect();
+                        batch.iter().map(|(_, url, _)| url.as_str()).collect();
                     // A failed URL stays owned: the card keeps our placeholder instead of
                     // falling into egui's loader, and the retry gate asks for it again.
                     for url in std::mem::take(&mut self.thumb_downloading) {
@@ -3374,7 +3423,14 @@ impl Creblox {
                     // The queue is capped: anything past it is forgotten (and no longer
                     // "owned"), so a later frame re-requests it instead of the decoder
                     // piling images into RAM with no upload slot in sight.
-                    for (url, image) in batch {
+                    for (id, url, image) in batch {
+                        // The user may have flicked past this row while the picture was on
+                        // its way: drop the decoded pixels instead of uploading a texture
+                        // nobody is looking at.
+                        if id != 0 && !self.thumb_visible_ids.contains(&id) {
+                            self.requested.remove(&id);
+                            continue;
+                        }
                         if self.thumb_pixels.len() >= crate::thumb_pipeline::MAX_PENDING_IMAGES
                         {
                             // Not queued for upload: keep ownership, drop nothing else, and

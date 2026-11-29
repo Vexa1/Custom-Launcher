@@ -16,6 +16,7 @@
 //! Everything is in RAM. No path in this module can write to disk.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Ids per `thumbnails.roblox.com` call. The endpoints accept 100 universe or asset ids and
@@ -26,24 +27,25 @@ pub const MAX_BATCH: usize = 100;
 /// handful per frame is not, and the queue is drained in a few frames either way.
 pub const UPLOADS_PER_FRAME: usize = 6;
 
-/// Concurrent CDN downloads. Ten keeps the shared agent's connection pool busy without
-/// opening a socket per image.
-pub const WORKERS: usize = 10;
+/// Concurrent CDN downloads. Eight keeps the shared agent's connection pool busy without
+/// opening a socket per image, and is what a mid-2012 MacBook Pro's Wi-Fi can feed while the
+/// UI thread keeps drawing.
+pub const WORKERS: usize = 8;
 
 /// Rows built above and below the viewport, so a flick scroll finds its thumbnails already
 /// on their way.
 pub const LOOKAHEAD_ROWS: usize = 2;
 
-/// Decoded card texture budget, in bytes: 96 MB of uploaded card art.
+/// Decoded card texture budget, in bytes: 64 MB of uploaded card art, the hard ceiling for the
+/// grid's thumbnails.
 ///
-/// This used to be a count (192 cards, ~28 MB). That was small enough that scrolling through
-/// two or three screens of Home and back evicted rows the user had just looked at, so every
-/// return trip re-downloaded their pictures through a grey placeholder. A byte cap is the
-/// honest unit for a GPU cache: a 256x144 RGBA card is ~147 KB, so 96 MB holds roughly 650
-/// cards - every row Home and Charts keep on screen, plus a long scroll behind them - while
-/// staying far inside the launcher's 192 MB total. Gallery and pass pictures have their own
-/// lanes and never count against it.
-pub const CARD_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// A byte cap is the honest unit for a GPU cache: a 256x144 RGBA card is ~147 KB, so 64 MB
+/// holds roughly 450 cards - ten-plus screens of Home or Charts, and every row on screen -
+/// while staying far inside the launcher's 192 MB total. Eviction is byte-accurate and skips
+/// the cards the grid is currently drawing ([`TextureBudget::evictions_keeping`]), so a scroll
+/// drops the rows behind the user, never the row in front of them. Gallery, pass and inventory
+/// pictures have their own lanes and never count against it.
+pub const CARD_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The size a card's wide thumbnail is decoded to. The grid card is ~220 px wide, so this
 /// covers a 2x display without holding the 384x216 download in memory.
@@ -74,6 +76,15 @@ pub const HEADSHOT_TEXTURE_CAP: usize = 64;
 /// dropped (and its URLs forgotten) so it is re-requested instead of decoded into RAM.
 pub const MAX_PENDING_IMAGES: usize = 48;
 
+/// Player Inventory thumbnails, in bytes. An inventory card draws a 108 px square, so a
+/// 150x150 RGBA texture (~90 KB) is already oversampled; 16 MB holds ~180 of them. The lane is
+/// byte-capped like the cards, evicts off-screen assets first, and its bytes count inside the
+/// same 192 MB launcher total.
+pub const INVENTORY_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decoded inventory thumbnails that may wait for an upload slot, in bytes.
+pub const INVENTORY_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
 /// Images per download batch. A 100-id scroll would otherwise decode 200 pictures into one
 /// message; the rest are asked for again on a later frame.
 pub const MAX_DOWNLOADS_PER_BATCH: usize = 32;
@@ -92,6 +103,27 @@ pub const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
 /// Whether a picture of `width`x`height` is small enough to decode inside the budget.
 pub fn decode_fits(width: u32, height: u32) -> bool {
     (width as u64).saturating_mul(height as u64) <= MAX_DECODE_PIXELS
+}
+
+/// The ids the grid is building right now: cards inside the viewport plus the lookahead
+/// rows. Shared with the download workers, which re-check it before a request and before a
+/// decode so a row the user scrolled past stops costing bandwidth and RAM immediately.
+pub type Viewport = std::sync::Arc<Mutex<HashSet<u64>>>;
+
+/// Whether a download or decode for `id` is still worth finishing.
+///
+/// The queue is pruned once per frame, but a job already handed to a worker outlives that
+/// frame: the user can flick three screens past it before its socket even opens. `id == 0`
+/// means the picture is not tied to a grid row (a pass, a headshot, a gallery hero) and is
+/// never cancelled.
+pub fn still_wanted(id: u64, viewport: &Viewport) -> bool {
+    if id == 0 {
+        return true;
+    }
+    viewport
+        .lock()
+        .map(|alive| alive.contains(&id))
+        .unwrap_or(true)
 }
 
 /// Whether two image URLs point at the same picture, ignoring the CDN's signed query.
@@ -267,10 +299,30 @@ impl TextureBudget {
     ///
     /// Cards are evicted only while their lane is strictly over [`CARD_TEXTURE_BYTES`], so a
     /// cache that fits is never trimmed at all.
-    pub fn evictions(&mut self) -> Vec<String> {
+    /// The URLs to drop now, oldest use first, protecting the cards the grid is drawing.
+    ///
+    /// `keep` holds the image URLs of this frame's visible rows and lookahead band. Eviction
+    /// walks the least-recently-used end of the card lane and skips those entries, so a scroll
+    /// through a long feed drops the rows behind the user and never blanks a card in front of
+    /// them. The byte cap is still hard: when the protected set alone is over it, the oldest
+    /// on-screen picture goes too rather than letting the cache grow.
+    pub fn evictions_keeping(&mut self, keep: &HashSet<String>) -> Vec<String> {
         let mut out = Vec::new();
+        let mut protected = false;
         while self.card_bytes > CARD_TEXTURE_BYTES {
-            let Some((old, bytes)) = self.cards.pop_front() else {
+            let pick = self
+                .cards
+                .iter()
+                .position(|(url, _)| protected || !keep.contains(url));
+            let Some(pos) = pick else {
+                if protected {
+                    break;
+                }
+                // Everything left is on screen: the cap still wins, oldest first.
+                protected = true;
+                continue;
+            };
+            let Some((old, bytes)) = self.cards.remove(pos) else {
                 break;
             };
             self.card_bytes = self.card_bytes.saturating_sub(bytes);
@@ -407,8 +459,9 @@ pub fn chunks(ids: &[u64], max: usize) -> Vec<Vec<u64>> {
 
 /// The size Roblox is asked for, per kind of thumbnail.
 ///
-/// Cards draw a 16:9 tile ~220 px wide, so `384x216` is sharp at 2x and half the bytes of
-/// the old `480x270`. Icons are chips, not covers: `150x150` is already more than a 32 px
-/// chip can show.
-pub const WIDE_REQUEST: &str = "384x216";
+/// Cards draw a 16:9 tile ~220 px wide. `256x144` is the largest request a grid thumbnail
+/// may make: at 2x it covers the tile, and it is a quarter of the pixels of a `512x512`
+/// cover - the size that turned a long scroll into hundreds of megabytes of decode churn.
+/// Icons are chips, not covers: `150x150` is already more than a 32 px chip can show.
+pub const WIDE_REQUEST: &str = "256x144";
 pub const ICON_REQUEST: &str = "150x150";

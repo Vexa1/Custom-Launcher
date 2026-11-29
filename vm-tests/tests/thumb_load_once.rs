@@ -18,6 +18,10 @@ use creblox_vm_tests::thumb_pipeline::{
 
 const RETRY: Duration = Duration::from_secs(10);
 
+fn evictions(budget: &mut TextureBudget) -> Vec<String> {
+    budget.evictions_keeping(&HashSet::new())
+}
+
 fn old_url(id: u64) -> String {
     format!("https://tr.rbxcdn.com/30DAY-GameIcon-{id}/384/216/Png")
 }
@@ -402,13 +406,15 @@ fn a_revalidated_gallery_keeps_the_urls_it_already_uploaded() {
 
 #[test]
 fn the_card_cache_can_hold_more_than_a_screen_of_rows() {
-    // A Home grid is six cards wide and a handful of rows; 96 MB holds ~650 256x144 cards,
-    // so scrolling through several screens and back never evicts a row still in view.
-    assert!(CARD_TEXTURE_BYTES >= 80 * 1024 * 1024);
+    // A Home grid is six cards wide; 64 MB holds ~450 256x144 cards, so scrolling through
+    // ten screens and back never evicts a row still in view.
+    let card_bytes = 256 * 144 * 4;
+    let per_cap = CARD_TEXTURE_BYTES / card_bytes;
+    assert!(per_cap >= 250, "the cache holds several screens of cards");
     let mut budget = TextureBudget::default();
-    for i in 0..650 {
-        budget.insert_card(&old_url(i), 256 * 144 * 4);
+    for i in 0..per_cap {
+        budget.insert_card(&old_url(i as u64), card_bytes);
     }
-    assert!(budget.evictions().is_empty());
+    assert!(evictions(&mut budget).is_empty());
     assert!(budget.card_bytes() <= CARD_TEXTURE_BYTES);
 }

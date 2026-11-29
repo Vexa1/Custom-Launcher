@@ -1529,8 +1529,8 @@ impl OverlayWindowApp {
                 let _ = std::thread::Builder::new()
                     .name("creblox-party-headshot".to_string())
                     .spawn(move || {
-                        let fetched = crate::api::download_thumbnails(vec![(url, [60, 60])]);
-                        if let Some((_, image)) = fetched.into_iter().next() {
+                        let fetched = crate::api::download_pictures(vec![(url, [60, 60])]);
+                        if let Some((_, _, image)) = fetched.into_iter().next() {
                             if let Ok(mut out) = ready.lock() {
                                 out.push((id, image));
                             }

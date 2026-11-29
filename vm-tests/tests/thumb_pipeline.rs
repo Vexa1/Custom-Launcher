@@ -163,18 +163,19 @@ fn a_few_textures_are_uploaded_per_frame() {
         "the spec asks for 6-8 uploads per frame"
     );
     assert!(WORKERS >= 8 && WORKERS <= 12, "8-12 download connections");
-    assert!(
-        CARD_TEXTURE_BYTES >= 80 * 1024 * 1024 && CARD_TEXTURE_BYTES <= 110 * 1024 * 1024,
-        "the card texture lane gets 80-110 MB, inside the 192 MB total"
+    assert_eq!(
+        CARD_TEXTURE_BYTES,
+        64 * 1024 * 1024,
+        "the card texture lane is capped at 64 MB, inside the 192 MB total"
     );
 }
 
 #[test]
 fn cards_download_a_card_sized_image_not_a_full_cover() {
-    // 256x144 is the decoded size of a card cover; the request is 384x216, which is sharp
-    // at 2x and smaller than the 480x270 it replaced.
+    // 256x144 is both the decoded size and the request: the largest a grid thumbnail may
+    // ask for, so a 512x512 cover can never arrive behind the user's back.
     assert_eq!(WIDE_TARGET, [256, 144]);
-    assert_eq!(WIDE_REQUEST, "384x216");
+    assert_eq!(WIDE_REQUEST, "256x144");
     assert_eq!(ICON_TARGET, [64, 64]);
     assert_eq!(ICON_REQUEST, "150x150");
 }

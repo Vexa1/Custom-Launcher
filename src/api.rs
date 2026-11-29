@@ -1913,15 +1913,35 @@ pub fn fetch_thumbs(ids: Vec<u64>) -> Msg {
     Msg::Thumbs { wide, icon }
 }
 
-/// Downloads and decodes a batch of already-resolved thumbnail URLs.
+/// Downloads and decodes a batch of already-resolved thumbnail URLs for the grid.
 ///
 /// Called on a worker thread. It fans out over [`crate::thumb_pipeline::WORKERS`] scoped
 /// threads that all share [`agent`], so the connection to `tr.rbxcdn.com` is reused (TLS
 /// handshake once per connection, not once per image). Each image is decoded *and* cropped
 /// to the card's exact pixel size here, so the UI thread only ever uploads ready RGBA - it
 /// never decodes, and nothing is written to disk.
-pub fn download_thumbnails(items: Vec<(String, [u32; 2])>) -> Vec<(String, egui::ColorImage)> {
-    decode_images(items, true)
+///
+/// `viewport` is the set of cards the grid is building. A job whose universe id has already
+/// been scrolled past is dropped before its request is sent and again before its bytes are
+/// decoded, so a flick through a long feed does not leave eight workers decoding rows nobody
+/// will see.
+pub fn download_thumbnails(
+    items: Vec<(u64, String, [u32; 2])>,
+    viewport: crate::thumb_pipeline::Viewport,
+) -> Vec<(u64, String, egui::ColorImage)> {
+    decode_images(items, true, Some(viewport))
+}
+
+/// Downloads and decodes pictures that are not tied to a grid row (store passes, headshots).
+pub fn download_pictures(items: Vec<(String, [u32; 2])>) -> Vec<(u64, String, egui::ColorImage)> {
+    decode_images(
+        items
+            .into_iter()
+            .map(|(url, target)| (0, url, target))
+            .collect(),
+        true,
+        None,
+    )
 }
 
 /// Downloads Game Details gallery pictures, scaled to the hero's pixel budget.
@@ -1929,9 +1949,13 @@ pub fn download_thumbnails(items: Vec<(String, [u32; 2])>) -> Vec<(String, egui:
 /// Unlike a card thumbnail these are not cropped to a fixed aspect: a gallery picture keeps
 /// its own shape, exactly as egui's image loader used to paint it, so the hero does not start
 /// framing images differently.
-pub fn download_gallery_images(urls: Vec<String>) -> Vec<(String, egui::ColorImage)> {
+pub fn download_gallery_images(urls: Vec<String>) -> Vec<(u64, String, egui::ColorImage)> {
     let target = crate::thumb_pipeline::GALLERY_TARGET;
-    decode_images(urls.into_iter().map(|url| (url, target)).collect(), false)
+    decode_images(
+        urls.into_iter().map(|url| (0, url, target)).collect(),
+        false,
+        None,
+    )
 }
 
 /// Whether an encoded image's header says it is small enough to decode inside the budget.
@@ -1952,12 +1976,22 @@ pub fn image_dimensions_fit(bytes: &[u8]) -> bool {
 }
 
 fn decode_images(
-    items: Vec<(String, [u32; 2])>,
+    items: Vec<(u64, String, [u32; 2])>,
     crop: bool,
-) -> Vec<(String, egui::ColorImage)> {
+    viewport: Option<crate::thumb_pipeline::Viewport>,
+) -> Vec<(u64, String, egui::ColorImage)> {
     use std::io::Read;
 
-    let download = |url: &str, target: [u32; 2]| -> Option<egui::ColorImage> {
+    let download = |id: u64, url: &str, target: [u32; 2]| -> Option<egui::ColorImage> {
+        let wanted = || {
+            viewport
+                .as_ref()
+                .is_none_or(|alive| crate::thumb_pipeline::still_wanted(id, alive))
+        };
+        // The user may have flicked past this row between the queue and this worker.
+        if !wanted() {
+            return None;
+        }
         let mut bytes = Vec::new();
         agent()
             .get(url)
@@ -1969,6 +2003,11 @@ fn decode_images(
             .take(crate::thumb_pipeline::MAX_IMAGE_BYTES)
             .read_to_end(&mut bytes)
             .ok()?;
+        // The scroll can move while a socket is open: do not decode a picture whose card
+        // left the viewport while its bytes were arriving.
+        if !wanted() {
+            return None;
+        }
         // The decoder allocates w*h*4 before the resize below, so a picture that would blow
         // the whole RAM budget in one worker is refused here.
         if !image_dimensions_fit(&bytes) {
@@ -2002,25 +2041,25 @@ fn decode_images(
         ))
     };
 
-    let mut out: Vec<(String, egui::ColorImage)> = Vec::new();
+    let mut out: Vec<(u64, String, egui::ColorImage)> = Vec::new();
     std::thread::scope(|s| {
         let mut handles = Vec::new();
-        for (url, target) in items {
+        for (id, url, target) in items {
             handles.push(s.spawn(move || {
-                let image = download(&url, target);
-                (url, image)
+                let image = download(id, &url, target);
+                (id, url, image)
             }));
             if handles.len() >= crate::thumb_pipeline::WORKERS {
                 for handle in handles.drain(..) {
-                    if let Ok((url, Some(image))) = handle.join() {
-                        out.push((url, image));
+                    if let Ok((id, url, Some(image))) = handle.join() {
+                        out.push((id, url, image));
                     }
                 }
             }
         }
         for handle in handles.drain(..) {
-            if let Ok((url, Some(image))) = handle.join() {
-                out.push((url, image));
+            if let Ok((id, url, Some(image))) = handle.join() {
+                out.push((id, url, image));
             }
         }
     });

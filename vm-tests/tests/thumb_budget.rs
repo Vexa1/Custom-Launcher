@@ -5,6 +5,8 @@
 //! the card lane is capped in bytes (not card count) and is least-recently-used, the gallery
 //! and pass lanes are separate, and none of them may evict another lane's pictures.
 
+use std::collections::HashSet;
+
 use creblox_vm_tests::thumb_pipeline::{self, TextureBudget};
 
 /// What one 256x144 RGBA card thumbnail costs once uploaded, exactly as `pump_thumbs` passes it.
@@ -23,6 +25,11 @@ fn cards_at_cap() -> usize {
     thumb_pipeline::CARD_TEXTURE_BYTES / CARD_BYTES
 }
 
+/// Evict with nothing protected: the plain LRU rule the byte cap is built on.
+fn evictions(budget: &mut TextureBudget) -> Vec<String> {
+    budget.evictions_keeping(&HashSet::new())
+}
+
 fn fill_cards(budget: &mut TextureBudget, count: usize) {
     for i in 0..count {
         budget.insert_card(&card(i), CARD_BYTES);
@@ -35,7 +42,7 @@ fn a_card_lane_at_its_byte_cap_drops_nothing() {
     fill_cards(&mut budget, cards_at_cap());
     assert_eq!(budget.card_bytes(), cards_at_cap() * CARD_BYTES);
     assert!(
-        budget.evictions().is_empty(),
+        evictions(&mut budget).is_empty(),
         "a lane that fits is never trimmed"
     );
 }
@@ -48,7 +55,7 @@ fn only_the_oldest_cards_go_when_the_byte_cap_is_exceeded() {
 
     budget.insert_card(&card(full), CARD_BYTES);
     assert_eq!(
-        budget.evictions(),
+        evictions(&mut budget),
         vec![card(0)],
         "one card over the cap evicts exactly the oldest one"
     );
@@ -68,7 +75,7 @@ fn a_card_on_screen_survives_while_untouched_rows_are_evicted() {
     budget.insert_card(&card(full), CARD_BYTES);
 
     assert_eq!(
-        budget.evictions(),
+        evictions(&mut budget),
         vec![card(2)],
         "LRU: the row still on screen is not the one evicted"
     );
@@ -79,13 +86,13 @@ fn a_card_on_screen_survives_while_untouched_rows_are_evicted() {
 fn gallery_pictures_never_evict_card_thumbnails() {
     let mut budget = TextureBudget::default();
     fill_cards(&mut budget, cards_at_cap());
-    assert!(budget.evictions().is_empty());
+    assert!(evictions(&mut budget).is_empty());
 
     // Open several game pages: the gallery budget overflows, the cards stay put.
     for i in 0..thumb_pipeline::GALLERY_TEXTURE_CAP + 3 {
         budget.insert_gallery(&hero(i));
     }
-    let dropped = budget.evictions();
+    let dropped = evictions(&mut budget);
     assert_eq!(
         dropped,
         vec![hero(0), hero(1), hero(2)],
@@ -98,7 +105,7 @@ fn gallery_pictures_never_evict_card_thumbnails() {
 
     // The card lane is exactly at its cap, so one more card evicts a card - the oldest one.
     budget.insert_card(&card(9999), CARD_BYTES);
-    assert_eq!(budget.evictions(), vec![card(0)]);
+    assert_eq!(evictions(&mut budget), vec![card(0)]);
 }
 
 #[test]
@@ -111,7 +118,7 @@ fn a_texture_uploaded_twice_takes_one_slot() {
         budget.insert_gallery(&hero(i));
     }
     // The duplicate never took a slot, so only the first real picture overflows.
-    assert_eq!(budget.evictions(), vec!["hero.png".to_string()]);
+    assert_eq!(evictions(&mut budget), vec!["hero.png".to_string()]);
 }
 
 #[test]
@@ -120,7 +127,7 @@ fn a_card_reinserted_keeps_one_slot_and_its_latest_size() {
     budget.insert_card(&card(0), CARD_BYTES);
     budget.insert_card(&card(0), CARD_BYTES);
     assert_eq!(budget.card_bytes(), CARD_BYTES);
-    assert!(budget.evictions().is_empty());
+    assert!(evictions(&mut budget).is_empty());
 }
 
 #[test]
@@ -151,7 +158,7 @@ fn pass_pictures_have_their_own_lane_too() {
     }
     // Opening stores overflows only the pass lane: no card and no gallery picture moves.
     assert_eq!(
-        budget.evictions(),
+        evictions(&mut budget),
         vec!["pass-0.png".to_string(), "pass-1.png".to_string()]
     );
 }

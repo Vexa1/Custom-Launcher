@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.87
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.88
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -78,7 +78,7 @@ Everything listed here exists in the code today. File references point at the im
 | **Search** (`ui/page_search.rs`, `api.rs`) | Accepts a game name, a bare Place ID or a pasted Roblox game URL; resolves whichever it is and shows results as cards. |
 | **Game details** (`ui/page_game.rs`) | Media carousel (image thumbnails plus real **animated video previews**), creator + verified badge, maturity, rating and player counts, Play / Favorite / vote, private-server entry, server list with sorting (ping/players), region lookup, game passes, badges and social tabs. |
 | **Video previews** (`video_preview.rs`, `app.rs:2646-2746`) | Game previews are VP8-in-WebM; they are demuxed with `matroska-demuxer`, decoded with `vp8-decoder` on a worker thread, downscaled to RGBA and streamed into an egui texture on hover. Includes a monotonic frame clock and looping. |
-| **Thumbnails + RAM budget** (`app.rs:3234-3300`) | Thumbnails are requested in batches on background threads and held in a byte-capped, least-recently-used cache: the card lane gets 96 MB (~650 256x144 covers, 80-110 MB is the design range) inside the 192 MB total, and is only trimmed while strictly over that cap. A picture already uploaded is never re-fetched, reset or greyed by a refresh (`enforce_ram_cache_budget`, `thumb_pipeline::TextureBudget`). |
+| **Thumbnails + RAM budget** (`app.rs:3234-3300`) | Thumbnails are requested in batches on background threads and held in a byte-capped cache: the card lane is capped at 64 MB (~450 256x144 covers) inside the 192 MB total, and is only trimmed while strictly over that cap, evicting off-screen rows before any card still being drawn. A picture already uploaded is never re-fetched, reset or greyed by a refresh; decoded pixels are dropped the instant the GPU has them (`enforce_ram_cache_budget`, `thumb_pipeline::TextureBudget`). |
 | **Manual game link** (`app.rs:2963-3160`) | "+ Game URL" opens a modal that resolves a pasted link/Place ID and offers *Open*, *Play* or *Favorite*. |
 | **Playtime** (`playtime.rs`) | Per-universe total seconds and last-played timestamp, added once when a session ends (zero cost while playing). |
 
@@ -460,7 +460,7 @@ moment it is not being looked at.
 | macOS memory pressure | The dispatch source only records a level and wakes egui, because a flush may not drop textures mid-frame. The next frame turns `Warn` into `Flush` and `Critical` into `DeepFlush`, debounced for 30 s, and does nothing while the launcher already lives in the menu bar - the pending level is considered again when the window is shown. | `memory_pressure.rs`, `memory_pressure_macos.rs` |
 | Automatic refresh | One switch (`auto_refresh`) gates every periodic fetch: game lists, player counts and friends activity only refresh on load, tab change, filter change or an explicit refresh when it is off. A thumbnail already in RAM is load-once: refresh, tab changes and scrolling back never re-fetch it. | `refresh_policy.rs` |
 | Scroll pacing | A decaying estimate of how fast the page is moving suppresses hover animations, tooltips and preview lookups while the content flies past, and restores them the moment it settles. A per-frame budget also caps how much decoded avatar work a single frame adopts. | `scroll.rs` |
-| Thumbnail lanes | Two LIFO lanes - cards inside the viewport, then two lookahead rows - pruned against the frame's visible set, so an id the user scrolled past is cancelled before its request is sent. 100 ids per `thumbnails.roblox.com` call, a bounded download pool, and nothing ever touches the disk. Once uploaded, a texture is load-once: a card on screen touches it every frame, the byte-capped LRU evicts only the oldest least-recently-used picture while over 96 MB, and a re-resolved URL whose CDN signature merely rotated keeps the entry it already has. A genuinely new picture is bridged through `thumb_alias` until the replacement is uploaded, so no loaded card ever flashes a placeholder. | `thumb_pipeline.rs`, `thumb_alias.rs` |
+| Thumbnail lanes | Two LIFO lanes - cards inside the viewport, then two lookahead rows - pruned against the frame's visible set, so an id the user scrolled past is cancelled before its request is sent, and the workers re-check that same set before a fetch and before a decode. 100 ids per `thumbnails.roblox.com` call, 8 keep-alive download workers, a 256x144 request and decode target (never a 512x512 cover), and nothing ever touches the disk. Once uploaded, a texture is load-once: a card on screen touches it every frame, and the 64 MB byte-capped lane evicts only off-screen pictures while over the cap. A re-resolved URL whose CDN signature merely rotated keeps the entry it already has, and a genuinely new picture is bridged through `thumb_alias` until the replacement is uploaded, so no loaded card ever flashes a placeholder. | `thumb_pipeline.rs`, `thumb_alias.rs` |
 | Stale-while-revalidate | A refresh folds the fresh answer into the cards already on screen by `universe_id`; a failed or empty answer leaves the visible list untouched rather than blanking it. | `live_refresh.rs` |
 
 ### 2.7 Party: play in the same server
@@ -711,10 +711,12 @@ src/
   thumb_pipeline.rs  Which thumbnail is fetched first. Two LIFO lanes - cards inside the
                      viewport, then the two lookahead rows built above and below it - and
                      pruning against the frame's visible set, so an id the user scrolled
-                     past is cancelled before its request is sent. Also the shared batch
-                     size (100 ids per `thumbnails.roblox.com` call), the download pool
-                     width, the per-frame upload budget and the decode targets. Everything
-                     here is in RAM: no thumbnail ever touches the disk.
+                     past is cancelled before its request is sent and again by the download
+                     workers before a fetch or decode. Also the shared batch size (100 ids
+                     per `thumbnails.roblox.com` call), the 8-worker download pool, the
+                     per-frame upload budget, the 64 MB card byte cap, the inventory lane
+                     and the 256x144/150x150 decode targets. Everything here is in RAM: no
+                     thumbnail ever touches the disk.
   telemetry.rs       RAM sampling, self-imposed RAM/CPU limits, the
                      window-visibility key used by the idle animation pacer.
   chart_feed.rs      Cursor-following state for the endless Charts feed: one
