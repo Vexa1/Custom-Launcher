@@ -450,6 +450,7 @@ impl Creblox {
         let _ = sync_client_fastflags(&fastflags, settings.target_fps, &[]);
         install_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, &settings);
+        crate::ui::icons::preload(&cc.egui_ctx);
         let auto_update_enabled = settings.auto_update;
         let auto_close_flag = Arc::new(AtomicBool::new(settings.auto_close_roblox));
         let watcher_stop = Arc::new(AtomicBool::new(false));

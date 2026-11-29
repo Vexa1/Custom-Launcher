@@ -1,6 +1,6 @@
 [package]
 name = "creblox"
-version = "0.5.84"
+version = "0.5.85"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "CREBLOX — a fast native Roblox launcher with an in-game HUD overlay for macOS"
@@ -17,6 +17,10 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "system_fonts",
 ] }
 egui_extras = { version = "0.37.0", features = ["all_loaders"] }
+# Official Lucide SVGs are embedded in the binary and rasterized once at startup; resvg is
+# already in the tree through egui_extras' SVG loader, so using it directly adds no new
+# runtime dependency. Icons need no text or raster-image support.
+resvg = { version = "0.45", default-features = false }
 # Global allocator: egui builds and throws away thousands of small buffers every
 # frame, and mimalloc serves those noticeably faster than the system malloc while
 # keeping RSS lower. Pure C, no extra runtime requirement on macOS 10.15.

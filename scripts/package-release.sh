@@ -58,8 +58,11 @@ find "$FULL" -name '.DS_Store' -delete
 
 # --- Small in-place update ------------------------------------------------
 QUICK="$STAGE/CREBLOX $VERSION update"
-mkdir -p "$QUICK"
+mkdir -p "$QUICK/assets"
 cp -R scripts src "$QUICK/"
+# `src/ui/icons.rs` embeds these SVGs with include_bytes!, so an existing install needs them
+# in the overlay too. Only the icon set is copied; the rest of assets/ already exists there.
+cp -R assets/icons "$QUICK/assets/"
 cp Cargo.toml Cargo.lock "Update CREBLOX.command" \
     creblox-update-remove.txt "$QUICK/"
 find "$QUICK" -name '.DS_Store' -delete

@@ -292,6 +292,7 @@ impl Harness {
                 .insert(egui::FontFamily::Name("Bold".into()), chain);
         }
         ctx.set_fonts(fonts);
+        crate::icons::preload(&ctx);
         ctx.all_styles_mut(|style| {
             style.visuals = egui::Visuals::dark();
             style.visuals.panel_fill = crate::screens::BG();

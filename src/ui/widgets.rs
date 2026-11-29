@@ -776,23 +776,16 @@ fn carousel_buttons(
             14.0,
             egui::Stroke::new(1.0, p.border),
         );
-        let c = rect.center();
         let color = if resp.hovered() { p.text } else { p.muted };
-        let tip = if direction < 0.0 { -5.0 } else { -1.0 };
-        let tip2 = if direction < 0.0 { -1.0 } else { 3.0 };
-        ui.painter().line_segment(
-            [
-                egui::pos2(c.x + tip, c.y - 4.0),
-                egui::pos2(c.x + tip2, c.y),
-            ],
-            egui::Stroke::new(1.5, color),
-        );
-        ui.painter().line_segment(
-            [
-                egui::pos2(c.x + tip2, c.y),
-                egui::pos2(c.x + tip, c.y + 4.0),
-            ],
-            egui::Stroke::new(1.5, color),
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+            if direction < 0.0 {
+                Icon::ChevronLeft
+            } else {
+                Icon::ChevronRight
+            },
+            color,
         );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

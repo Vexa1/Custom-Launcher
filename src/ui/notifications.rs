@@ -5,6 +5,7 @@ use crate::theme::{
     BLUE, GREEN, ON_ACCENT, ORANGE, Palette, RED, card_frame, is_dark_color, pal, theme_accent,
 };
 use crate::types::{Action, NotificationSource, Page, SocialTab, ToastAction, ToastKind};
+use crate::ui::icons::{Icon, paint as paint_icon};
 use crate::ui::widgets::thumb_styled;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 
@@ -236,20 +237,16 @@ impl Creblox {
                                             34,
                                         ),
                                     );
-                                    let glyph = match toast.kind {
-                                        ToastKind::FriendRequest => "+",
-                                        ToastKind::UpdateAvailable => "\u{2B06}",
-                                        ToastKind::Success => "\u{2713}",
-                                        ToastKind::Error => "!",
+                                    let badge_icon = match toast.kind {
+                                        ToastKind::FriendRequest => Icon::Plus,
+                                        ToastKind::UpdateAvailable => Icon::Download,
+                                        ToastKind::Success => Icon::Check,
+                                        ToastKind::Error => Icon::X,
                                     };
-                                    ui.painter().text(
-                                        badge_rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        glyph,
-                                        egui::FontId::new(
-                                            13.5,
-                                            egui::FontFamily::Name("Bold".into()),
-                                        ),
+                                    paint_icon(
+                                        ui.painter(),
+                                        badge_rect.shrink(7.0),
+                                        badge_icon,
                                         crate::theme::text_ink(ui, kind_color),
                                     );
                                 }
@@ -271,18 +268,26 @@ impl Creblox {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let close_resp = ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new("\u{00D7}")
-                                                                .size(14.5)
-                                                                .color(p.muted),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    )
-                                                    .on_hover_cursor(
+                                                let (close_rect, close_resp) = ui
+                                                    .allocate_exact_size(
+                                                        egui::vec2(18.0, 18.0),
+                                                        Sense::click(),
+                                                    );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    close_rect.shrink(3.0),
+                                                    Icon::X,
+                                                    if close_resp.hovered() {
+                                                        p.text
+                                                    } else {
+                                                        p.muted
+                                                    },
+                                                );
+                                                if close_resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(
                                                         egui::CursorIcon::PointingHand,
                                                     );
+                                                }
                                                 if close_resp.clicked() {
                                                     dismiss_clicked = true;
                                                 }
