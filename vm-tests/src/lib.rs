@@ -87,6 +87,9 @@ pub mod watchdog;
 #[path = "../../src/settings.rs"]
 pub mod settings;
 
+#[path = "../../src/discord_rpc.rs"]
+pub mod discord_rpc;
+
 #[path = "../../src/theme.rs"]
 pub mod theme;
 

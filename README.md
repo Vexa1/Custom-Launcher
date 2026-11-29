@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.86
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.87
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -512,7 +512,7 @@ disabled unless the log watcher has published a live session (place and job id).
 | **Menu-bar item** (`tray_macos.rs`) | Native `NSStatusItem` via `tray-icon`, drawn as a **template image** so it is black on a light menu bar and white on a dark one. Left click brings the launcher forward; right click gives Open/Hide, the page shortcuts, a live status line, the server line, Copy Job ID, Close Roblox, the three overlay toggles, Discord Rich Presence and Quit. The **update check** entry is dormant. See *System tray and live sync*. |
 | **Single instance** (`tray_macos.rs:610-640`) | `.instance.lock` in the data folder; a second launch focuses the existing window instead of starting a rival process. |
 | **Launch at login** (`set_startup`) | Writes a login item/LaunchAgent for the resolved bundle path. |
-| **Discord Rich Presence** (`discord_rpc.rs`) | A hand-written Discord IPC client (Unix socket / named pipe, 8-byte frame header, `SET_ACTIVITY`), so no `discord-rich-presence` dependency. Shows the game being played; default app id `1005469189907173486`, overridable in Settings. |
+| **Discord Rich Presence** (`discord_rpc.rs`) | A hand-written Discord IPC client (Unix socket / named pipe, 8-byte frame header, `SET_ACTIVITY`), so no `discord-rich-presence` dependency. Settings → Discord has a live profile-card preview, editable details/state/idle templates (`{game}`, `{username}`, `{display_name}`, `{place_id}`, `{players}`, `{region}`, `{ping}`, `{party_size}`, `{party_max}`), elapsed-time/icon/badge/button toggles, custom idle text and Reset to Defaults. The sender is event-driven: it blocks on its channel, sleeps while Discord is absent or Rich Presence is off, and only writes when the rendered payload changes. Default app id `1005469189907173486`, overridable in Settings. |
 | **Notifications** (`ui/notifications.rs`, `auth.rs:730-745`) | Roblox notifications, friend requests and system alerts, with unread badges on the nav rail, top-centre toast popups, a "silent" mode and a `seen_notifications.json` ledger. The page also shows two status cards (Roblox API health, background Roblox processes). |
 | **Updates** | In-app: **Settings → Updates** checks GitHub Releases and installs after SHA-256 verification — macOS installs the prebuilt `CREBLOX-<version>-macos-x64.zip` app in seconds and falls back to rebuilding from `CREBLOX-<version>-update.zip` when a release has no prebuilt app; Windows swaps in `CREBLOX-<version>-windows-x64.zip` and reopens. The manual path still works: download `CREBLOX-<version>-update.zip` and double-click **`Update CREBLOX.command`**, which installs a prebuilt app when one is present or rebuilds your source folder in place, keeping settings, logins, playtime and FastFlags. |
 | **Live `hotfix.json`** (`updater.rs`) | Dormant with the rest of the update subsystem: no client fetches it. |
@@ -616,7 +616,8 @@ src/
   tray_macos.rs      NSStatusItem, menu items, activation, single-instance lock,
                      login item management.
   tray_windows.rs    Win32 tray icon + menu.
-  discord_rpc.rs     Discord IPC client (frames, connect/retry, activity payload).
+  discord_rpc.rs     Discord IPC client (frames, reconnect on demand, template rendering,
+                     payload equality gate, activity/clear payloads).
   playtime.rs        playtime.json read/write.
   video_preview.rs   VP8/WebM decode → RGBA frames with downscaling.
   avatar_3d.rs       Avatar 3D loader (OBJ/MTL/textures over HTTPS) and a CPU
@@ -905,7 +906,7 @@ Source of truth: `src/settings.rs::Settings`; the file mapping and migrations li
 | Overlay HUD | `overlay_enabled`, `overlay_corner`, `overlay_duration_secs`, `overlay_opacity`, `overlay_show_ip`, `overlay_show_job_id`, `overlay_panels` (one `{id,x,y}` per card), `overlay_stats_enabled`, `overlay_stats_corner`, `overlay_stats_cpu/ram/ping/session/clock/fps_cap`, `party_overlay`, `party_overlay_corner`, `overlay_flags_enabled`, `overlay_flags_corner`, `overlay_flags_max_lines`, `overlay_game_enabled`, `overlay_game_corner` |
 | Overlay picture & crosshair | `overlay_image_enabled`, `overlay_image_path`, `overlay_image_corner`, `overlay_image_size`, `overlay_image_opacity`, `overlay_image_offset_x/y`, `overlay_image_x/y/w/h` (the box the HUD editor saved; `w`/`h` at 0 fall back to the slider), `crosshair_enabled`, `crosshair_style`, `crosshair_size`, `crosshair_thickness`, `crosshair_gap`, `crosshair_color`, `crosshair_opacity`, `crosshair_offset_x/y`, `crosshair_image` |
 | Server browser | `server_filter_low_ping`, `server_filter_few_players`, `server_filter_good_fps`, `server_min_players`, `server_max_players`, `server_max_ping`, `server_show_players` |
-| Integrations | `discord_rpc_enabled`, `discord_rpc_show_idle`, `discord_rpc_app_id` |
+| Integrations | `discord_rpc_enabled`, `discord_rpc_show_idle`, `discord_rpc_app_id`, `discord_rpc_details`, `discord_rpc_state`, `discord_rpc_idle_text`, `discord_rpc_show_elapsed`, `discord_rpc_show_game_icon`, `discord_rpc_show_badge`, `discord_rpc_badge_text`, `discord_rpc_show_game_button`, `discord_rpc_game_button_label`, `discord_rpc_show_second_button`, `discord_rpc_second_button_label`, `discord_rpc_second_button_url` |
 
 The file also carries a `schema` number (`SETTINGS_VERSION`). A newer build's `settings.json`
 is never overwritten: this build merges its own keys into it, keeps every key it does not know,

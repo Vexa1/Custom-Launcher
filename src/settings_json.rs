@@ -147,6 +147,56 @@ pub fn load_settings_from(dir: &Path) -> Settings {
             .unwrap_or("")
             .trim()
             .to_string(),
+        discord_rpc_details: v["discord_rpc_details"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_details)
+            .to_string(),
+        discord_rpc_state: v["discord_rpc_state"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_state)
+            .to_string(),
+        discord_rpc_idle_text: v["discord_rpc_idle_text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_idle_text)
+            .to_string(),
+        discord_rpc_show_elapsed: v["discord_rpc_show_elapsed"]
+            .as_bool()
+            .unwrap_or(def.discord_rpc_show_elapsed),
+        discord_rpc_show_game_icon: v["discord_rpc_show_game_icon"]
+            .as_bool()
+            .unwrap_or(def.discord_rpc_show_game_icon),
+        discord_rpc_show_badge: v["discord_rpc_show_badge"]
+            .as_bool()
+            .unwrap_or(def.discord_rpc_show_badge),
+        discord_rpc_badge_text: v["discord_rpc_badge_text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_badge_text)
+            .to_string(),
+        discord_rpc_show_game_button: v["discord_rpc_show_game_button"]
+            .as_bool()
+            .unwrap_or(def.discord_rpc_show_game_button),
+        discord_rpc_game_button_label: v["discord_rpc_game_button_label"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_game_button_label)
+            .to_string(),
+        discord_rpc_show_second_button: v["discord_rpc_show_second_button"]
+            .as_bool()
+            .unwrap_or(def.discord_rpc_show_second_button),
+        discord_rpc_second_button_label: v["discord_rpc_second_button_label"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&def.discord_rpc_second_button_label)
+            .to_string(),
+        discord_rpc_second_button_url: v["discord_rpc_second_button_url"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         tray_enabled: v["tray_enabled"].as_bool().unwrap_or(def.tray_enabled),
         tray_minimize_on_close: v["tray_minimize_on_close"]
             .as_bool()
@@ -432,6 +482,18 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "discord_rpc_enabled": s.discord_rpc_enabled,
         "discord_rpc_show_idle": s.discord_rpc_show_idle,
         "discord_rpc_app_id": s.discord_rpc_app_id,
+        "discord_rpc_details": s.discord_rpc_details,
+        "discord_rpc_state": s.discord_rpc_state,
+        "discord_rpc_idle_text": s.discord_rpc_idle_text,
+        "discord_rpc_show_elapsed": s.discord_rpc_show_elapsed,
+        "discord_rpc_show_game_icon": s.discord_rpc_show_game_icon,
+        "discord_rpc_show_badge": s.discord_rpc_show_badge,
+        "discord_rpc_badge_text": s.discord_rpc_badge_text,
+        "discord_rpc_show_game_button": s.discord_rpc_show_game_button,
+        "discord_rpc_game_button_label": s.discord_rpc_game_button_label,
+        "discord_rpc_show_second_button": s.discord_rpc_show_second_button,
+        "discord_rpc_second_button_label": s.discord_rpc_second_button_label,
+        "discord_rpc_second_button_url": s.discord_rpc_second_button_url,
         "tray_enabled": s.tray_enabled,
         "tray_minimize_on_close": s.tray_minimize_on_close,
         "start_with_windows": s.start_with_windows,

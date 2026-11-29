@@ -1,5 +1,6 @@
 use crate::app::Creblox;
 use crate::auth::{data_dir, save_settings, write_ids};
+use crate::discord_rpc::{PresenceContext, PresenceOptions, render_game_activity};
 use crate::fastflags::{
     export_effective_flags_json, format_flag_value, import_custom_flags_json, parse_flag_value,
     save_fastflags, sync_client_fastflags, LightingMode, RendererMode,
@@ -122,6 +123,298 @@ fn launcher_meter(
         );
         ui.painter().rect_filled(fill, CornerRadius::same(4), color);
     });
+}
+
+const DISCORD_TOKENS: [&str; 9] = [
+    "{game}",
+    "{username}",
+    "{display_name}",
+    "{place_id}",
+    "{players}",
+    "{region}",
+    "{ping}",
+    "{party_size}",
+    "{party_max}",
+];
+
+/// Compact Discord-like profile card. All values come from the settings being edited right
+/// now, so the preview follows every keystroke and toggle without a repaint timer.
+fn discord_preview(ui: &mut egui::Ui, settings: &Settings) {
+    let context = PresenceContext::sample();
+    let options = PresenceOptions::from_settings(settings);
+    let activity = render_game_activity(
+        &context,
+        &options,
+        Some(1_700_000_000),
+        "Murder Mystery 2",
+        "Sydney, AU · 32 ms",
+    );
+
+    let bg = Color32::from_rgb(24, 25, 28);
+    let elevated = Color32::from_rgb(43, 45, 49);
+    let white = Color32::from_rgb(242, 243, 245);
+    let muted = Color32::from_rgb(181, 186, 196);
+    let green = Color32::from_rgb(87, 242, 135);
+
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(380.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("DISCORD RICH PRESENCE")
+                        .size(9.5)
+                        .strong()
+                        .color(muted),
+                );
+                ui.add_space(8.0);
+                let (label, color) = if settings.discord_rpc_enabled {
+                    ("LIVE PREVIEW", green)
+                } else {
+                    ("OFF", muted)
+                };
+                ui.label(RichText::new(label).size(9.5).strong().color(color));
+            });
+            ui.add_space(7.0);
+            ui.horizontal_top(|ui| {
+                if settings.discord_rpc_show_game_icon {
+                    let (tile, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        tile,
+                        CornerRadius::same(7),
+                        Color32::from_rgb(88, 101, 242),
+                    );
+                    ui.painter().text(
+                        tile.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "MM2",
+                        egui::FontId::proportional(14.0),
+                        white,
+                    );
+                    ui.add_space(10.0);
+                }
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&activity.details).size(14.5).strong().color(white))
+                            .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(&activity.state).size(11.5).color(muted))
+                            .wrap(),
+                    );
+                    if activity.start_epoch_secs > 0 {
+                        ui.label(
+                            RichText::new("01:24:32 elapsed")
+                                .size(10.5)
+                                .color(Color32::from_rgb(148, 155, 164)),
+                        );
+                    }
+                    if activity.small_image.is_some() {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                6.0,
+                                Color32::from_rgb(88, 101, 242),
+                            );
+                            ui.painter().text(
+                                dot.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "C",
+                                egui::FontId::proportional(7.0),
+                                white,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(activity.small_text.as_deref().unwrap_or("CREBLOX"))
+                                        .size(9.5)
+                                        .color(muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                });
+            });
+            if !activity.buttons.is_empty() {
+                ui.add_space(7.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for button in &activity.buttons {
+                        egui::Frame::new()
+                            .fill(elevated)
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&button.label).size(10.0).color(white));
+                            });
+                    }
+                });
+            }
+        });
+}
+
+/// Text edits are live on every keystroke but only persisted when the field loses focus.
+/// Returning both flags avoids rewriting `settings.json` on each key without making Discord
+/// wait for Enter.
+fn discord_changed_text(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+) -> (bool, bool) {
+    ui.label(RichText::new(label).size(12.0).strong());
+    let response = ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(ui.available_width()),
+    );
+    (response.changed(), response.lost_focus())
+}
+
+fn discord_template_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+) -> (bool, bool) {
+    ui.add_space(4.0);
+    let (mut live, mut saved) = discord_changed_text(ui, label, value, hint);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for token in DISCORD_TOKENS {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(token).size(9.5))
+                        .frame(false)
+                        .corner_radius(4),
+                )
+                .clicked()
+            {
+                value.push_str(token);
+                live = true;
+                saved = true;
+            }
+        }
+    });
+    (live, saved)
+}
+
+fn discord_message_controls(ui: &mut egui::Ui, settings: &mut Settings) -> (bool, bool) {
+    let (mut live, mut saved) = discord_template_field(
+        ui,
+        "Custom Details (line 1)",
+        &mut settings.discord_rpc_details,
+        "e.g. Playing {game}",
+    );
+    let edit = discord_template_field(
+        ui,
+        "Custom State (line 2)",
+        &mut settings.discord_rpc_state,
+        "e.g. In {region} · {ping} ms",
+    );
+    live |= edit.0;
+    saved |= edit.1;
+    let edit = discord_changed_text(
+        ui,
+        "Idle text",
+        &mut settings.discord_rpc_idle_text,
+        "Browsing CREBLOX",
+    );
+    live |= edit.0;
+    saved |= edit.1;
+    (live, saved)
+}
+
+fn discord_display_controls(ui: &mut egui::Ui, settings: &mut Settings) -> (bool, bool) {
+    let mut live = false;
+    let mut saved = false;
+    for changed in [
+        toggle_switch(
+            ui,
+            &mut settings.discord_rpc_show_elapsed,
+            "Elapsed session timer",
+        )
+        .changed(),
+        toggle_switch(
+            ui,
+            &mut settings.discord_rpc_show_game_icon,
+            "Game icon / thumbnail",
+        )
+        .changed(),
+        toggle_switch(
+            ui,
+            &mut settings.discord_rpc_show_badge,
+            "CREBLOX badge & tooltip",
+        )
+        .changed(),
+    ] {
+        live |= changed;
+        saved |= changed;
+    }
+    if settings.discord_rpc_show_badge {
+        let edit = discord_changed_text(
+            ui,
+            "Badge tooltip",
+            &mut settings.discord_rpc_badge_text,
+            "CREBLOX Launcher",
+        );
+        live |= edit.0;
+        saved |= edit.1;
+    }
+
+    ui.add_space(4.0);
+    let changed = toggle_switch(
+        ui,
+        &mut settings.discord_rpc_show_game_button,
+        "\"View Game\" button",
+    )
+    .changed();
+    live |= changed;
+    saved |= changed;
+    if settings.discord_rpc_show_game_button {
+        let edit = discord_changed_text(
+            ui,
+            "Button label",
+            &mut settings.discord_rpc_game_button_label,
+            "View Game",
+        );
+        live |= edit.0;
+        saved |= edit.1;
+    }
+
+    ui.add_space(4.0);
+    let changed = toggle_switch(
+        ui,
+        &mut settings.discord_rpc_show_second_button,
+        "Second button",
+    )
+    .changed();
+    live |= changed;
+    saved |= changed;
+    if settings.discord_rpc_show_second_button {
+        let edit = discord_changed_text(
+            ui,
+            "Second button label",
+            &mut settings.discord_rpc_second_button_label,
+            "Party Invite",
+        );
+        live |= edit.0;
+        saved |= edit.1;
+        let edit = discord_changed_text(
+            ui,
+            "Second button URL (optional)",
+            &mut settings.discord_rpc_second_button_url,
+            "https://…  blank uses the game page",
+        );
+        live |= edit.0;
+        saved |= edit.1;
+    }
+    (live, saved)
 }
 
 impl Creblox {
@@ -780,7 +1073,8 @@ impl Creblox {
     fn settings_discord_card(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let rpc_status = self.discord_rpc.status();
-        let mut changed = false;
+        let mut live_changed = false;
+        let mut save_changed = false;
 
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -810,28 +1104,51 @@ impl Creblox {
                 });
             });
             ui.add_space(8.0);
+            discord_preview(ui, &self.settings);
+            ui.add_space(10.0);
 
             if toggle_switch(
                 ui,
                 &mut self.settings.discord_rpc_enabled,
-                "Show active Roblox game and launcher status on Discord",
+                "Enable Discord Rich Presence",
             )
             .changed()
             {
-                changed = true;
+                live_changed = true;
+                save_changed = true;
             }
 
             if self.settings.discord_rpc_enabled {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 if toggle_switch(
                     ui,
                     &mut self.settings.discord_rpc_show_idle,
-                    "Show \"Browsing\" while in the launcher",
+                    "Show idle presence when not in a game",
                 )
                 .changed()
                 {
-                    changed = true;
+                    live_changed = true;
+                    save_changed = true;
                 }
+
+                ui.add_space(6.0);
+                let settings = &mut self.settings;
+                let (left_live, left_saved) = if ui.available_width() >= 560.0 {
+                    let mut edits = (false, false);
+                    ui.columns(2, |columns| {
+                        let left = discord_message_controls(&mut columns[0], settings);
+                        let right = discord_display_controls(&mut columns[1], settings);
+                        edits = (left.0 || right.0, left.1 || right.1);
+                    });
+                    edits
+                } else {
+                    let left = discord_message_controls(ui, settings);
+                    ui.add_space(6.0);
+                    let right = discord_display_controls(ui, settings);
+                    (left.0 || right.0, left.1 || right.1)
+                };
+                live_changed |= left_live;
+                save_changed |= left_saved;
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -847,39 +1164,60 @@ impl Creblox {
                         if self.settings.discord_rpc_app_id != trimmed {
                             self.settings.discord_rpc_app_id = trimmed;
                         }
-                        changed = true;
+                        live_changed = true;
+                        save_changed = true;
                     }
                     if !self.settings.discord_rpc_app_id.trim().is_empty()
                         && ui.button("Use Default").clicked()
                     {
                         self.settings.discord_rpc_app_id.clear();
-                        changed = true;
+                        live_changed = true;
+                        save_changed = true;
                     }
                 });
                 ui.add_space(4.0);
                 small_text(
                     ui,
-                    "Shows the active game name, creator, icon, elapsed timer, and \"Open on Roblox\" button. Leave Application ID blank for default Roblox RPC, or use your own ID from discord.com/developers/applications."
+                    "Templates support the token chips above. Unknown values disappear cleanly, so `{region} · {ping} ms` still reads well before a server is located. Edits go live in Discord as you type; settings are saved when you click away or press Enter."
                         .to_string(),
                 );
                 if !rpc_status.status_text.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     small_text(ui, format!("Status: {}", rpc_status.status_text));
                 }
             } else {
                 ui.add_space(4.0);
                 small_text(
                     ui,
-                    "Discord Rich Presence is off. Enable it to broadcast what Roblox game you're playing."
+                    "Discord Rich Presence is off. The sender is asleep and sends no IPC frames. Enable it to use the preview's status in Discord."
                         .to_string(),
                 );
             }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Reset to Defaults").clicked() {
+                    self.settings.reset_discord_presence();
+                    live_changed = true;
+                    save_changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !rpc_status.connected && self.settings.discord_rpc_enabled {
+                        ui.label(
+                            RichText::new("IPC sleeps until Discord is running")
+                                .size(10.5)
+                                .color(p.muted),
+                        );
+                    }
+                });
+            });
         });
 
-        if changed {
+        if save_changed {
             save_settings(&self.settings);
+        }
+        if live_changed {
             self.sync_discord_presence();
-            self.sync_tray_state();
         }
     }
 

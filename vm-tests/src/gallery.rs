@@ -2361,6 +2361,196 @@ pub fn settings_tray(ui: &mut egui::Ui, probe: &mut Probe) {
     });
 }
 
+fn discord_toggle_fixture(
+    ui: &mut egui::Ui,
+    probe: &mut Probe,
+    id: &str,
+    label: &str,
+    on: bool,
+) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 24.0), Sense::hover());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(255),
+            if on { accent() } else { p().widget_inactive },
+        );
+        let x = if on { rect.right() - 12.0 } else { rect.left() + 12.0 };
+        ui.painter()
+            .circle_filled(Pos2::new(x, rect.center().y), 8.0, Color32::WHITE);
+        probe.widget(format!("{id}.toggle"), rect, true);
+        probe.label(
+            ui,
+            format!("{id}.label"),
+            label,
+            font(11.5),
+            text(),
+            card(),
+        );
+    });
+}
+
+fn discord_field_fixture(
+    ui: &mut egui::Ui,
+    probe: &mut Probe,
+    id: &str,
+    label: &str,
+    value: &str,
+    tokens: &[&str],
+) {
+    probe.label(
+        ui,
+        format!("{id}.label"),
+        label,
+        font(11.0),
+        text(),
+        card(),
+    );
+    let frame = egui::Frame::new()
+        .fill(elevated())
+        .stroke(Stroke::new(1.0, border()))
+        .corner_radius(RADIUS_BADGE)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(font(10.5))
+                    .color(text()),
+            );
+        });
+    probe.widget(format!("{id}.field"), frame.response.rect, true);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (i, token) in tokens.iter().take(4).enumerate() {
+            let galley = ui
+                .painter()
+                .layout_no_wrap((*token).to_string(), font(8.5), muted());
+            let width = galley.size().x + 12.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), elevated());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                *token,
+                font(8.5),
+                muted(),
+            );
+            probe.widget(format!("{id}.token.{i}"), rect, false);
+        }
+    });
+}
+
+fn discord_preview_fixture(ui: &mut egui::Ui, probe: &mut Probe) {
+    let bg = Color32::from_rgb(24, 25, 28);
+    let surface = Color32::from_rgb(43, 45, 49);
+    let white = Color32::from_rgb(242, 243, 245);
+    let muted = Color32::from_rgb(181, 186, 196);
+    let frame = egui::Frame::new()
+        .fill(bg)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(380.0));
+            ui.horizontal(|ui| {
+                probe.label(
+                    ui,
+                    "settings.discord.preview.header",
+                    "DISCORD RICH PRESENCE",
+                    font(9.5),
+                    muted,
+                    bg,
+                );
+                ui.add_space(8.0);
+                probe.label(
+                    ui,
+                    "settings.discord.preview.live",
+                    "LIVE PREVIEW",
+                    font(9.5),
+                    Color32::from_rgb(87, 242, 135),
+                    bg,
+                );
+            });
+            ui.add_space(7.0);
+            ui.horizontal_top(|ui| {
+                let (tile, _) = ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::hover());
+                ui.painter().rect_filled(
+                    tile,
+                    CornerRadius::same(7),
+                    Color32::from_rgb(88, 101, 242),
+                );
+                ui.painter().text(
+                    tile.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "MM2",
+                    font(14.0),
+                    white,
+                );
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    probe.label(
+                        ui,
+                        "settings.discord.preview.game",
+                        "Murder Mystery 2",
+                        bold(14.0),
+                        white,
+                        bg,
+                    );
+                    probe.label(
+                        ui,
+                        "settings.discord.preview.state",
+                        "In Sydney, AU · 32 ms",
+                        font(11.0),
+                        muted,
+                        bg,
+                    );
+                    probe.label(
+                        ui,
+                        "settings.discord.preview.elapsed",
+                        "01:24:32 elapsed",
+                        font(10.0),
+                        Color32::from_rgb(148, 155, 164),
+                        bg,
+                    );
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            5.0,
+                            Color32::from_rgb(88, 101, 242),
+                        );
+                        probe.label(
+                            ui,
+                            "settings.discord.preview.badge",
+                            "CREBLOX Launcher",
+                            font(9.0),
+                            muted,
+                            bg,
+                        );
+                    });
+                });
+            });
+            ui.add_space(7.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (i, label) in ["View Game", "Party Invite"].iter().enumerate() {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(78.0, 22.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(4), surface);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        *label,
+                        font(9.0),
+                        white,
+                    );
+                    probe.widget(format!("settings.discord.preview.button.{i}"), rect, false);
+                }
+            });
+        });
+    probe.widget("settings.discord.preview", frame.response.rect, false);
+}
+
 pub fn settings_discord(ui: &mut egui::Ui, probe: &mut Probe) {
     settings_shell(ui, probe, 6, |ui, probe| {
         settings_card(
@@ -2369,54 +2559,126 @@ pub fn settings_discord(ui: &mut egui::Ui, probe: &mut Probe) {
             "settings.discord.card",
             "Discord Rich Presence",
             |ui, probe| {
-                badge(ui, "CONNECTED", GREEN);
-                ui.add_space(6.0);
-                setting_row(
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        badge(ui, "CONNECTED", GREEN);
+                    });
+                });
+                ui.add_space(2.0);
+                discord_preview_fixture(ui, probe);
+                ui.add_space(8.0);
+                discord_toggle_fixture(
                     ui,
                     probe,
-                    "settings.discord.show",
-                    "Show what you're playing",
-                    "Broadcasts the active Roblox game, creator, elapsed time and an Open on Roblox button.",
-                    |ui, _probe| toggle_visual(ui, true),
+                    "settings.discord.enabled",
+                    "Enable Discord Rich Presence",
+                    true,
                 );
-                setting_row(
+                ui.add_space(3.0);
+                discord_toggle_fixture(
                     ui,
                     probe,
                     "settings.discord.idle",
-                    "Show Browsing while in the launcher",
-                    "Keeps your Discord status warm between games without exposing your account details.",
-                    |ui, _probe| toggle_visual(ui, true),
+                    "Show idle presence when not in a game",
+                    true,
                 );
+                ui.add_space(6.0);
+                ui.columns(2, |columns| {
+                    let left = &mut columns[0];
+                    discord_field_fixture(
+                        left,
+                        probe,
+                        "settings.discord.details",
+                        "Custom Details (line 1)",
+                        "Playing {game}",
+                        &["{game}", "{username}", "{display_name}", "{region}"],
+                    );
+                    discord_field_fixture(
+                        left,
+                        probe,
+                        "settings.discord.state",
+                        "Custom State (line 2)",
+                        "In {region} · {ping} ms",
+                        &["{region}", "{ping}", "{party_size}", "{party_max}"],
+                    );
+                    discord_field_fixture(
+                        left,
+                        probe,
+                        "settings.discord.idletext",
+                        "Idle text",
+                        "Browsing CREBLOX",
+                        &[],
+                    );
+
+                    let right = &mut columns[1];
+                    discord_toggle_fixture(
+                        right,
+                        probe,
+                        "settings.discord.elapsed",
+                        "Elapsed session timer",
+                        true,
+                    );
+                    discord_toggle_fixture(
+                        right,
+                        probe,
+                        "settings.discord.icon",
+                        "Game icon / thumbnail",
+                        true,
+                    );
+                    discord_toggle_fixture(
+                        right,
+                        probe,
+                        "settings.discord.badge",
+                        "CREBLOX badge & tooltip",
+                        true,
+                    );
+                    discord_field_fixture(
+                        right,
+                        probe,
+                        "settings.discord.badgetext",
+                        "Badge tooltip",
+                        "CREBLOX Launcher",
+                        &[],
+                    );
+                    discord_toggle_fixture(
+                        right,
+                        probe,
+                        "settings.discord.gamebutton",
+                        "View Game button",
+                        true,
+                    );
+                    discord_field_fixture(
+                        right,
+                        probe,
+                        "settings.discord.gamebuttonlabel",
+                        "Button label",
+                        "View Game",
+                        &[],
+                    );
+                    discord_toggle_fixture(
+                        right,
+                        probe,
+                        "settings.discord.secondbutton",
+                        "Second button",
+                        true,
+                    );
+                    discord_field_fixture(
+                        right,
+                        probe,
+                        "settings.discord.secondlabel",
+                        "Second button label",
+                        "Party Invite",
+                        &[],
+                    );
+                });
                 ui.add_space(8.0);
-                probe.label(
+                probe.button(
                     ui,
-                    "settings.discord.appid",
-                    "Application ID (optional)",
-                    font(12.0),
+                    "settings.discord.reset",
+                    "Reset to Defaults",
+                    Vec2::new(132.0, 28.0),
+                    elevated(),
                     text(),
-                    card(),
-                );
-                egui::Frame::new()
-                    .fill(elevated())
-                    .stroke(Stroke::new(1.0, border()))
-                    .corner_radius(RADIUS_BADGE)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        probe.label(
-                            ui,
-                            "settings.discord.appid.hint",
-                            "Default CREBLOX Rich Presence",
-                            font(11.5),
-                            muted(),
-                            elevated(),
-                        );
-                    });
-                helper(
-                    ui,
-                    probe,
-                    "settings.discord.help",
-                    "Leave this blank to use the default app. A custom ID must belong to an application you own.",
-                    card(),
                 );
             },
         );

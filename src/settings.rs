@@ -43,6 +43,18 @@ pub struct Settings {
     pub discord_rpc_enabled: bool,
     pub discord_rpc_show_idle: bool,
     pub discord_rpc_app_id: String,
+    pub discord_rpc_details: String,
+    pub discord_rpc_state: String,
+    pub discord_rpc_idle_text: String,
+    pub discord_rpc_show_elapsed: bool,
+    pub discord_rpc_show_game_icon: bool,
+    pub discord_rpc_show_badge: bool,
+    pub discord_rpc_badge_text: String,
+    pub discord_rpc_show_game_button: bool,
+    pub discord_rpc_game_button_label: String,
+    pub discord_rpc_show_second_button: bool,
+    pub discord_rpc_second_button_label: String,
+    pub discord_rpc_second_button_url: String,
     pub tray_enabled: bool,
     pub tray_minimize_on_close: bool,
     pub start_with_windows: bool,
@@ -149,6 +161,28 @@ pub struct Settings {
     pub server_show_players: bool,
 }
 
+impl Settings {
+    /// Reset the whole Discord group, leaving every other setting alone.
+    pub fn reset_discord_presence(&mut self) {
+        let d = Self::default();
+        self.discord_rpc_enabled = d.discord_rpc_enabled;
+        self.discord_rpc_show_idle = d.discord_rpc_show_idle;
+        self.discord_rpc_app_id = d.discord_rpc_app_id;
+        self.discord_rpc_details = d.discord_rpc_details;
+        self.discord_rpc_state = d.discord_rpc_state;
+        self.discord_rpc_idle_text = d.discord_rpc_idle_text;
+        self.discord_rpc_show_elapsed = d.discord_rpc_show_elapsed;
+        self.discord_rpc_show_game_icon = d.discord_rpc_show_game_icon;
+        self.discord_rpc_show_badge = d.discord_rpc_show_badge;
+        self.discord_rpc_badge_text = d.discord_rpc_badge_text;
+        self.discord_rpc_show_game_button = d.discord_rpc_show_game_button;
+        self.discord_rpc_game_button_label = d.discord_rpc_game_button_label;
+        self.discord_rpc_show_second_button = d.discord_rpc_show_second_button;
+        self.discord_rpc_second_button_label = d.discord_rpc_second_button_label;
+        self.discord_rpc_second_button_url = d.discord_rpc_second_button_url;
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -173,6 +207,18 @@ impl Default for Settings {
             discord_rpc_enabled: true,
             discord_rpc_show_idle: true,
             discord_rpc_app_id: String::new(),
+            discord_rpc_details: "{game}".to_string(),
+            discord_rpc_state: "{region} · {ping} ms".to_string(),
+            discord_rpc_idle_text: "Browsing CREBLOX".to_string(),
+            discord_rpc_show_elapsed: true,
+            discord_rpc_show_game_icon: true,
+            discord_rpc_show_badge: true,
+            discord_rpc_badge_text: "CREBLOX Launcher".to_string(),
+            discord_rpc_show_game_button: true,
+            discord_rpc_game_button_label: "View Game".to_string(),
+            discord_rpc_show_second_button: false,
+            discord_rpc_second_button_label: "Party Invite".to_string(),
+            discord_rpc_second_button_url: String::new(),
             tray_enabled: true,
             tray_minimize_on_close: true,
             start_with_windows: false,

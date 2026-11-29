@@ -81,6 +81,39 @@ fn every_screen_renders_and_lays_out_cleanly() {
     );
 }
 
+/// The Settings -> Discord card at the exact release path: preview + every customization
+/// control. A taller canvas than the gallery sizes keeps the whole card visible for review.
+#[test]
+fn discord_settings_preview_renders_at_named_artifact() {
+    let dir = shots::artifact_dir();
+    let mut harness = shots::Harness::new();
+    screens::set_light(false);
+    let (shot, probe) = harness.render(
+        "settings_discord",
+        egui::vec2(1280.0, 1000.0),
+        1.5,
+        creblox_vm_tests::gallery::settings_discord,
+    );
+    let path = shot.save(&dir);
+    println!("discord settings: {}", path.display());
+    assert_eq!((shot.width, shot.height), (1920, 1500));
+    assert!(
+        shot.distinct_colors() >= 60,
+        "only {} distinct colours - the card looks blank",
+        shot.distinct_colors()
+    );
+    let problems = probe.problems(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 1000.0),
+    ));
+    assert!(
+        problems.is_empty(),
+        "{} discord settings problem(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
 /// The party strip: one member in this exact server (green), one still loading (grey) and one
 /// whose connection dropped (red), rendered from the same panels JSON the launcher writes.
 #[test]

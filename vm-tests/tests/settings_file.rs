@@ -114,6 +114,20 @@ fn every_shape() -> Settings {
     s.crosshair_offset_x = -7;
     s.crosshair_offset_y = 9;
     s.discord_rpc_app_id = "123456789012345678".to_string();
+    s.discord_rpc_enabled = false;
+    s.discord_rpc_show_idle = false;
+    s.discord_rpc_details = "Playing {game}".to_string();
+    s.discord_rpc_state = "In {region} · {ping} ms".to_string();
+    s.discord_rpc_idle_text = "In Launcher".to_string();
+    s.discord_rpc_show_elapsed = false;
+    s.discord_rpc_show_game_icon = false;
+    s.discord_rpc_show_badge = false;
+    s.discord_rpc_badge_text = "CREBLOX test badge".to_string();
+    s.discord_rpc_show_game_button = false;
+    s.discord_rpc_game_button_label = "Join Game".to_string();
+    s.discord_rpc_show_second_button = true;
+    s.discord_rpc_second_button_label = "Party Invite".to_string();
+    s.discord_rpc_second_button_url = "https://example.com/party/{place_id}".to_string();
     s.animations_enabled = false;
     s.auto_refresh = false;
     s.server_filter_low_ping = true;
@@ -189,6 +203,20 @@ fn every_shape_in_the_file_survives_the_round_trip() {
     assert_eq!(file["ram_limit_mb"], serde_json::json!(3072));
     assert_eq!(file["cpu_limit_pct"], serde_json::json!(65));
     assert_eq!(file["server_max_ping"], serde_json::json!(150));
+    assert_eq!(
+        file["discord_rpc_details"],
+        serde_json::json!("Playing {game}")
+    );
+    assert_eq!(
+        file["discord_rpc_state"],
+        serde_json::json!("In {region} · {ping} ms")
+    );
+    assert_eq!(file["discord_rpc_show_game_icon"], serde_json::json!(false));
+    assert_eq!(file["discord_rpc_show_second_button"], serde_json::json!(true));
+    assert_eq!(
+        file["discord_rpc_second_button_url"],
+        serde_json::json!("https://example.com/party/{place_id}")
+    );
     assert_eq!(file["bg_wallpaper"], serde_json::json!(saved.bg_wallpaper));
     assert_eq!(
         file["overlay_image_path"],

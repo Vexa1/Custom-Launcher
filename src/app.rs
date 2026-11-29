@@ -13,7 +13,10 @@ use crate::auth::*;
 use crate::avatar_3d::{
     fetch_asset_overlay, fetch_asset_texture_hashes, load_avatar_3d_data_ex, Avatar3DState,
 };
-use crate::discord_rpc::{DiscordActivity, DiscordRpcClient, DiscordRpcConfig};
+use crate::discord_rpc::{
+    DiscordRpcClient, DiscordRpcConfig, PresenceContext, PresenceOptions, render_game_activity,
+    render_idle_activity,
+};
 use crate::fastflags::{FastFlagsConfig, load_fastflags, save_fastflags, sync_client_fastflags};
 use crate::roblox_process::*;
 use crate::theme::*;
@@ -6127,38 +6130,43 @@ impl Creblox {
                 });
             }
 
-            let details = known_game
+            let details_fallback = known_game
                 .as_ref()
                 .map(|g| g.name.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Playing Roblox".to_string());
-            let state = match known_game.as_ref() {
+            let state_fallback = match known_game.as_ref() {
                 Some(g) if !g.creator.trim().is_empty() => format!("By {}", g.creator),
                 _ if self.active_roblox_place_id.is_none() => "Launching via CREBLOX".to_string(),
                 _ => "In-game via CREBLOX".to_string(),
             };
-            let large_text = known_game
-                .as_ref()
-                .map(|g| g.name.clone())
-                .filter(|s| !s.trim().is_empty());
             let start_epoch_secs = self
                 .active_roblox_started_at
                 .unwrap_or_else(|| now_unix_ms() / 1000);
-
-            self.discord_rpc.sync(
-                cfg,
-                Some(DiscordActivity {
-                    details,
-                    state,
-                    start_epoch_secs,
-                    large_image: icon_url,
-                    large_text,
-                    small_image: None,
-                    small_text: None,
-                    button_label: Some("Open on Roblox".to_string()),
-                    button_url: Some(format!("https://www.roblox.com/games/{pid}")),
-                }),
+            let context = PresenceContext {
+                game: known_game.as_ref().map(|g| g.name.clone()),
+                username: self.me.as_ref().map(|p| p.user.name.clone()),
+                display_name: self.me.as_ref().map(|p| p.user.display.clone()),
+                place_id: Some(pid),
+                players: known_game.as_ref().map(|g| g.playing).filter(|n| *n > 0),
+                region: self
+                    .server_info
+                    .as_ref()
+                    .and_then(|server| self.server_locations.get(&server.ip).cloned()),
+                ping_ms: None,
+                party_size: self.party_state.as_ref().map(|party| party.members.len()),
+                party_max: self.party_state.as_ref().map(|party| party.max),
+                game_icon: icon_url,
+            };
+            let options = PresenceOptions::from_settings(&self.settings);
+            let activity = render_game_activity(
+                &context,
+                &options,
+                Some(start_epoch_secs),
+                &details_fallback,
+                &state_fallback,
             );
+            self.discord_rpc.sync(cfg, Some(activity));
             return;
         }
 
@@ -6179,20 +6187,29 @@ impl Creblox {
                 Page::Settings => ("Settings".to_string(), None, None),
                 Page::Login => ("Signing in".to_string(), None, None),
             };
-            self.discord_rpc.sync(
-                cfg,
-                Some(DiscordActivity {
-                    details: "Browsing CREBLOX".to_string(),
-                    state,
-                    start_epoch_secs: self.app_started_epoch_secs,
-                    large_image,
-                    large_text,
-                    small_image: None,
-                    small_text: None,
-                    button_label: None,
-                    button_url: None,
-                }),
+            let context = PresenceContext {
+                game: large_text.clone(),
+                username: self.me.as_ref().map(|p| p.user.name.clone()),
+                display_name: self.me.as_ref().map(|p| p.user.display.clone()),
+                place_id: None,
+                players: None,
+                region: self
+                    .server_info
+                    .as_ref()
+                    .and_then(|server| self.server_locations.get(&server.ip).cloned()),
+                ping_ms: None,
+                party_size: self.party_state.as_ref().map(|party| party.members.len()),
+                party_max: self.party_state.as_ref().map(|party| party.max),
+                game_icon: large_image,
+            };
+            let options = PresenceOptions::from_settings(&self.settings);
+            let activity = render_idle_activity(
+                &context,
+                &options,
+                Some(self.app_started_epoch_secs),
+                &state,
             );
+            self.discord_rpc.sync(cfg, Some(activity));
         } else {
             self.discord_rpc.sync(cfg, None);
         }
