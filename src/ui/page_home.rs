@@ -147,11 +147,13 @@ impl Creblox {
         // are one click away without scrolling.
         if !self.recent.is_empty() {
             section(ui, "Continue");
-            icon_row(
+            // Continue uses the same 16:9 card as every other game shelf. Square icons made
+            // the last-played row look like a different product beside Top Trending.
+            wide_row(
                 ui,
                 "continue",
                 &self.recent,
-                &self.icon,
+                &self.wide,
                 self.current_card_preview(),
                 &self.playtime,
                 acts,
@@ -162,7 +164,7 @@ impl Creblox {
         let mut retry = false;
         match &self.sorts {
             None => {
-                ui.add_space(20.0);
+                ui.add_space(crate::theme::SPACE_5);
                 // A skeleton is only honest when nothing has ever loaded; a refresh over a
                 // populated page never reaches this arm.
                 if self.charts_freshness.skeleton(0) {
@@ -223,10 +225,15 @@ impl Creblox {
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             let p = pal(ui);
-            ui.add(
-                egui::Image::new(egui::include_image!("../../assets/icon_bookmark.png"))
-                    .fit_to_exact_size(egui::vec2(15.0, 15.0))
-                    .tint(p.text),
+            let (icon_rect, _) = ui.allocate_exact_size(
+                egui::vec2(16.0, 16.0),
+                Sense::hover(),
+            );
+            crate::ui::icons::paint(
+                ui.painter(),
+                icon_rect,
+                crate::ui::icons::Icon::Star,
+                p.text,
             );
             ui.label(
                 RichText::new("Favorites")
@@ -250,11 +257,11 @@ impl Creblox {
                     .color(pal(ui).muted),
             );
         } else {
-            icon_row(
+            wide_row(
                 ui,
                 "favorites",
                 &self.favs,
-                &self.icon,
+                &self.wide,
                 self.current_card_preview(),
                 &self.playtime,
                 acts,

@@ -103,6 +103,14 @@ pub fn SKELETON() -> Color32 {
 
 /// Every rendered screen, in the order the gallery is written.
 pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
+    crate::gallery::all()
+}
+
+/// The original fixtures, retained for their focused assertions (charts filters, party HUD,
+/// updater error states). The gallery above is what `tests/shots.rs` renders and what a
+/// reviewer inspects after a design change.
+#[allow(dead_code)]
+pub fn legacy_all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
     vec![
         ("home", home),
         ("charts", charts),

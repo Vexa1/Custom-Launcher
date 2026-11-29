@@ -103,8 +103,12 @@ fn avatar_assets_grid(
                                 };
                                 ui.add_sized(
                                     [name_w, 18.0],
-                                    egui::Label::new(RichText::new(&item.name).size(13.0).strong())
-                                        .truncate(),
+                                    egui::Label::new(
+                                        RichText::new(&item.name)
+                                            .font(crate::theme::font_card())
+                                            .strong(),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(&item.name);
                                 if item.creator_verified {

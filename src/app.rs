@@ -43,6 +43,10 @@ pub struct Creblox {
     /// second instead of being re-read from disk on every frame.
     pub logs_view: Option<(String, String)>,
     pub logs_view_at: Option<Instant>,
+    /// Logs tab state: 0 = all, 1 = INFO, 2 = WARN, 3 = ERROR.
+    pub logs_level: u8,
+    pub logs_query: String,
+    pub logs_autoscroll: bool,
     pub player_path: Option<PathBuf>,
     pub handler: String,
 
@@ -50,6 +54,10 @@ pub struct Creblox {
     pub quick_login: Option<QuickLoginState>,
 
     pub search: String,
+    /// Functional Cmd/Ctrl+K palette: games, friends and settings in one list.
+    pub command_palette_open: bool,
+    pub command_query: String,
+    pub command_selected: usize,
     pub searched: String,
     pub searching: bool,
     pub results: Option<Result<Vec<Game>, String>>,
@@ -469,11 +477,17 @@ impl Creblox {
             settings_snapshot,
             logs_view: None,
             logs_view_at: None,
+            logs_level: 0,
+            logs_query: String::new(),
+            logs_autoscroll: true,
             player_path: find_player(),
             handler: handler_status(),
             cookie,
             quick_login: None,
             search: String::new(),
+            command_palette_open: false,
+            command_query: String::new(),
+            command_selected: 0,
             searched: String::new(),
             searching: false,
             results: None,
@@ -6639,6 +6653,17 @@ impl eframe::App for Creblox {
                 return;
             }
         }
+        // Cmd+K on macOS, Ctrl+K on Windows. It toggles, so the same key closes the palette
+        // it opened; Escape is handled inside the palette as well.
+        if self.cookie.is_some()
+            && ui.ctx().input(|i| i.modifiers.command && i.key_pressed(egui::Key::K))
+        {
+            self.command_palette_open = !self.command_palette_open;
+            if self.command_palette_open {
+                self.command_query.clear();
+                self.command_selected = 0;
+            }
+        }
         {
             // Publish "is the window on screen" for the idle animation pacer, but only
             // when it actually changed: this runs on every frame and `insert_temp`
@@ -6873,7 +6898,7 @@ impl eframe::App for Creblox {
         let p = pal(ui);
         let chrome_fill = panel_chrome_fill(ui, &self.settings);
         let central_fill = if self.settings.bg_mode == BgMode::ThemeDefault {
-            p.bg
+            crate::theme::tokens(ui).canvas
         } else {
             egui::Color32::TRANSPARENT
         };
@@ -6967,21 +6992,25 @@ impl eframe::App for Creblox {
                                 ui.set_width(search_w);
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 9.0;
-                                    ui.add(
-                                        egui::Image::new(egui::include_image!(
-                                            "../assets/icon_search.png"
-                                        ))
-                                        .fit_to_exact_size(egui::vec2(14.0, 14.0))
-                                        .tint(p.muted),
+                                    let (search_icon, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        Sense::hover(),
                                     );
-                                    let edit_w = (search_w - 42.0).max(80.0);
+                                    crate::ui::icons::paint(
+                                        ui.painter(),
+                                        search_icon,
+                                        crate::ui::icons::Icon::Search,
+                                        p.muted,
+                                    );
+                                    // Frame padding + magnifier + shortcut + two 9 px gaps.
+                                    let edit_w = (search_w - 86.0).max(80.0);
                                     // Fixed height + centred row: the placeholder used to sit
                                     // a pixel or two low next to the magnifier.
                                     let r = ui.add_sized(
                                         egui::vec2(edit_w, 20.0),
                                         egui::TextEdit::singleline(&mut self.search)
                                             .frame(egui::Frame::NONE)
-                                            .hint_text("Search games, Place ID, or link"),
+                                            .hint_text("Search games, friends, settings..."),
                                     );
                                     if r.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -7003,6 +7032,16 @@ impl eframe::App for Creblox {
                                     {
                                         self.search.clear();
                                     }
+                                    ui.label(
+                                        RichText::new(if cfg!(target_os = "macos") {
+                                            "\u{2318}K"
+                                        } else {
+                                            "Ctrl K"
+                                        })
+                                        .font(crate::theme::font_tabular(10.5))
+                                        .color(p.muted),
+                                    )
+                                    .on_hover_text("Open the command palette");
                                 });
                             });
                         ui.add_space(8.0);
@@ -7206,6 +7245,55 @@ impl eframe::App for Creblox {
                                 resp.2.context_menu(&mut menu);
 
                                 ui.add_space(6.0);
+                                // Compact active-party chip: the one piece of live state
+                                // that should be visible from every page, without opening
+                                // Home. Clicking it returns to the party card there.
+                                if let Some(party) = &self.party_state {
+                                    let count = party.members.len();
+                                    let max = party.max.max(count);
+                                    let frame = egui::Frame::new()
+                                        .fill(p.surface_bg)
+                                        .stroke(egui::Stroke::new(1.0, p.border))
+                                        .corner_radius(15)
+                                        .inner_margin(egui::Margin::symmetric(9, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (dot, _) = ui.allocate_exact_size(
+                                                    egui::vec2(7.0, 7.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot.center(),
+                                                    3.5,
+                                                    if party.connected { GREEN } else { ORANGE },
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Party {count}/{max}"
+                                                    ))
+                                                    .font(crate::theme::font_tabular(11.5))
+                                                    .color(p.text),
+                                                );
+                                            });
+                                        });
+                                    let resp = ui
+                                        .interact(
+                                            frame.response.rect,
+                                            ui.scope_id().with("topbar_party_pill"),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(if party.connected {
+                                            "Party connected - open the party card"
+                                        } else {
+                                            "Party reconnecting - open the party card"
+                                        });
+                                    if resp.clicked() {
+                                        acts.push(Action::Go(Page::Home));
+                                    }
+                                    ui.add_space(6.0);
+                                }
                                 let rb_text = match prof.robux {
                                     Some(v) => crate::api::format_commas(v),
                                     None => "--".to_string(),
@@ -7418,6 +7506,7 @@ impl eframe::App for Creblox {
 
         if logged_in {
             self.render_manual_game_modal(ui.ctx());
+            self.render_command_palette(ui.ctx(), &mut acts);
         }
         self.render_notifications(ui.ctx(), &mut acts);
         self.render_server_badge(ui.ctx());

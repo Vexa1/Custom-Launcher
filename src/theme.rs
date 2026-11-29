@@ -7,7 +7,10 @@ const THEME_PALETTE_KEY: &str = "creblox_theme_palette";
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    /// The window canvas, behind every page.
     pub bg: Color32,
+    /// Sidebar and top chrome: one step above the canvas, below cards.
+    pub chrome_bg: Color32,
     pub card_bg: Color32,
     pub surface_bg: Color32,
     pub border: Color32,
@@ -77,15 +80,15 @@ fn harmonize_auto_border(bg_rgb: [u8; 3], dark: bool) -> Color32 {
 impl Palette {
     pub fn of(dark: bool) -> Self {
         if dark {
-            // Precision Obsidian: canvas #0B0C10, then three elevations -
-            // #12141A (card), #171A22 (raised/hover), #1E222C (selected) - and a
-            // 7% hairline.
+            // Precision Obsidian: canvas #0B0C10, then three crisp elevations -
+            // chrome #111319, cards #161922, raised/hover #1D212D - and a 7% hairline.
             let border = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
-            let card_bg = Color32::from_rgb(0x12, 0x14, 0x1A);
+            let card_bg = Color32::from_rgb(0x16, 0x19, 0x22);
             Self {
                 bg: Color32::from_rgb(0x0B, 0x0C, 0x10),
+                chrome_bg: Color32::from_rgb(0x11, 0x13, 0x19),
                 card_bg,
-                surface_bg: Color32::from_rgb(0x17, 0x1A, 0x22),
+                surface_bg: Color32::from_rgb(0x1D, 0x21, 0x2D),
                 border,
                 profile_border: border,
                 profile_card_bg: card_bg,
@@ -95,13 +98,13 @@ impl Palette {
                 text_border: Color32::from_rgba_unmultiplied(255, 255, 255, 33),
                 // Brighter than the old #8E939E so helper text reads at a glance.
                 text: Color32::from_rgb(0xF2, 0xF4, 0xF8),
-                muted: Color32::from_rgb(0xA0, 0xA6, 0xB2),
-                placeholder: Color32::from_rgb(0x0E, 0x10, 0x15),
-                selected_bg: Color32::from_rgb(0x1E, 0x22, 0x2C),
-                hover_bg: Color32::from_rgb(0x17, 0x1A, 0x22),
+                muted: Color32::from_rgb(0xB0, 0xB6, 0xC2),
+                placeholder: Color32::from_rgb(0x10, 0x12, 0x18),
+                selected_bg: Color32::from_rgb(0x23, 0x28, 0x36),
+                hover_bg: Color32::from_rgb(0x1D, 0x21, 0x2D),
                 extreme_bg: Color32::from_rgb(0x0E, 0x10, 0x15),
-                widget_inactive: Color32::from_rgb(0x17, 0x1A, 0x22),
-                widget_hovered: Color32::from_rgb(0x1E, 0x22, 0x2C),
+                widget_inactive: Color32::from_rgb(0x1D, 0x21, 0x2D),
+                widget_hovered: Color32::from_rgb(0x26, 0x2B, 0x39),
                 glass_edition: false,
                 glass_highlight: 0.0,
                 corner_radius: 12,
@@ -113,6 +116,7 @@ impl Palette {
             let card_bg = Color32::WHITE;
             Self {
                 bg: Color32::from_rgb(0xF6, 0xF7, 0xF9),
+                chrome_bg: card_bg,
                 card_bg,
                 surface_bg: Color32::from_rgb(0xF1, 0xF2, 0xF5),
                 border,
@@ -197,6 +201,7 @@ impl Palette {
             let auto_border = harmonize_auto_border(bg_rgb, dark);
             Self {
                 bg: Color32::TRANSPARENT,
+                chrome_bg: card_bg,
                 card_bg,
                 surface_bg,
                 border: auto_border,
@@ -228,6 +233,7 @@ impl Palette {
             let card_bg = Color32::from_rgba_unmultiplied(16, 19, 27, 214);
             Self {
                 bg: Color32::TRANSPARENT,
+                chrome_bg: card_bg,
                 card_bg,
                 surface_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
                 border,
@@ -254,6 +260,7 @@ impl Palette {
             let card_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 226);
             Self {
                 bg: Color32::TRANSPARENT,
+                chrome_bg: card_bg,
                 card_bg,
                 surface_bg: Color32::from_rgba_unmultiplied(16, 19, 26, 20),
                 border,
@@ -774,7 +781,7 @@ pub fn panel_chrome_fill(ui: &egui::Ui, settings: &Settings) -> Color32 {
         };
     }
     match settings.bg_mode {
-        BgMode::ThemeDefault => pal(ui).bg,
+        BgMode::ThemeDefault => tokens(ui).chrome,
         BgMode::SolidColor => {
             if dark {
                 mix_color(Color32::from_rgb(13, 15, 21), settings.bg_color, 0.16, 200)
@@ -981,13 +988,19 @@ pub fn apply_theme(ctx: &egui::Context, settings: &Settings) {
     v.widgets.hovered.fg_stroke.color = text_color;
     v.widgets.active.weak_bg_fill = p.selected_bg;
     v.widgets.active.bg_fill = p.selected_bg;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.2, p.text_border);
+    let accent = theme_accent(settings);
+    // Focus is a 1 px accent rim at 65%, never a thicker or brighter glow: it stays crisp on
+    // the OpenGL renderer and reads on both the canvas and a card.
+    let focus = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 166);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, focus);
     v.widgets.active.corner_radius = r8;
     v.widgets.active.fg_stroke.color = text_color;
     v.widgets.open.corner_radius = r8;
-    let accent = theme_accent(settings);
+    // Inactive inputs keep the hairline border, so a field is a field even before it is
+    // touched. Hovered controls use the stronger hairline, active ones the accent rim.
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.border);
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55);
-    v.selection.stroke = egui::Stroke::new(1.0, accent);
+    v.selection.stroke = egui::Stroke::new(1.0, focus);
 
     let theme = if dark {
         egui::Theme::Dark
@@ -1040,15 +1053,18 @@ pub fn motion_enabled(ctx: &egui::Context) -> bool {
 // accent and three semantic status colours. Pages ask for a *role* (card, control, modal),
 // never a number, so a single change here moves every view together.
 
-/// Spacing rhythm. Everything is a multiple of 4 px; 16, 24 and 32 separate sections.
+/// Spacing rhythm. Everything is a multiple of 4 px; 16, 20, 24 and 32 separate sections.
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
 pub const SPACE_3: f32 = 12.0;
 pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 20.0;
 pub const SPACE_6: f32 = 24.0;
 pub const SPACE_8: f32 = 32.0;
 
-/// Buttons, inputs and dropdowns.
+/// Badges and text fields.
+pub const RADIUS_BADGE: u8 = 6;
+/// Buttons, dropdowns and sustained controls.
 pub const RADIUS_CONTROL: u8 = 8;
 /// Cards, panels and dialogs.
 pub const RADIUS_CARD: u8 = 12;
@@ -1058,9 +1074,14 @@ pub const RADIUS_MODAL: u8 = 12;
 /// `u8`, so 255 is the pill radius - visually identical to the 999 px in the design spec.
 pub const RADIUS_PILL: u8 = 255;
 
-pub const TEXT_TITLE: f32 = 28.0;
+/// Hero names and the largest page title.
+pub const TEXT_HERO: f32 = 26.0;
+/// Page title/the one primary heading per screen.
 pub const TEXT_PAGE: f32 = 20.0;
-pub const TEXT_SECTION: f32 = 14.0;
+/// Group headings inside a page.
+pub const TEXT_SECTION: f32 = 16.0;
+/// Card titles.
+pub const TEXT_CARD: f32 = 14.0;
 pub const TEXT_BODY: f32 = 13.0;
 pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_META: f32 = 11.0;
@@ -1072,15 +1093,125 @@ pub const TEXT_META: f32 = 11.0;
 /// sections and controls share.
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
-    /// 1 px resting border: `rgba(255,255,255,0.06)` dark, `rgba(0,0,0,0.07)` light.
+    /// 1 px resting border: `rgba(255,255,255,0.07)` dark, `rgba(0,0,0,0.07)` light.
     pub hairline: Color32,
     /// 1 px hover/focus border, roughly twice the resting contrast.
     pub hairline_strong: Color32,
+    /// The window canvas.
+    pub canvas: Color32,
+    /// Sidebar and top chrome.
+    pub chrome: Color32,
+    /// Cards and containers.
+    pub card: Color32,
+    /// Hovered cards, popovers and raised controls.
+    pub elevated: Color32,
     pub text: Color32,
     pub muted: Color32,
     /// The single signature accent (primary CTA, active nav, focused input).
     pub accent: Color32,
 }
+
+/// One of the six shipped themes. A preset is only a set of settings values: the palette
+/// itself is still generated by [`Palette::from_settings`], so every screen reads the same
+/// token roles whichever theme is active.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePreset {
+    pub name: &'static str,
+    pub dark: bool,
+    pub bg_mode: BgMode,
+    pub bg_color: [u8; 3],
+    pub text_mode: TextColorMode,
+    pub borders: Option<[u8; 3]>,
+    pub profile: Option<[u8; 3]>,
+    pub friends: Option<[u8; 3]>,
+    pub games: Option<[u8; 3]>,
+    pub text_border: Option<[u8; 3]>,
+    /// The colour of the preset's dot and live preview swatch.
+    pub accent: [u8; 3],
+}
+
+/// Dark, Light, Mint, Rose, Ocean and Sand. This is the single source of truth for the theme
+/// swatches; Settings only applies the chosen preset's values to `Settings`.
+pub const THEME_PRESETS: [ThemePreset; 6] = [
+    ThemePreset {
+        name: "Dark",
+        dark: true,
+        bg_mode: BgMode::ThemeDefault,
+        bg_color: [17, 19, 24],
+        text_mode: TextColorMode::Auto,
+        borders: None,
+        profile: None,
+        friends: None,
+        games: None,
+        text_border: None,
+        accent: [0, 176, 111],
+    },
+    ThemePreset {
+        name: "Light",
+        dark: false,
+        bg_mode: BgMode::ThemeDefault,
+        bg_color: [248, 249, 250],
+        text_mode: TextColorMode::Auto,
+        borders: None,
+        profile: None,
+        friends: None,
+        games: None,
+        text_border: None,
+        accent: [0, 148, 255],
+    },
+    ThemePreset {
+        name: "Mint",
+        dark: true,
+        bg_mode: BgMode::SolidColor,
+        bg_color: [14, 22, 30],
+        text_mode: TextColorMode::Auto,
+        borders: Some([34, 197, 148]),
+        profile: Some([0, 214, 143]),
+        friends: Some([56, 224, 168]),
+        games: Some([28, 170, 132]),
+        text_border: Some([48, 210, 160]),
+        accent: [0, 214, 143],
+    },
+    ThemePreset {
+        name: "Rose",
+        dark: true,
+        bg_mode: BgMode::SolidColor,
+        bg_color: [56, 18, 34],
+        text_mode: TextColorMode::Auto,
+        borders: Some([232, 92, 142]),
+        profile: Some([255, 118, 168]),
+        friends: Some([248, 138, 180]),
+        games: Some([212, 76, 128]),
+        text_border: Some([244, 122, 168]),
+        accent: [255, 118, 168],
+    },
+    ThemePreset {
+        name: "Ocean",
+        dark: true,
+        bg_mode: BgMode::SolidColor,
+        bg_color: [14, 28, 48],
+        text_mode: TextColorMode::Auto,
+        borders: Some([62, 162, 240]),
+        profile: Some([76, 194, 255]),
+        friends: Some([96, 210, 255]),
+        games: Some([52, 146, 224]),
+        text_border: Some([86, 188, 255]),
+        accent: [76, 194, 255],
+    },
+    ThemePreset {
+        name: "Sand",
+        dark: false,
+        bg_mode: BgMode::SolidColor,
+        bg_color: [244, 237, 226],
+        text_mode: TextColorMode::Auto,
+        borders: Some([178, 156, 130]),
+        profile: Some([152, 124, 94]),
+        friends: Some([134, 156, 118]),
+        games: Some([168, 144, 118]),
+        text_border: Some([154, 132, 106]),
+        accent: [152, 124, 94],
+    },
+];
 
 /// Semantic status colours: only ever drawn as a 5 px dot.
 pub const EMERALD_RGB: (u8, u8, u8) = (0x34, 0xD3, 0x99);
@@ -1097,6 +1228,10 @@ pub fn tokens(ui: &egui::Ui) -> Tokens {
         } else {
             Color32::from_rgba_unmultiplied(0, 0, 0, 38)
         },
+        canvas: p.bg,
+        chrome: p.chrome_bg,
+        card: p.card_bg,
+        elevated: p.surface_bg,
         text: p.text,
         muted: p.muted,
         accent: accent_color(ui),
@@ -1111,18 +1246,26 @@ pub fn font_page() -> egui::FontId {
     )
 }
 
-/// Page or dialog title: 28 px semibold.
+/// Hero or dialog title: 26 px semibold.
 pub fn font_title() -> egui::FontId {
     egui::FontId::new(
-        TEXT_TITLE,
+        TEXT_HERO,
         egui::FontFamily::Name("Bold".into()),
     )
 }
 
-/// Section title: 14 px semibold.
+/// Group heading: 16 px semibold.
 pub fn font_section() -> egui::FontId {
     egui::FontId::new(
         TEXT_SECTION,
+        egui::FontFamily::Name("Bold".into()),
+    )
+}
+
+/// Card title: 14 px semibold.
+pub fn font_card() -> egui::FontId {
+    egui::FontId::new(
+        TEXT_CARD,
         egui::FontFamily::Name("Bold".into()),
     )
 }
@@ -1197,9 +1340,10 @@ pub fn card_frame_colored(margin: i8, fill: Color32, border: Color32) -> egui::F
 
 pub fn card_frame(ui: &egui::Ui, margin: i8) -> egui::Frame {
     let p = pal(ui);
+    let t = tokens(ui);
     let mut frame = egui::Frame::new()
-        .fill(p.card_bg)
-        .stroke(egui::Stroke::new(1.0, p.border))
+        .fill(t.card)
+        .stroke(egui::Stroke::new(1.0, t.hairline))
         .corner_radius(p.corner_radius)
         .inner_margin(margin);
     if p.glass_edition {

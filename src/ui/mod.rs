@@ -1,4 +1,6 @@
+pub mod command;
 pub mod controls;
+pub mod icons;
 pub mod menu;
 pub mod notifications;
 pub mod page_add_friend;

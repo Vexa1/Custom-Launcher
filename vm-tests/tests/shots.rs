@@ -6,7 +6,9 @@
 
 use creblox_vm_tests::{screens, shots};
 
-const SIZES: [(f32, f32); 2] = [(1280.0, 800.0), (1440.0, 900.0)];
+// 900x700 is the minimum supported window: the settings rail, filter pills and
+// top-bar controls must all still fit there without clipping.
+const SIZES: [(f32, f32); 3] = [(900.0, 700.0), (1280.0, 800.0), (1440.0, 900.0)];
 
 #[test]
 fn every_screen_renders_and_lays_out_cleanly() {

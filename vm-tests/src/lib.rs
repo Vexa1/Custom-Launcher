@@ -17,9 +17,13 @@ pub mod roblox_process;
 pub mod types;
 
 // Headless UI rendering (dev-only): real egui, software rasterizer, PNGs in `artifacts/`.
+pub mod gallery;
 pub mod hud;
 pub mod screens;
 pub mod shots;
+
+#[path = "../../src/ui/icons.rs"]
+pub mod icons;
 
 #[path = "../../src/avatar_anim.rs"]
 pub mod avatar_anim;

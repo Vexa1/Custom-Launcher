@@ -138,7 +138,11 @@ impl Creblox {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("Games").size(26.0).strong());
+            ui.label(
+                RichText::new("Games")
+                    .font(crate::theme::font_title())
+                    .strong(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let refresh = egui::Button::new(RichText::new("Refresh").size(13.0).color(p.text))

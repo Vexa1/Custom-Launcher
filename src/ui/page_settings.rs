@@ -8,8 +8,8 @@ use crate::roblox_process::{
     apply_fps_setting, close_tray_roblox_processes, find_player, handler_status, register, restore,
 };
 use crate::theme::{
-    BLUE, GREEN, ORANGE, Palette, RED, accent_color, apply_theme, card_frame, effective_dark_mode,
-    is_dark_color, pal,
+    BLUE, GREEN, ORANGE, Palette, RED, THEME_PRESETS, accent_color, apply_theme, card_frame,
+    effective_dark_mode, is_dark_color, pal,
 };
 use crate::tray::set_startup;
 use crate::types::{Action, BgMode, Settings, TextColorMode};
@@ -20,23 +20,8 @@ use crate::updater::{CREBLOX_RELEASES_URL, UpdateKind};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 use std::sync::atomic::Ordering;
 
-#[derive(Clone, Copy)]
-struct ThemePack {
-    name: &'static str,
-    dark: bool,
-    bg_mode: BgMode,
-    bg_color: [u8; 3],
-    text_mode: TextColorMode,
-    borders: Option<[u8; 3]>,
-    profile: Option<[u8; 3]>,
-    friends: Option<[u8; 3]>,
-    games: Option<[u8; 3]>,
-    text_border: Option<[u8; 3]>,
-    preview_accent: [u8; 3],
-}
-
 /// Left-to-right order of the settings rail.
-const SETTINGS_SECTIONS: [&str; 9] = [
+pub const SETTINGS_SECTIONS: [&str; 9] = [
     "Accounts",
     "Appearance",
     "Performance",
@@ -46,87 +31,6 @@ const SETTINGS_SECTIONS: [&str; 9] = [
     "Discord",
     "Updates",
     "Logs",
-];
-
-const THEME_PACKS: [ThemePack; 6] = [
-    ThemePack {
-        name: "Light",
-        dark: false,
-        bg_mode: BgMode::ThemeDefault,
-        bg_color: [248, 249, 250],
-        text_mode: TextColorMode::Auto,
-        borders: None,
-        profile: None,
-        friends: None,
-        games: None,
-        text_border: None,
-        preview_accent: [0, 148, 255],
-    },
-    ThemePack {
-        name: "Dark",
-        dark: true,
-        bg_mode: BgMode::ThemeDefault,
-        bg_color: [17, 19, 24],
-        text_mode: TextColorMode::Auto,
-        borders: None,
-        profile: None,
-        friends: None,
-        games: None,
-        text_border: None,
-        preview_accent: [0, 176, 111],
-    },
-    ThemePack {
-        name: "Mint",
-        dark: true,
-        bg_mode: BgMode::SolidColor,
-        bg_color: [14, 22, 30],
-        text_mode: TextColorMode::Auto,
-        borders: Some([34, 197, 148]),
-        profile: Some([0, 214, 143]),
-        friends: Some([56, 224, 168]),
-        games: Some([28, 170, 132]),
-        text_border: Some([48, 210, 160]),
-        preview_accent: [0, 214, 143],
-    },
-    ThemePack {
-        name: "Rose",
-        dark: true,
-        bg_mode: BgMode::SolidColor,
-        bg_color: [56, 18, 34],
-        text_mode: TextColorMode::Auto,
-        borders: Some([232, 92, 142]),
-        profile: Some([255, 118, 168]),
-        friends: Some([248, 138, 180]),
-        games: Some([212, 76, 128]),
-        text_border: Some([244, 122, 168]),
-        preview_accent: [255, 118, 168],
-    },
-    ThemePack {
-        name: "Ocean",
-        dark: true,
-        bg_mode: BgMode::SolidColor,
-        bg_color: [14, 28, 48],
-        text_mode: TextColorMode::Auto,
-        borders: Some([62, 162, 240]),
-        profile: Some([76, 194, 255]),
-        friends: Some([96, 210, 255]),
-        games: Some([52, 146, 224]),
-        text_border: Some([86, 188, 255]),
-        preview_accent: [76, 194, 255],
-    },
-    ThemePack {
-        name: "Sand",
-        dark: false,
-        bg_mode: BgMode::SolidColor,
-        bg_color: [244, 237, 226],
-        text_mode: TextColorMode::Auto,
-        borders: Some([178, 156, 130]),
-        profile: Some([152, 124, 94]),
-        friends: Some([134, 156, 118]),
-        games: Some([168, 144, 118]),
-        text_border: Some([154, 132, 106]),
-        preview_accent: [152, 124, 94],
-    },
 ];
 
 /// Bytes as a short human string for the cache readout: `912 B`, `41.2 KB`, `17.3 MB`.
@@ -143,6 +47,55 @@ fn cache_size(bytes: usize) -> String {
     }
 }
 
+/// A compact live meter for the Settings performance card: label and tabular value on one
+/// line, a high-contrast track underneath. Explicit child rects keep the value pinned to the
+/// right without letting a layout child widen the card.
+fn launcher_meter(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: String,
+    ratio: f32,
+    color: Color32,
+    width: f32,
+) {
+    let p = pal(ui);
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        let (head, _) = ui.allocate_exact_size(egui::vec2(width, 15.0), Sense::hover());
+        let mut left = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    head.min,
+                    egui::pos2(head.right() - 92.0, head.bottom()),
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        left.label(RichText::new(label).size(12.0).color(p.muted));
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(head.right() - 92.0, head.top()),
+                    head.right_bottom(),
+                ))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        right.label(
+            RichText::new(value)
+                .font(crate::theme::font_tabular(11.0))
+                .color(p.text),
+        );
+        let (track, _) = ui.allocate_exact_size(egui::vec2(width, 7.0), Sense::hover());
+        ui.painter()
+            .rect_filled(track, CornerRadius::same(4), p.surface_bg);
+        let fill = egui::Rect::from_min_size(
+            track.min,
+            egui::vec2(track.width() * ratio.clamp(0.0, 1.0), track.height()),
+        );
+        ui.painter()
+            .rect_filled(fill, CornerRadius::same(4), color);
+    });
+}
+
 impl Creblox {
     pub fn page_settings(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
@@ -151,9 +104,54 @@ impl Creblox {
         ui.add_space(10.0);
 
         let mut section = (self.settings_section as usize).min(SETTINGS_SECTIONS.len() - 1);
+        let available = ui.available_width();
+        let rail_width = if available < 820.0 { 126.0 } else { 142.0 };
+        let content_width = (available - rail_width - 16.0).clamp(360.0, 980.0);
 
-        ui.vertical(|ui| {
-            ui.set_max_width(740.0);
+        ui.horizontal_top(|ui| {
+            // Left category rail: the page tree stays put while the cards on the right swap.
+            card_frame(ui, 8).show(ui, |ui| {
+                ui.set_width(rail_width - 16.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (i, label) in SETTINGS_SECTIONS.iter().enumerate() {
+                    let active = section == i;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 31.0),
+                        Sense::click(),
+                    );
+                    if active {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(8), p.selected_bg);
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 2.0, rect.center().y - 8.0),
+                                egui::pos2(rect.left() + 4.0, rect.center().y + 8.0),
+                            ),
+                            CornerRadius::same(2),
+                            accent_color(ui),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(8), p.hover_bg);
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        *label,
+                        egui::FontId::proportional(12.0),
+                        if active { p.text } else { p.muted },
+                    );
+                    if resp.clicked() {
+                        section = i;
+                        self.scroll_to_top = true;
+                    }
+                }
+            });
+            ui.add_space(16.0);
+
+            ui.vertical(|ui| {
+            ui.set_width(content_width);
+            ui.set_max_width(content_width);
 
             // A newer build owns this settings.json: this build's keys are merged into it and
             // its own settings are kept, so say that here and not only in the log.
@@ -177,28 +175,6 @@ impl Creblox {
                 ui.add_space(10.0);
             }
 
-            // Section rail: one click swaps the page between groups, so nothing has to be
-            // hunted for in one long scroll.
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(7.0, 7.0);
-                for (i, label) in SETTINGS_SECTIONS.iter().enumerate() {
-                    let active = section == i;
-                    let btn = egui::Button::new(
-                        RichText::new(*label).size(13.0).strong().color(if active {
-                            Color32::from_rgb(16, 19, 26)
-                        } else {
-                            p.text
-                        }),
-                    )
-                    .fill(if active { accent_color(ui) } else { p.surface_bg })
-                    .corner_radius(16);
-                    if ui.add(btn).clicked() {
-                        section = i;
-                        // Clicking the section you are already in jumps back to the top.
-                        self.scroll_to_top = true;
-                    }
-                }
-            });
             ui.add_space(12.0);
 
             if section == 0 {
@@ -355,6 +331,39 @@ impl Creblox {
                 };
                 let mut limits_changed = false;
                 let mut trim_now = false;
+
+                // Live meters sit directly above the limit controls they describe. RAM is
+                // the real process reading; CPU is the cap this launcher is currently held to.
+                ui.label(RichText::new("Live launcher usage").size(13.0).strong());
+                ui.add_space(5.0);
+                let ram_now = crate::telemetry::current_process_ram_mb().unwrap_or(0.0);
+                let ram_limit = self.settings.ram_limit_mb.unwrap_or(192);
+                let cpu_cap = self.settings.cpu_limit_pct.unwrap_or(100);
+                let meter_w = ((ui.available_width() - 22.0) / 2.0).max(120.0);
+                ui.horizontal(|ui| {
+                    launcher_meter(
+                        ui,
+                        "RAM",
+                        format!("{ram_now:.0} / {ram_limit} MB"),
+                        ram_now / ram_limit.max(1) as f32,
+                        GREEN,
+                        meter_w,
+                    );
+                    ui.add_space(22.0);
+                    launcher_meter(
+                        ui,
+                        "CPU cap",
+                        if cpu_cap >= 100 {
+                            "Unlimited".to_string()
+                        } else {
+                            format!("{cpu_cap}%")
+                        },
+                        cpu_cap as f32 / 100.0,
+                        BLUE,
+                        meter_w,
+                    );
+                });
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     ui.label("Launcher RAM limit:");
@@ -520,7 +529,8 @@ impl Creblox {
                 ui.add_space(10.0);
                 ui.add_space(10.0);
                 let prev_multi = self.settings.multi_instance;
-                ui.checkbox(
+                toggle_switch(
+                    ui,
                     &mut self.settings.multi_instance,
                     "Allow multiple Roblox instances (two accounts at once)",
                 );
@@ -540,7 +550,8 @@ impl Creblox {
 
                 ui.add_space(10.0);
                 let prev_auto_close = self.settings.auto_close_roblox;
-                ui.checkbox(
+                toggle_switch(
+                    ui,
                     &mut self.settings.auto_close_roblox,
                     "Auto-close Roblox app after leaving a game (also closes Roblox tray)",
                 );
@@ -663,6 +674,7 @@ impl Creblox {
             if section == 8 {
                 self.settings_logs_card(ui);
             }
+            });
         });
         if self.settings_section as usize != section {
             self.settings_section = section as u8;
@@ -716,12 +728,12 @@ impl Creblox {
 
             if self.settings.discord_rpc_enabled {
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(
-                        &mut self.settings.discord_rpc_show_idle,
-                        "Show \"Browsing\" while in the launcher",
-                    )
-                    .changed()
+                if toggle_switch(
+                    ui,
+                    &mut self.settings.discord_rpc_show_idle,
+                    "Show \"Browsing\" while in the launcher",
+                )
+                .changed()
                 {
                     changed = true;
                 }
@@ -814,16 +826,16 @@ impl Creblox {
             ui.add_space(8.0);
 
             let prev_tray = self.settings.tray_enabled;
-            if ui
-                .checkbox(
-                    &mut self.settings.tray_enabled,
-                    format!(
-                        "Keep the launcher icon in the {} ({})",
-                        crate::platform::tray_label(),
-                        crate::platform::os_name()
-                    ),
-                )
-                .changed()
+            if toggle_switch(
+                ui,
+                &mut self.settings.tray_enabled,
+                &format!(
+                    "Keep the launcher icon in the {} ({})",
+                    crate::platform::tray_label(),
+                    crate::platform::os_name()
+                ),
+            )
+            .changed()
             {
                 save_needed = true;
                 self.status = if self.settings.tray_enabled {
@@ -838,15 +850,15 @@ impl Creblox {
                     // macOS: the red button quits CREBLOX like any other app, so there is no
                     // "minimize on close" to offer there (`window_lifecycle`).
                     if !cfg!(target_os = "macos")
-                        && ui
-                            .checkbox(
-                                &mut self.settings.tray_minimize_on_close,
-                                format!(
-                                    "Minimize to the {} when clicking Close (X)",
-                                    crate::platform::tray_label()
-                                ),
-                            )
-                            .changed()
+                        && toggle_switch(
+                            ui,
+                            &mut self.settings.tray_minimize_on_close,
+                            &format!(
+                                "Minimize to the {} when clicking Close (X)",
+                                crate::platform::tray_label()
+                            ),
+                        )
+                        .changed()
                     {
                         save_needed = true;
                     }
@@ -876,10 +888,7 @@ impl Creblox {
             // only move when the user loads a page, changes a tab or filter, or asks for a
             // refresh: no timer re-fetches anything.
             let mut auto_refresh = self.settings.auto_refresh;
-            if ui
-                .checkbox(&mut auto_refresh, "Automatic background refresh")
-                .changed()
-            {
+            if toggle_switch(ui, &mut auto_refresh, "Automatic background refresh").changed() {
                 self.settings.auto_refresh = auto_refresh;
                 save_needed = true;
                 self.status = if auto_refresh {
@@ -899,15 +908,15 @@ impl Creblox {
             ui.add_space(10.0);
 
             let mut startup_enabled = self.settings.start_with_windows;
-            if ui
-                .checkbox(
-                    &mut startup_enabled,
-                    format!(
-                        "Start the launcher automatically with {}",
-                        crate::platform::os_name()
-                    ),
-                )
-                .changed()
+            if toggle_switch(
+                ui,
+                &mut startup_enabled,
+                &format!(
+                    "Start the launcher automatically with {}",
+                    crate::platform::os_name()
+                ),
+            )
+            .changed()
             {
                 match set_startup(startup_enabled, self.settings.start_minimized_to_tray) {
                     Ok(()) => {
@@ -928,15 +937,15 @@ impl Creblox {
 
             ui.indent("startup_sub_options", |ui| {
                 ui.add_enabled_ui(self.settings.start_with_windows, |ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.settings.start_minimized_to_tray,
-                            format!(
-                                "Start minimized to the {} on boot (--tray)",
-                                crate::platform::tray_label()
-                            ),
-                        )
-                        .changed()
+                    if toggle_switch(
+                        ui,
+                        &mut self.settings.start_minimized_to_tray,
+                        &format!(
+                            "Start minimized to the {} on boot (--tray)",
+                            crate::platform::tray_label()
+                        ),
+                    )
+                    .changed()
                     {
                         match set_startup(true, self.settings.start_minimized_to_tray) {
                             Ok(()) => {
@@ -1607,21 +1616,25 @@ impl Creblox {
                 self.fastflags.disable_telemetry,
                 self.fastflags.show_fps,
             );
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.fastflags.disable_shadows,
                 "Disable player & world shadows",
             );
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.fastflags.low_quality_textures,
                 "Low texture quality",
             );
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.fastflags.disable_post_fx,
                 "Disable post-processing (bloom/blur)",
             );
-            ui.checkbox(&mut self.fastflags.disable_grass, "Disable 3D grass");
-            ui.checkbox(&mut self.fastflags.disable_telemetry, "Disable telemetry");
-            ui.checkbox(
+            toggle_switch(ui, &mut self.fastflags.disable_grass, "Disable 3D grass");
+            toggle_switch(ui, &mut self.fastflags.disable_telemetry, "Disable telemetry");
+            toggle_switch(
+                ui,
                 &mut self.fastflags.show_fps,
                 "Show Roblox's built-in FPS counter in game",
             );
@@ -1839,7 +1852,7 @@ impl Creblox {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.label(RichText::new("Style:").color(p.muted));
-                for pack in THEME_PACKS {
+                for pack in THEME_PRESETS {
                     let is_active = self.settings.bg_mode == pack.bg_mode
                         && self.settings.borders_color == pack.borders
                         && self.settings.profile_color == pack.profile
@@ -1853,10 +1866,23 @@ impl Creblox {
                         };
 
                     let dot = Color32::from_rgb(
-                        pack.preview_accent[0],
-                        pack.preview_accent[1],
-                        pack.preview_accent[2],
+                        pack.accent[0],
+                        pack.accent[1],
+                        pack.accent[2],
                     );
+                    // A miniature of the real UI: chrome strip, canvas, one card and the
+                    // preset accent. It answers "what will this look like?" without making
+                    // the user apply all six in turn.
+                    let preview = Palette::of(pack.dark);
+                    let canvas = if pack.bg_mode == BgMode::ThemeDefault {
+                        preview.bg
+                    } else {
+                        Color32::from_rgb(
+                            pack.bg_color[0],
+                            pack.bg_color[1],
+                            pack.bg_color[2],
+                        )
+                    };
                     let resp = egui::Frame::new()
                         .fill(if is_active {
                             p.selected_bg
@@ -1868,13 +1894,85 @@ impl Creblox {
                             if is_active { accent } else { p.border },
                         ))
                         .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .inner_margin(6)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (dr, _) =
-                                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                                ui.painter().circle_filled(dr.center(), 4.5, dot);
-                                ui.label(RichText::new(pack.name).size(12.5).strong());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(96.0, 58.0),
+                                    Sense::hover(),
+                                );
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 6.0, canvas);
+                                let chrome = egui::Rect::from_min_size(
+                                    rect.min,
+                                    egui::vec2(rect.width(), 13.0),
+                                );
+                                painter.rect_filled(
+                                    chrome,
+                                    egui::CornerRadius {
+                                        nw: 6,
+                                        ne: 6,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    preview.chrome_bg,
+                                );
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(rect.left() + 7.0, rect.top() + 5.0),
+                                        egui::vec2(18.0, 3.0),
+                                    ),
+                                    2.0,
+                                    dot,
+                                );
+                                let card = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 7.0, rect.top() + 21.0),
+                                    egui::vec2(rect.width() - 14.0, 29.0),
+                                );
+                                painter.rect(
+                                    card,
+                                    4.0,
+                                    preview.card_bg,
+                                    egui::Stroke::new(1.0, preview.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(card.left() + 6.0, card.top() + 6.0),
+                                        egui::vec2(16.0, 16.0),
+                                    ),
+                                    4.0,
+                                    dot.gamma_multiply(0.75),
+                                );
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(card.left() + 27.0, card.top() + 7.0),
+                                        egui::vec2(card.width() - 36.0, 3.0),
+                                    ),
+                                    1.5,
+                                    preview.text.gamma_multiply(0.7),
+                                );
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(card.left() + 27.0, card.top() + 14.0),
+                                        egui::vec2((card.width() - 36.0) * 0.62, 2.0),
+                                    ),
+                                    1.0,
+                                    preview.muted.gamma_multiply(0.7),
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    6.0,
+                                    egui::Stroke::new(1.0, preview.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.label(
+                                    RichText::new(pack.name)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if is_active { p.text } else { p.muted }),
+                                );
                             });
                         })
                         .response
@@ -2923,7 +3021,8 @@ impl Creblox {
             );
             ui.add_space(6.0);
             let prev_auto_check = self.settings.auto_check_updates;
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.settings.auto_check_updates,
                 "Check for launcher updates on startup",
             );
@@ -2937,7 +3036,8 @@ impl Creblox {
                 };
             }
             let prev_auto_update = self.settings.auto_update;
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.settings.auto_update,
                 "Automatic updates (check every 30 seconds, install and restart outside a match)",
             );
@@ -2986,7 +3086,8 @@ impl Creblox {
                 );
             }
             let prev_auto_download = self.settings.auto_download_updates;
-            ui.checkbox(
+            toggle_switch(
+                ui,
                 &mut self.settings.auto_download_updates,
                 "Download updates automatically when available (install stays manual)",
             );
@@ -3369,7 +3470,8 @@ fn choose_image_file() -> Option<String> {
 }
 
 impl Creblox {
-    /// Logs page: the app log and the overlay log, readable, copyable and clearable.
+    /// Logs page: one virtualized, colour-coded tail of the app and overlay logs, with a
+    /// level filter, search, copy, folder, refresh and auto-scroll.
     fn settings_logs_card(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         card_frame(ui, 18).show(ui, |ui| {
@@ -3377,7 +3479,7 @@ impl Creblox {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Logs").size(17.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Copy all").clicked() {
+                    if ui.button("Copy All").clicked() {
                         let all = format!(
                             "== log.txt ==\n{}\n\n== overlay.log ==\n{}",
                             crate::auth::log_text("log.txt", 2000),
@@ -3386,24 +3488,26 @@ impl Creblox {
                         ui.ctx().copy_text(all);
                         self.status = "Copied the logs to the clipboard".to_string();
                     }
-                    if ui.button("Open folder").clicked() {
+                    if ui.button("Open Folder").clicked() {
                         let _ = open::that(data_dir());
                     }
                 });
             });
             small_text(
                 ui,
-                "Everything the launcher does is written here, with a timestamp. If something breaks, press Copy all and send the lines over - they say exactly where it stopped."
+                "Everything the launcher does is written here, with a timestamp. Filter by level or search a message, then Copy All if something needs a closer look."
                     .to_string(),
             );
-            ui.add_space(6.0);
+            ui.add_space(7.0);
+
             let mut refresh_logs = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 if ui.button("Refresh").clicked() {
                     refresh_logs = true;
                     ui.ctx().request_repaint();
                 }
-                if ui.button("Clear logs").clicked() {
+                if ui.button("Clear Logs").clicked() {
                     crate::auth::clear_log("log.txt");
                     crate::auth::clear_log("overlay.log");
                     self.logs_view = None;
@@ -3411,6 +3515,23 @@ impl Creblox {
                     refresh_logs = true;
                     self.status = "Cleared the logs".to_string();
                 }
+                ui.add_space(6.0);
+                for (level, label) in [(0u8, "All"), (1, "INFO"), (2, "WARN"), (3, "ERROR")] {
+                    if ui
+                        .selectable_label(self.logs_level == level, label)
+                        .clicked()
+                    {
+                        self.logs_level = level;
+                    }
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.logs_query)
+                        .desired_width(190.0)
+                        .hint_text("Search logs..."),
+                );
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.logs_autoscroll, "Auto-scroll");
             });
             small_text(ui, format!("Folder: {}", data_dir().display()));
             ui.add_space(8.0);
@@ -3430,48 +3551,83 @@ impl Creblox {
                 self.logs_view_at = Some(std::time::Instant::now());
             }
 
-            for (title, file, text) in [
-                ("App log — log.txt", "log.txt", &mut app_text),
-                ("Overlay log — overlay.log", "overlay.log", &mut overlay_text),
-            ] {
-                ui.label(RichText::new(title).size(13.0).strong());
-                let mut placeholder;
-                let shown: &mut String = if text.trim().is_empty() {
-                    placeholder = "(empty)".to_string();
-                    &mut placeholder
-                } else {
-                    text
-                };
-                egui::Frame::new()
-                    .fill(p.surface_bg)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("log_view", file))
-                            .max_height(220.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                // A log tail is kilobytes of text laid out on the CPU. While
-                                // the page is being flung that layout buys nothing, so hold
-                                // the box at its size and skip it for those frames.
-                                if crate::ui::widgets::fast_scrolling(ui) {
-                                    ui.allocate_space(egui::vec2(ui.available_width(), 200.0));
-                                } else {
-                                    ui.add(
-                                        egui::TextEdit::multiline(shown)
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_width(f32::INFINITY)
-                                            .interactive(false),
-                                    );
-                                }
-                            });
-                    });
-                ui.add_space(8.0);
+            let query = self.logs_query.trim().to_ascii_lowercase();
+            let mut entries: Vec<(&'static str, &str)> = Vec::new();
+            for (source, text) in [("app", app_text.as_str()), ("ovl", overlay_text.as_str())] {
+                for line in text.lines() {
+                    let level = log_level(line);
+                    if self.logs_level != 0 && self.logs_level != level {
+                        continue;
+                    }
+                    if !query.is_empty() && !line.to_ascii_lowercase().contains(&query) {
+                        continue;
+                    }
+                    entries.push((source, line));
+                }
             }
+
+            egui::Frame::new()
+                .fill(p.surface_bg)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    if entries.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(if query.is_empty() {
+                                "No log lines yet."
+                            } else {
+                                "No log lines match this search."
+                            })
+                            .size(12.0)
+                            .color(p.muted),
+                        );
+                        ui.add_space(2.0);
+                        return;
+                    }
+                    // Fixed 18 px rows plus show_rows: a 250-line tail never lays out text
+                    // outside the visible window, even while it is growing.
+                    let row_h = 18.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("creblox_log_viewer")
+                        .max_height(340.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(self.logs_autoscroll)
+                        .show_rows(ui, row_h, entries.len(), |ui, rows| {
+                            for (source, line) in &entries[rows] {
+                                let color = match log_level(line) {
+                                    3 => crate::theme::text_ink(ui, RED),
+                                    2 => crate::theme::text_ink(ui, ORANGE),
+                                    _ => crate::theme::text_ink(ui, GREEN),
+                                };
+                                let text = format!("{source:<4} {line}");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text)
+                                            .font(crate::theme::font_tabular(11.0))
+                                            .color(color),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            }
+                        });
+                });
             // Put the (possibly refreshed) tails back for the next frames.
             self.logs_view = Some((app_text, overlay_text));
         });
+    }
+}
+
+/// 1 = INFO/plain, 2 = WARN, 3 = ERROR. Case-sensitive on purpose: the writer emits the
+/// upper-case tag, and a message quoting "warn" should not be reclassified.
+fn log_level(line: &str) -> u8 {
+    if line.contains("ERROR") {
+        3
+    } else if line.contains("WARN") {
+        2
+    } else {
+        1
     }
 }

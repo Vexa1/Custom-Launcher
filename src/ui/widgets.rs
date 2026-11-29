@@ -1,5 +1,6 @@
 use crate::theme::{accent_color, card_frame, compact, lerp_color, pal};
 use crate::types::{Action, CardPreview, Game};
+use crate::ui::icons::{Icon, paint as paint_icon};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Vec2};
 use std::collections::HashMap;
 
@@ -135,9 +136,7 @@ pub fn thumb_styled_with_video(
                 badge_rect.center() - egui::vec2(25.0, 0.0),
                 egui::vec2(10.0, 10.0),
             );
-            egui::Image::new(egui::include_image!("../../assets/icon_play.png"))
-                .tint(Color32::WHITE)
-                .paint_at(ui, icon_rect);
+            paint_icon(ui.painter(), icon_rect, Icon::Play, Color32::WHITE);
             ui.painter().text(
                 badge_rect.center() + egui::vec2(6.0, 0.0),
                 egui::Align2::CENTER_CENTER,
@@ -219,13 +218,15 @@ pub fn thumb(ui: &mut egui::Ui, url: Option<&String>, size: Vec2, radius: u8) ->
 }
 
 pub fn small_text(ui: &mut egui::Ui, text: impl AsRef<str>) {
+    // Helper text explains a control; an ellipsis turns that explanation into a puzzle. Wrap
+    // it instead, and let the card grow by the one or two lines the description needs.
     ui.add(
         egui::Label::new(
             RichText::new(text.as_ref())
                 .font(crate::theme::font_small())
                 .color(crate::theme::tokens(ui).muted),
         )
-        .truncate(),
+        .wrap(),
     );
 }
 
@@ -272,14 +273,13 @@ pub fn game_stats_row(
     ui.horizontal(|ui| {
         ui.set_min_height(20.0);
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.add(
-            egui::Image::new(egui::include_image!("../../assets/icon_like.png"))
-                .fit_to_exact_size(egui::vec2(icon_size, icon_size))
-                .tint(stat_color),
+        // Rating and player count are two icon+value pairs, the same rhythm every card uses.
+        // Tabular digits keep the pair from shifting as the numbers change.
+        let (icon_rect, _) = ui.allocate_exact_size(
+            egui::vec2(icon_size, icon_size),
+            Sense::hover(),
         );
-        // Tabular figures: the rating and player count must not shift the line as they
-        // change while the feed scrolls.
-        // Pre-formatted when the game arrived; the fallback covers hand-built games.
+        paint_icon(ui.painter(), icon_rect, Icon::ThumbsUp, stat_color);
         let rating = if g.rating_text.is_empty() {
             g.rating()
         } else {
@@ -295,26 +295,33 @@ pub fn game_stats_row(
         } else {
             g.players_text.clone()
         };
-        let tail = if g.playing > 0 {
-            if compact_stats {
-                format!("  {count}")
-            } else {
-                format!("  {count} playing")
-            }
-        } else if !compact_stats {
-            "  Rating".to_string()
-        } else {
-            String::new()
-        };
-        if !tail.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(tail)
-                        .font(crate::theme::font_meta())
-                        .color(sub_color),
-                )
-                .truncate(),
+        if g.playing > 0 || !compact_stats {
+            ui.add_space(4.0);
+            let (icon_rect, _) = ui.allocate_exact_size(
+                egui::vec2(icon_size, icon_size),
+                Sense::hover(),
             );
+            paint_icon(ui.painter(), icon_rect, Icon::Users, sub_color);
+            let count_text = if g.playing > 0 {
+                count
+            } else {
+                "--".to_string()
+            };
+            ui.label(
+                RichText::new(count_text)
+                    .font(crate::theme::font_tabular(text_size))
+                    .color(stat_color),
+            );
+            if !compact_stats && g.playing > 0 {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("playing")
+                            .font(crate::theme::font_meta())
+                            .color(sub_color),
+                    )
+                    .truncate(),
+                );
+            }
         }
     });
 }
@@ -348,10 +355,16 @@ pub fn section_link(ui: &mut egui::Ui, text: &str) -> bool {
                 )
                 .sense(Sense::click()),
             );
-            let arrow = egui::Image::new(egui::include_image!("../../assets/icon_arrow_right.png"))
-                .fit_to_exact_size(egui::vec2(12.0, 12.0))
-                .tint(t.muted);
-            let a = ui.add(arrow.sense(Sense::click()));
+            let (arrow_rect, a) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::click());
+            let c = arrow_rect.center();
+            ui.painter().line_segment(
+                [c + egui::vec2(-3.0, -4.0), c + egui::vec2(1.0, 0.0)],
+                egui::Stroke::new(1.5, t.muted),
+            );
+            ui.painter().line_segment(
+                [c + egui::vec2(1.0, 0.0), c + egui::vec2(-3.0, 4.0)],
+                egui::Stroke::new(1.5, t.muted),
+            );
             let clicked = l.clicked() || a.clicked();
             if l.hovered() || a.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -399,7 +412,11 @@ fn paint_playtime_badge(ui: &egui::Ui, rect: egui::Rect, seconds: u64) {
         egui::vec2(badge_w, badge_h),
     );
     let painter = ui.painter();
-    painter.rect_filled(badge, CornerRadius::same(4), Color32::from_black_alpha(200));
+    painter.rect_filled(
+        badge,
+        CornerRadius::same(crate::theme::RADIUS_BADGE),
+        Color32::from_black_alpha(200),
+    );
     painter.galley(
         egui::pos2(
             badge.left() + pad_x,
@@ -427,7 +444,7 @@ pub fn game_card(
 ) {
     let w = thumb_size.x;
     // Title line + one metadata line, on the 4 px grid: no reserved empty space below.
-    let card_h = thumb_size.y + 52.0;
+    let card_h = thumb_size.y + 54.0;
     let hover_id = ui.scope_id().with(("game_card_hover", g.universe_id));
     // Read the fling flag once for the whole card: both the hover animation and the hover
     // report below need it, and this runs for every card on screen.
@@ -466,6 +483,23 @@ pub fn game_card(
                     a.rect,
                     CornerRadius::same(8),
                     Color32::from_white_alpha((hover_t * 8.0).round() as u8),
+                );
+                // Quick-launch affordance: only while the pointer rests on the card, so the
+                // artwork itself stays the focus at rest. Painted after the image so it is
+                // never covered by a thumbnail that arrives late.
+                let play_center = egui::pos2(a.rect.center().x, a.rect.center().y);
+                let circle = Color32::from_black_alpha((160.0 * hover_t).round() as u8);
+                ui.painter().circle_filled(play_center, 18.0, circle);
+                ui.painter().circle_stroke(
+                    play_center,
+                    18.0,
+                    egui::Stroke::new(1.0, Color32::from_white_alpha((180.0 * hover_t) as u8)),
+                );
+                paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(play_center, egui::vec2(17.0, 17.0)),
+                    Icon::Play,
+                    Color32::from_white_alpha((255.0 * hover_t).round() as u8),
                 );
             }
             // A hairline that changes colour on hover, never thickness: a growing stroke
@@ -550,7 +584,7 @@ pub fn wide_card(
         preview,
         playtime,
         egui::vec2(w, h),
-        13.0,
+        crate::theme::TEXT_CARD,
         13.0,
         12.0,
         11.0,
@@ -559,6 +593,7 @@ pub fn wide_card(
     );
 }
 
+#[allow(dead_code)]
 pub fn icon_card(
     ui: &mut egui::Ui,
     g: &Game,
@@ -575,7 +610,7 @@ pub fn icon_card(
         preview,
         playtime,
         egui::vec2(w, w),
-        12.5,
+        crate::theme::TEXT_CARD - 0.5,
         12.0,
         12.0,
         11.0,
@@ -623,7 +658,7 @@ pub fn wide_grid_with_width(
     // Before the first row has been measured, use the card's known image height plus its text
     // rows: an unmeasured grid must not build every card in a 10,000-game feed on its first
     // frame. The estimate is replaced by the measured height immediately after.
-    let row_h = cached_h.unwrap_or((w * 9.0 / 16.0).floor() + 52.0);
+    let row_h = cached_h.unwrap_or((w * 9.0 / 16.0).floor() + 54.0);
     let top_row = ui.cursor().top();
     let row_count = games.chunks(cols).count();
     let visible =
@@ -695,6 +730,78 @@ pub fn wide_grid_info(
     wide_grid(ui, games, wide, preview, playtime, acts)
 }
 
+/// Paints the two carousel chevrons over a horizontal row and turns a click into a smooth
+/// one-page scroll. `key` belongs to the row, not to this function, so each section remembers
+/// where it was scrolled to independently.
+fn carousel_buttons(
+    ui: &mut egui::Ui,
+    key: egui::Id,
+    inner: egui::Rect,
+    offset: f32,
+    max: f32,
+) {
+    if max <= 1.0 {
+        return;
+    }
+    let p = pal(ui);
+    let step = (inner.width() * 0.78).max(180.0);
+    for (name, direction, enabled) in [
+        ("left", -1.0_f32, offset > 1.0),
+        ("right", 1.0_f32, offset < max - 1.0),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let center = egui::pos2(
+            if direction < 0.0 {
+                inner.left() + 18.0
+            } else {
+                inner.right() - 18.0
+            },
+            inner.center().y - 18.0,
+        );
+        let rect = egui::Rect::from_center_size(center, egui::vec2(28.0, 28.0));
+        let resp = ui.interact(rect, key.with(name), Sense::click());
+        let bg = if resp.hovered() {
+            p.card_bg.gamma_multiply(1.06)
+        } else {
+            p.card_bg
+        };
+        ui.painter().circle_filled(rect.center(), 14.0, bg);
+        ui.painter().circle_stroke(
+            rect.center(),
+            14.0,
+            egui::Stroke::new(1.0, p.border),
+        );
+        let c = rect.center();
+        let color = if resp.hovered() { p.text } else { p.muted };
+        let tip = if direction < 0.0 { -5.0 } else { -1.0 };
+        let tip2 = if direction < 0.0 { -1.0 } else { 3.0 };
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x + tip, c.y - 4.0),
+                egui::pos2(c.x + tip2, c.y),
+            ],
+            egui::Stroke::new(1.5, color),
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x + tip2, c.y),
+                egui::pos2(c.x + tip, c.y + 4.0),
+            ],
+            egui::Stroke::new(1.5, color),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            let next = (offset + direction * step).clamp(0.0, max);
+            ui.ctx().data_mut(|d| d.insert_temp(key, next));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// Turns a vertical mouse wheel into sideways movement for the horizontal rows below.
 ///
 /// egui only scrolls a horizontal-only area with a real trackpad swipe or shift+wheel, and
@@ -715,31 +822,50 @@ pub fn wide_row(
     // reserved as a plain rectangle. Laying it out instead costs a title + stats text layout
     // and a thumbnail request per off-screen card, on every frame - which is exactly what
     // made these rows drag compared with the grid on the charts page.
-    let card_h = (w * 9.0 / 16.0).floor() + 52.0;
-    egui::ScrollArea::horizontal()
-        .id_salt(id)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let clip = ui.clip_rect();
-                for g in games {
-                    let left = ui.cursor().min.x;
-                    if left >= clip.right() || left + w <= clip.left() {
-                        ui.allocate_exact_size(egui::vec2(w, card_h), Sense::hover());
-                        continue;
-                    }
-                    // Horizontal rows used to draw their thumbnails without ever reporting
-                    // them as visible, so they were never LRU-touched and were fetched by
-                    // egui again after scrolling or a tab change. Report every card that is
-                    // actually built.
-                    acts.push(Action::ThumbNeeded(g.universe_id, true));
-                    wide_card(ui, g, wide, preview, playtime, w, acts);
+    let card_h = (w * 9.0 / 16.0).floor() + 54.0;
+    let key = ui.make_persistent_id(&id).with("carousel");
+    let pending = ui.ctx().data(|d| d.get_temp::<f32>(key));
+    let mut area = egui::ScrollArea::horizontal()
+        .id_salt(&id)
+        .auto_shrink([false, true]);
+    if let Some(target) = pending {
+        area = area.horizontal_scroll_offset(target);
+    }
+    let out = area.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let clip = ui.clip_rect();
+            for g in games {
+                let left = ui.cursor().min.x;
+                if left >= clip.right() || left + w <= clip.left() {
+                    ui.allocate_exact_size(egui::vec2(w, card_h), Sense::hover());
+                    continue;
                 }
-            });
+                // Horizontal rows used to draw their thumbnails without ever reporting
+                // them as visible, so they were never LRU-touched and were fetched by
+                // egui again after scrolling or a tab change. Report every card that is
+                // actually built.
+                acts.push(Action::ThumbNeeded(g.universe_id, true));
+                wide_card(ui, g, wide, preview, playtime, w, acts);
+            }
         });
+    });
+    // A jump is one-shot: after this frame the ScrollArea owns the offset again, so a wheel
+    // swipe or a kinetic fling is never fought by a value applied on every frame.
+    if pending.is_some() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(key));
+    }
+    let max = (out.content_size.x - out.inner_rect.width()).max(0.0);
+    carousel_buttons(
+        ui,
+        key,
+        out.inner_rect,
+        out.state.clamped_offset().x,
+        max,
+    );
 }
 
+#[allow(dead_code)]
 pub fn icon_row(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -749,28 +875,46 @@ pub fn icon_row(
     playtime: &HashMap<u64, crate::playtime::GamePlay>,
     acts: &mut Vec<Action>,
 ) {
-    // Same rule as `wide_row`: 128 px square card plus the 52 px title/stats block.
-    let card_h = 128.0 + 52.0;
-    egui::ScrollArea::horizontal()
-        .id_salt(id)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let clip = ui.clip_rect();
-                for g in games {
-                    let left = ui.cursor().min.x;
-                    if left >= clip.right() || left + 128.0 <= clip.left() {
-                        ui.allocate_exact_size(egui::vec2(128.0, card_h), Sense::hover());
-                        continue;
-                    }
-                    // Same load-once rule as the grids: a visible icon is a use of its
-                    // texture, and a missing one is queued through our own pipeline.
-                    acts.push(Action::ThumbNeeded(g.universe_id, true));
-                    icon_card(ui, g, icons, preview, playtime, 128.0, acts);
+    // Same rule as `wide_row`: 128 px square card plus the 54 px title/stats block.
+    let card_h = 128.0 + 54.0;
+    let key = ui.make_persistent_id(&id).with("carousel");
+    let pending = ui.ctx().data(|d| d.get_temp::<f32>(key));
+    let mut area = egui::ScrollArea::horizontal()
+        .id_salt(&id)
+        .auto_shrink([false, true]);
+    if let Some(target) = pending {
+        area = area.horizontal_scroll_offset(target);
+    }
+    let out = area.show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let clip = ui.clip_rect();
+            for g in games {
+                let left = ui.cursor().min.x;
+                if left >= clip.right() || left + 128.0 <= clip.left() {
+                    ui.allocate_exact_size(egui::vec2(128.0, card_h), Sense::hover());
+                    continue;
                 }
-            });
+                // Same load-once rule as the grids: a visible icon is a use of its
+                // texture, and a missing one is queued through our own pipeline.
+                acts.push(Action::ThumbNeeded(g.universe_id, true));
+                icon_card(ui, g, icons, preview, playtime, 128.0, acts);
+            }
         });
+    });
+    // A jump is one-shot: after this frame the ScrollArea owns the offset again, so a wheel
+    // swipe or a kinetic fling is never fought by a value applied on every frame.
+    if pending.is_some() {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(key));
+    }
+    let max = (out.content_size.x - out.inner_rect.width()).max(0.0);
+    carousel_buttons(
+        ui,
+        key,
+        out.inner_rect,
+        out.state.clamped_offset().x,
+        max,
+    );
 }
 
 /// Friends strip cell: one presence avatar over two centred text lines.

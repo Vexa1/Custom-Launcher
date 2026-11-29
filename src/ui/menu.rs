@@ -1,15 +1,16 @@
-use crate::theme::{GREEN, RED, lerp_color, pal};
+use crate::theme::{GREEN, RADIUS_CONTROL, RED, accent_color, lerp_color, pal};
 use crate::types::NavIcon;
+use crate::ui::icons::{Icon, paint};
 use eframe::egui::{self, CornerRadius, Sense};
 
-pub fn nav_icon_source(icon: NavIcon) -> egui::ImageSource<'static> {
+fn painter_icon(icon: NavIcon) -> Icon {
     match icon {
-        NavIcon::Home => egui::include_image!("../../assets/nav_home.png"),
-        NavIcon::Charts => egui::include_image!("../../assets/nav_charts.png"),
-        NavIcon::Profile => egui::include_image!("../../assets/nav_profile.png"),
-        NavIcon::Avatar => egui::include_image!("../../assets/nav_avatar.png"),
-        NavIcon::Notifications => egui::include_image!("../../assets/nav_notifications.png"),
-        NavIcon::Settings => egui::include_image!("../../assets/nav_settings.png"),
+        NavIcon::Home => Icon::Home,
+        NavIcon::Charts => Icon::Charts,
+        NavIcon::Profile => Icon::Profile,
+        NavIcon::Avatar => Icon::Avatar,
+        NavIcon::Notifications => Icon::Notifications,
+        NavIcon::Settings => Icon::Settings,
     }
 }
 
@@ -56,7 +57,7 @@ pub fn nav_item_badged(
         let base_fill = lerp_color(p.hover_bg, p.selected_bg, sel_t);
         ui.painter().rect_filled(
             rect.shrink(3.0),
-            CornerRadius::same(10),
+            CornerRadius::same(RADIUS_CONTROL),
             base_fill.gamma_multiply(bg_t),
         );
     }
@@ -76,9 +77,15 @@ pub fn nav_item_badged(
     let lift = hover_t * 1.5;
     let icon_center = rect.center() - egui::vec2(0.0, 8.0 + lift);
     let icon_rect = egui::Rect::from_center_size(icon_center, egui::vec2(20.0, 20.0));
-    egui::Image::new(nav_icon_source(icon))
-        .tint(color)
-        .paint_at(ui, icon_rect);
+    paint(ui.painter(), icon_rect, painter_icon(icon), color);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            CornerRadius::same(RADIUS_CONTROL),
+            egui::Stroke::new(1.5, accent_color(ui)),
+            egui::StrokeKind::Inside,
+        );
+    }
     if silent {
         ui.painter().line_segment(
             [

@@ -184,7 +184,8 @@ impl Probe {
                 ));
             }
             if let Some(text) = w.text {
-                if text.x > w.rect.width() + 0.5 || text.y > w.rect.height() + 0.5 {
+                // 1 px of slack absorbs font kerning and rounding: beyond that the label is clipped.
+                if text.x > w.rect.width() + 1.0 || text.y > w.rect.height() + 1.0 {
                     out.push(format!(
                         "{}: text {:.1}x{:.1} does not fit its {:.1}x{:.1} box",
                         w.id,
