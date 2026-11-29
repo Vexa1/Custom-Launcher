@@ -1029,7 +1029,8 @@ impl Creblox {
                         }
                     }
                     Some(rel)
-                        if rel.zip_url.is_some() && !self.app_update_downloading =>
+                        if crate::updater::has_update_zip(&rel)
+                            && !self.app_update_downloading =>
                     {
                         self.start_auto_update_download();
                     }
@@ -1114,10 +1115,12 @@ impl Creblox {
         // Windows swaps its single exe out of `CREBLOX-<ver>-windows-x64.zip`. It is downloaded
         // inside the app, verified, then installed when the user presses Install & Restart.
         // The .exe asset path below stays as the fallback for a release that ships no zip.
-        if release.zip_url.is_some() {
+        if crate::updater::has_update_zip(&release) {
             let ver = release.version.clone();
             let downloaded = Arc::new(AtomicU64::new(0));
-            let total = Arc::new(AtomicU64::new(release.zip_size));
+            let total = Arc::new(AtomicU64::new(crate::updater::update_download_size(
+                &release,
+            )));
             self.app_update_progress = Some((Arc::clone(&downloaded), Arc::clone(&total)));
             self.app_update_downloading = true;
             self.app_update_error = None;
@@ -4516,9 +4519,10 @@ impl Creblox {
                             let key = format!("creblox:{}", release.tag_name);
                             self.app_update_status = Some(format!("Update available: v{ver}"));
                             self.app_update_available = Some(release.clone());
-                            let cached_zip =
-                                crate::updater::downloaded_update_path(&release.version);
-                            self.app_update_zip = cached_zip.is_file().then_some(cached_zip);
+                            // A prebuilt app download is cached beside the source overlay;
+                            // either one is an update this build can install.
+                            self.app_update_zip =
+                                crate::updater::cached_update_zip(&release.version);
                             // Automatic updates: install at once when the player is in the
                             // lobby, or remember the tag and install when the match ends.
                             let decision = if self.settings.auto_update {
@@ -4539,13 +4543,13 @@ impl Creblox {
                             {
                                 if self.app_update_zip.is_some() {
                                     self.install_app_update();
-                                } else if release.zip_url.is_some() {
+                                } else if crate::updater::has_update_zip(&release) {
                                     self.start_auto_update_download();
                                 }
                             }
                             if decision != crate::auto_update::Decision::Defer
                                 && self.settings.auto_download_updates
-                                && release.zip_url.is_some()
+                                && crate::updater::has_update_zip(&release)
                                 && self.app_update_zip.is_none()
                             {
                                 self.start_app_update_download(false);

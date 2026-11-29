@@ -99,8 +99,31 @@ pub fn zip_checksum(notes: &str, zip_url: &str, from_asset: bool) -> Option<Stri
     }
 }
 
-/// A macOS release archive: `CREBLOX-<version>-update.zip` (or the full project zip), never the
-/// Windows build.
+/// The one file name a release must use for its prebuilt Intel macOS app.
+pub fn macos_app_zip_name(version: &str) -> String {
+    format!("CREBLOX-{version}-macos-x64.zip")
+}
+
+/// A prebuilt macOS app archive (`CREBLOX-<version>-macos-x64.zip`): the CI-built `.app` bundle,
+/// installed in seconds with no Rust build on the user's Mac.
+///
+/// It shares the `creblox`/`macos` words with the source overlay, so it is its own kind: the
+/// overlay installer would look for a `Cargo.toml` inside it and fail.
+pub fn is_macos_app_zip(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip")
+        && !lower.contains("windows")
+        && lower.contains("macos")
+        && lower.contains("x64")
+}
+
+/// Whether `name` is exactly the prebuilt macOS app for `version`.
+pub fn is_macos_app_zip_for(name: &str, version: &str) -> bool {
+    name.eq_ignore_ascii_case(&macos_app_zip_name(version))
+}
+
+/// A macOS *source* release archive: `CREBLOX-<version>-update.zip` (or the full project zip),
+/// never the Windows build and never the prebuilt app.
 ///
 /// `CREBLOX-<version>-windows-x64.zip` also contains "creblox", so the Windows build is excluded
 /// by name and by the `.zip` requirement, or a Mac would try to install an archive it cannot run.
@@ -109,6 +132,7 @@ pub fn is_macos_zip(name: &str) -> bool {
     lower.ends_with(".zip")
         && !lower.contains("windows")
         && (lower.contains("creblox") || lower.contains("macos"))
+        && !is_macos_app_zip(name)
 }
 
 /// A Windows release archive: a CREBLOX zip that names the platform and the architecture.
@@ -173,6 +197,20 @@ pub fn pick_zip_asset<'a>(
     })
 }
 
+/// The prebuilt macOS app asset for this release, if the workflow attached one.
+///
+/// macOS installs this before the source overlay: it is a finished `.app`, so the update is a
+/// download and an extract instead of a multi-minute compiler run on the user's Mac.
+pub fn pick_macos_app_asset<'a>(
+    assets: &[ZipAsset<'a>],
+    version: Option<&str>,
+) -> Option<ZipAsset<'a>> {
+    assets.iter().copied().find(|asset| match version {
+        Some(version) => is_macos_app_zip_for(asset.name, version),
+        None => is_macos_app_zip(asset.name),
+    })
+}
+
 /// The zip link in a release body that this platform can install.
 ///
 /// macOS publishes the small update overlay next to the full project zip and wants the overlay,
@@ -210,6 +248,24 @@ pub fn pick_zip_url(text: &str, windows: bool) -> Option<String> {
     }
 }
 
+/// The prebuilt macOS app link in a release body, if the notes list one.
+pub fn pick_macos_app_url(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let Some(start) = token.find("https://") else {
+            continue;
+        };
+        let candidate =
+            token[start..].trim_end_matches([')', ']', '}', '>', '.', ',', ';', '`', '"', '\'']);
+        let lower = candidate.to_ascii_lowercase();
+        let path = lower.split(['?', '#']).next().unwrap_or("");
+        let file = path.rsplit('/').next().unwrap_or(path);
+        if is_macos_app_zip(file) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 /// The body-listed archive for this platform and the SHA-256 its download must match, exactly as
 /// the release parser applies them. `None` means the notes have no archive this platform can
 /// install, which is how a tag without a Windows build reads as "no update".
@@ -218,3 +274,11 @@ pub fn notes_zip(notes: &str, windows: bool) -> Option<(String, Option<String>)>
     let sum = zip_checksum(notes, &url, false);
     Some((url, sum))
 }
+
+/// The body-listed prebuilt macOS app and the SHA-256 its download must match.
+pub fn macos_app_zip(notes: &str) -> Option<(String, Option<String>)> {
+    let url = pick_macos_app_url(notes)?;
+    let sum = zip_checksum(notes, &url, false);
+    Some((url, sum))
+}
+

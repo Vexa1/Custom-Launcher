@@ -82,6 +82,14 @@ A release is complete only when all of these are true:
 3. No `build-windows` run was required, and no Windows asset is attached or mentioned.
 4. The release is published (not a draft) and is the repository's latest.
 
+The macOS updater installs a **prebuilt app** before it compiles anything: when
+`.github/workflows/release-macos-prebuilt.yml` has run for the tag, its
+`CREBLOX-<ver>-macos-x64.zip` is attached to the release and listed in the notes with its byte
+size and SHA-256. The job attaches on `release: published`, so a fresh release picks it up on its
+own. A release without that asset is still complete: the updater falls back to building
+`CREBLOX-<ver>-update.zip` on the user's Mac. Never block or delay a release waiting for the
+prebuilt job, and never hand-write its hash - the workflow prints it from the bytes it built.
+
 While Windows is paused, Windows users get no update: the Windows updater treats a release with
 no Windows zip as "no update" (`release_links::is_windows_zip_for`), never as an invitation to
 install the macOS archive. That is the accepted behaviour, so do not add a macOS fallback for it.

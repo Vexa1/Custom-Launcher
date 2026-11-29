@@ -1,0 +1,145 @@
+name: release-macos-prebuilt
+
+# Builds CREBLOX.app for Intel Catalina on Apple's runner and attaches it to the release as
+# CREBLOX-<version>-macos-x64.zip. That asset is the macOS updater's fast path: the app installs
+# a finished bundle in seconds instead of compiling the source overlay on the user's Mac.
+#
+# - `release: published` builds and attaches the tag that was just published.
+# - `workflow_dispatch` backfills an existing tag; the input is required.
+#
+# Runs after the two source archives are committed and the release exists, so the notes edit
+# below appends to the final body rather than racing the publisher. It never creates a release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Attach the prebuilt app to this existing tag's release (for example v0.5.75)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
+      TARGET_TRIPLE: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # macos-latest is arm64; the shipping app is Intel, because Catalina 10.15 is
+          # x86_64-only. Apple's clang cross-compiles that slice from an arm64 runner.
+          targets: x86_64-apple-darwin
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-x64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build the shipping app
+        env:
+          CREBLOX_PORTABLE: "1"
+          CREBLOX_BUILD_TARGET: x86_64-apple-darwin
+          NO_INSTALL: "1"
+        run: |
+          set -euo pipefail
+          scripts/build-macos-app.sh
+
+          APP="dist/CREBLOX.app"
+          BIN="$APP/Contents/MacOS/creblox"
+          [[ -x "$BIN" ]] || { echo "error: $BIN is missing or not executable" >&2; exit 1; }
+
+          # Catalina cannot run an arm64-only app; the packaged launcher must carry x86_64.
+          archs="$(lipo -archs "$BIN")"
+          echo "==> App architectures: $archs"
+          grep -qw x86_64 <<<"$archs" || {
+            echo "error: $BIN has no x86_64 slice ($archs)" >&2
+            exit 1
+          }
+
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          built="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+          [[ "$built" == "$version" ]] || {
+            echo "error: Info.plist says $built but Cargo.toml says $version" >&2
+            exit 1
+          }
+
+      - name: Package the app
+        id: package
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          zip="CREBLOX-$version-macos-x64.zip"
+          rm -f "$zip"
+
+          # `ditto` is the only archive tool that keeps resource forks, extended attributes and
+          # the ad-hoc signature intact. A Finder/`zip` archive silently breaks the bundle.
+          ditto -c -k --sequesterRsrc --keepParent dist/CREBLOX.app "$zip"
+
+          unzip -l "$zip" | grep -q 'CREBLOX.app/Contents/MacOS/creblox' || {
+            echo "error: $zip does not contain the launcher" >&2
+            exit 1
+          }
+
+          size="$(wc -c < "$zip" | tr -d ' ')"
+          sha="$(shasum -a 256 "$zip" | cut -d' ' -f1)"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "==> $zip"
+          echo "    $size bytes"
+          echo "    sha256 $sha"
+
+      - name: Attach it to the release and list it in the notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          SIZE: ${{ steps.package.outputs.size }}
+          SHA: ${{ steps.package.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tag="${EVENT_TAG:-${INPUT_TAG:-${GITHUB_REF_NAME}}}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [[ "$tag" == "v$version" ]] || {
+            echo "error: tag $tag does not match Cargo.toml version $version" >&2
+            exit 1
+          }
+
+          gh release view "$tag" >/dev/null
+          gh release upload "$tag" "$ZIP" --clobber
+
+          # The updater parses this body. One line, so the SHA-256 is unambiguously the
+          # checksum for this URL, and the raw main links above it stay the first zip links
+          # older installs read.
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$ZIP"
+          body="$(gh release view "$tag" --json body -q .body)"
+          if grep -qF "$url" <<<"$body"; then
+            echo "$ZIP is already listed in the release notes"
+            exit 0
+          fi
+          entry="macOS prebuilt (release asset): $url — $SIZE B — sha256 $SHA"
+          notes="release-notes-prebuilt.md"
+          if [[ -n "${body//[[:space:]]/}" ]]; then
+            printf '%s\n\n%s\n' "$body" "$entry" > "$notes"
+          else
+            printf '%s\n' "$entry" > "$notes"
+          fi
+          gh release edit "$tag" --notes-file "$notes"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CREBLOX-macos-x64-${{ github.run_id }}
+          path: ${{ steps.package.outputs.zip }}
+          if-no-files-found: error

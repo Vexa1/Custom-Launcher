@@ -3131,7 +3131,7 @@ impl Creblox {
             } else if let Some(rel) = self.app_update_available.clone() {
                 ui.add_space(10.0);
                 let is_patch = rel.kind == UpdateKind::Patch && rel.zip_url.is_none();
-                let can_zip = cfg!(target_os = "macos") && rel.zip_url.is_some();
+                let can_zip = cfg!(target_os = "macos") && crate::updater::has_update_zip(&rel);
                 let downloaded = can_zip && self.app_update_zip.is_some();
                 let already_patched =
                     self.app_patch_applied.as_deref() == Some(rel.version.as_str());
@@ -3153,15 +3153,14 @@ impl Creblox {
                                 format!("New version ready: v{}", rel.version)
                             };
                             ui.label(RichText::new(heading).size(13.5).strong().color(crate::theme::text_ink(ui, GREEN)));
-                            let shown_size = if rel.zip_size > 0 {
-                                rel.zip_size
+                            let download_size = crate::updater::update_download_size(&rel);
+                            let shown_size = if download_size > 0 {
+                                download_size
                             } else {
                                 rel.exe_size
                             };
                             if shown_size > 0 && !already_patched {
-                                let name_prefix = rel
-                                    .zip_name
-                                    .as_deref()
+                                let name_prefix = crate::updater::update_download_name(&rel)
                                     .or(rel.exe_name.as_deref())
                                     .map(|n| format!("{n} · "))
                                     .unwrap_or_default();
@@ -3193,7 +3192,7 @@ impl Creblox {
                                                 .corner_radius(7),
                                             )
                                             .on_hover_text(
-                                                "Builds the update inside CREBLOX, then reopens the launcher",
+                                                "Installs the update and reopens the launcher",
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()

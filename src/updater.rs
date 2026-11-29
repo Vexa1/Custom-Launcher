@@ -135,6 +135,14 @@ pub struct CrebloxRelease {
     /// An asset always carries a checksum, so an asset without one is refused rather than
     /// installed unverified.
     pub zip_from_asset: bool,
+    /// Prebuilt Intel macOS app (`CREBLOX-<version>-macos-x64.zip`): a finished `.app` that
+    /// installs in seconds. `zip_url` stays the source overlay, the fallback for a release whose
+    /// CI build has not attached its app yet.
+    pub app_url: Option<String>,
+    pub app_name: Option<String>,
+    pub app_size: u64,
+    pub app_sha256: Option<String>,
+    pub app_from_asset: bool,
     pub hotfix_url: Option<String>,
 }
 
@@ -287,18 +295,33 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<C
         ),
         None => match crate::release_links::notes_zip(&notes, WINDOWS_BUILD) {
             Some((url, sha256)) => {
-                let name = url
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("creblox-update.zip")
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or("creblox-update.zip")
-                    .to_string();
+                let name = file_name_from_url(&url);
                 (Some(url), Some(name), 0, sha256, false)
             }
             None => (None, None, 0, None, false),
         },
+    };
+    // The prebuilt app is macOS' fast path. It is kept beside `zip_url`, never in place of it:
+    // a release without the asset must still update from the source overlay.
+    let (app_url, app_name, app_size, app_sha256, app_from_asset) = if WINDOWS_BUILD {
+        (None, None, 0, None, false)
+    } else {
+        match crate::release_links::pick_macos_app_asset(&zip_assets, Some(&normalized_ver)) {
+            Some(asset) => (
+                Some(asset.url.to_string()),
+                Some(asset.name.to_string()),
+                asset.size,
+                crate::release_links::zip_checksum(&notes, asset.url, true),
+                true,
+            ),
+            None => match crate::release_links::macos_app_zip(&notes) {
+                Some((url, sha256)) => {
+                    let name = file_name_from_url(&url);
+                    (Some(url), Some(name), 0, sha256, false)
+                }
+                None => (None, None, 0, None, false),
+            },
+        }
     };
 
     // A Windows tag with neither a zip nor an .exe has nothing this machine can install: report
@@ -324,8 +347,24 @@ pub fn parse_github_release_update(v: &Value, current_version: &str) -> Option<C
         zip_size,
         zip_sha256,
         zip_from_asset,
+        app_url,
+        app_name,
+        app_size,
+        app_sha256,
+        app_from_asset,
         hotfix_url,
     })
+}
+
+/// The file name at the end of a download URL, without a query string or fragment.
+fn file_name_from_url(url: &str) -> String {
+    url.rsplit('/')
+        .next()
+        .unwrap_or("creblox-update.zip")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("creblox-update.zip")
+        .to_string()
 }
 
 /// The answer to one latest-release check. `not_modified` is GitHub's 304: the ETag still
@@ -449,6 +488,92 @@ pub fn downloaded_update_path(version: &str) -> PathBuf {
     updates_dir().join(format!("CREBLOX-{version}-update.zip"))
 }
 
+/// Where the prebuilt macOS app archive is cached.
+pub fn downloaded_macos_app_path(version: &str) -> PathBuf {
+    updates_dir().join(crate::release_links::macos_app_zip_name(version))
+}
+
+/// The update already downloaded for `version`: the prebuilt app when it is the one that was
+/// fetched, otherwise the source overlay.
+pub fn cached_update_zip(version: &str) -> Option<PathBuf> {
+    let app = downloaded_macos_app_path(version);
+    if app.is_file() {
+        return Some(app);
+    }
+    let source = downloaded_update_path(version);
+    source.is_file().then_some(source)
+}
+
+/// The file name the update card shows for this platform's download.
+pub fn update_download_name(release: &CrebloxRelease) -> Option<&str> {
+    if cfg!(target_os = "macos") && release.app_url.is_some() {
+        release.app_name.as_deref()
+    } else {
+        release.zip_name.as_deref()
+    }
+}
+
+/// Whether this platform has an installable archive: the prebuilt macOS app or the source
+/// overlay. A release may carry the app alone, so gating the download on `zip_url` would hide an
+/// update that this Mac can install.
+pub fn has_update_zip(release: &CrebloxRelease) -> bool {
+    release.zip_url.is_some() || (cfg!(target_os = "macos") && release.app_url.is_some())
+}
+
+/// The size the update card shows and the progress bar starts from.
+pub fn update_download_size(release: &CrebloxRelease) -> u64 {
+    if cfg!(target_os = "macos") && release.app_url.is_some() {
+        release.app_size
+    } else {
+        release.zip_size
+    }
+}
+
+/// One archive to download, already resolved to this platform's install order.
+struct UpdateArchive {
+    url: String,
+    name: String,
+    size: u64,
+    sha256: Option<String>,
+    from_asset: bool,
+    dest: PathBuf,
+}
+
+/// This platform's archive: on macOS the prebuilt app first, then the source overlay. Windows
+/// keeps its own x64 zip from the release link.
+fn update_archive(release: &CrebloxRelease) -> Result<UpdateArchive, String> {
+    if cfg!(target_os = "macos") {
+        if let Some(url) = release.app_url.as_deref() {
+            return Ok(UpdateArchive {
+                url: url.to_string(),
+                name: release
+                    .app_name
+                    .clone()
+                    .unwrap_or_else(|| crate::release_links::macos_app_zip_name(&release.version)),
+                size: release.app_size,
+                sha256: release.app_sha256.clone(),
+                from_asset: release.app_from_asset,
+                dest: downloaded_macos_app_path(&release.version),
+            });
+        }
+    }
+    let url = release
+        .zip_url
+        .clone()
+        .ok_or_else(|| "This release has no update zip link.".to_string())?;
+    Ok(UpdateArchive {
+        name: release
+            .zip_name
+            .clone()
+            .unwrap_or_else(|| file_name_from_url(&url)),
+        url,
+        size: release.zip_size,
+        sha256: release.zip_sha256.clone(),
+        from_asset: release.zip_from_asset,
+        dest: downloaded_update_path(&release.version),
+    })
+}
+
 /// SHA-256 of the downloaded archive, computed in Rust.
 ///
 /// This used to run `/usr/bin/shasum` and fall back to `shasum` on the PATH. Neither exists on a
@@ -467,18 +592,15 @@ pub fn download_update_zip(
     total: &AtomicU64,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
-    let url = release
-        .zip_url
-        .as_deref()
-        .ok_or_else(|| "This release has no update zip link.".to_string())?;
+    let archive = update_archive(release)?;
     fs::create_dir_all(updates_dir())
         .map_err(|e| format!("Could not create the update folder: {e}"))?;
-    let dest = downloaded_update_path(&release.version);
+    let dest = archive.dest.clone();
     let part = dest.with_extension("zip.part");
     let _ = fs::remove_file(&part);
 
     downloaded.store(0, Ordering::Relaxed);
-    total.store(release.zip_size, Ordering::Relaxed);
+    total.store(archive.size, Ordering::Relaxed);
     ctx.request_repaint();
 
     let agent = ureq::AgentBuilder::new()
@@ -486,7 +608,7 @@ pub fn download_update_zip(
         .timeout_read(Duration::from_secs(120))
         .build();
     let resp = agent
-        .get(url)
+        .get(&archive.url)
         .set("User-Agent", concat!("creblox/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("Update download failed: {e}"))?;
@@ -534,21 +656,24 @@ pub fn download_update_zip(
         let _ = fs::remove_file(&part);
         return Err("Downloaded file is not a valid update zip.".to_string());
     }
-    if release.zip_size > 0 && written != release.zip_size {
+    if archive.size > 0 && written != archive.size {
         let _ = fs::remove_file(&part);
         return Err(format!(
             "The update download stopped early ({written} of {} bytes).",
-            release.zip_size
+            archive.size
         ));
     }
     // An asset is published by our own workflow, which always prints its checksum: no
     // checksum means the notes were edited wrong, and an unverified exe must never replace a
     // working install.
-    if release.zip_from_asset && release.zip_sha256.is_none() {
+    if archive.from_asset && archive.sha256.is_none() {
         let _ = fs::remove_file(&part);
-        return Err("This release publishes no SHA-256 for its download, so CREBLOX will not install it. Get it from the Releases page instead.".to_string());
+        return Err(format!(
+            "This release publishes no SHA-256 for {}, so CREBLOX will not install it. Get it from the Releases page instead.",
+            archive.name
+        ));
     }
-    if let Some(expected) = &release.zip_sha256 {
+    if let Some(expected) = &archive.sha256 {
         let actual = sha256_of(&part)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&part);
@@ -789,10 +914,138 @@ pub fn install_update_in_app(
     }
 }
 
+/// macOS installs the prebuilt app when the release attached one, and otherwise falls back to
+/// compiling the source overlay. The archive's own name decides, because that is what the
+/// download step chose and cached.
+#[cfg(target_os = "macos")]
+fn install_macos_update_in_app(
+    zip: &Path,
+    version: &str,
+    progress: &UpdateProgress,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    if is_prebuilt_app_zip(zip) {
+        install_macos_prebuilt_in_app(zip, version, progress, ctx)
+    } else {
+        install_macos_source_in_app(zip, version, progress, ctx)
+    }
+}
+
+/// Whether a download is the prebuilt `.app` rather than the source overlay.
+#[cfg(target_os = "macos")]
+fn is_prebuilt_app_zip(zip: &Path) -> bool {
+    zip.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::release_links::is_macos_app_zip)
+}
+
+/// Installs a CI-built `CREBLOX.app`: extract, make the bundle launchable, swap it in and
+/// reopen. No cargo, no source folder, no compiler - this is the path that turns an update into
+/// a few seconds instead of a several-minute build on the user's Mac.
+#[cfg(target_os = "macos")]
+fn install_macos_prebuilt_in_app(
+    zip: &Path,
+    version: &str,
+    progress: &UpdateProgress,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    progress.set_stage(UpdateStage::Extracting, ctx);
+    let staging = updates_dir().join(format!("app-{version}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)
+            .map_err(|e| format!("Could not clear the old update files: {e}"))?;
+    }
+    fs::create_dir_all(&staging)
+        .map_err(|e| format!("Could not create the update staging folder: {e}"))?;
+    progress.push(
+        format!("Extracting the prebuilt CREBLOX {version} app."),
+        ctx,
+    );
+    extract_update_zip(zip, &staging)?;
+    let app = find_app_bundle(&staging, 2)
+        .ok_or_else(|| "The prebuilt update does not contain CREBLOX.app.".to_string())?;
+
+    progress.set_stage(UpdateStage::Installing, ctx);
+    progress.push(
+        "Fixing permissions and clearing quarantine on the new app.",
+        ctx,
+    );
+    make_app_launchable(&app)?;
+
+    progress.set_stage(UpdateStage::Restarting, ctx);
+    progress.push(
+        "The new build is ready; replacing CREBLOX and reopening it.",
+        ctx,
+    );
+    spawn_relaunch_waiter(std::process::id(), &app)
+}
+
+/// The `CREBLOX.app` in an extracted update, located by its launcher rather than by folder
+/// name: `ditto` keeps the folder the archive carried, which is not part of the contract.
+#[cfg(target_os = "macos")]
+fn find_app_bundle(dir: &Path, depth: u8) -> Option<PathBuf> {
+    if dir.extension().is_some_and(|ext| ext == "app")
+        && dir.join("Contents/MacOS/creblox").is_file()
+    {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_app_bundle(&path, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// A zip built by `ditto` carries its own mode bits, but an archive from another tool may not:
+/// the launcher must be executable, and the bundle must be free of the quarantine flag before
+/// `open` will start it. Re-signing ad-hoc afterwards is what `build-macos-app.sh` does too.
+#[cfg(target_os = "macos")]
+fn make_app_launchable(app: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let macos_dir = app.join("Contents/MacOS");
+    let entries = fs::read_dir(&macos_dir)
+        .map_err(|e| format!("The new app has no Contents/MacOS folder: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let mut permissions = fs::metadata(&path)
+                .map_err(|e| format!("Could not read {}: {e}", path.display()))?
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions)
+                .map_err(|e| format!("Could not make {} executable: {e}", path.display()))?;
+        }
+    }
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-cr"])
+        .arg(app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+/// The source fallback: extract the overlay, copy it over the user's folder, build and swap.
 /// Replaces the old "open Terminal and run a generated script" installer: extract, copy,
 /// build and a detached swap-and-reopen all happen with piped stdio, on the caller's thread.
 #[cfg(target_os = "macos")]
-fn install_macos_update_in_app(
+fn install_macos_source_in_app(
     zip: &Path,
     version: &str,
     progress: &UpdateProgress,

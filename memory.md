@@ -22,6 +22,7 @@ While Windows is paused a release attaches **no GitHub release assets** (`"asset
 | `release/CREBLOX-<ver>-update.zip` | committed to this repo, served over raw | The **in-app updater** (`src/updater.rs`) and the "quick update" path |
 | `release/CREBLOX-<ver>-full.zip` | committed to this repo, served over raw | People doing a fresh install |
 | Release body | GitHub release for tag `v<ver>` | The updater **parses it**; users read it |
+| `CREBLOX-<ver>-macos-x64.zip` | GitHub release asset, built by `.github/workflows/release-macos-prebuilt.yml` | The macOS updater's **fast path**: a finished app, installed in seconds |
 
 Download URLs therefore look like this and must be used verbatim:
 
@@ -38,6 +39,12 @@ bottom of `.gitignore` says so. Do not "fix" that.
 Because the downloads are raw URLs on `main`, **the pushed commit is what users download**. Never
 force-push, amend, or delete a published `release/*.zip`; if a bad archive shipped, publish a new
 version instead.
+
+The prebuilt macOS app is the one download that is a release **asset**, not a tracked file: it
+cannot be built on a host without Apple's toolchain, so CI builds it on `macos-latest` and
+attaches it after the release exists. A release without that asset is still complete and
+updatable - macOS falls back to compiling the source overlay - so never wait on that job before
+publishing.
 
 ---
 
@@ -237,11 +244,13 @@ for a in d['assets']:
     print(a['size'], a['name'], a['browser_download_url'])
 print('assets:', len(d['assets']))"
 
-# 5. the asset list: empty while Windows is paused, so nothing may be picked from it
+# 5. the asset list: no Windows asset while Windows is paused; the macOS prebuilt may be here
 curl -s https://api.github.com/repos/Vexa1/Custom-Launcher/releases/latest \
   | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
+for a in d['assets']:
+    print(a['size'], a['name'], a.get('digest'))
 for plat in ('macos','windows'):
     pick = next((a['name'] for a in d['assets']
                  if a['name'].lower().endswith('.zip')
@@ -250,6 +259,11 @@ for plat in ('macos','windows'):
                       and ('creblox' in a['name'].lower() or 'macos' in a['name'].lower()))), None)
     print(plat, '->', pick)"
 ```
+
+When the prebuilt job has finished, `macOS prebuilt (release asset):` is the last line of the
+body and its size + SHA-256 must equal the attached asset's size and `digest`. Before it runs,
+the asset list has no app zip and the macOS download in the body is the raw `...-update.zip`, which
+is the complete fallback path. The Windows pick must stay `None`.
 
 The third check must show `...-update.zip` first and the hash printed for *that* file. Its
 pattern matches a Markdown link as well as a bare URL, exactly as the updater does (`find("https://")`
@@ -280,6 +294,8 @@ If they 404, the repo went private again and every in-app update silently breaks
 | `creblox-update-remove.txt` | One repo-relative path per line: files an update deletes from the user's folder |
 | `src/updater.rs` | Release parsing, archive selection, SHA-256 verification, installer launch |
 | `release/*.zip` | Published archives, tracked on purpose |
+| `.github/workflows/release-macos-prebuilt.yml` | Builds and attaches `CREBLOX-<ver>-macos-x64.zip`, then appends its size + SHA-256 line to the notes |
+| `scripts/build-macos-app.sh` | `CREBLOX_BUILD_TARGET=x86_64-apple-darwin` builds the Intel slice the workflow packages |
 
 ---
 
@@ -303,8 +319,15 @@ Format, in this order:
 <short manual install/update instruction, ending with: user data in ~/Library/Application Support/CREBLOX is never touched>
 ```
 
-**The body is exactly the block above while Windows is paused** — no `Windows x64:` line, no
-`windows-x64.zip` URL, no hash for one. When Windows is turned back on, the Windows job appends
+**While Windows is paused the body has no `Windows x64:` line** — no `windows-x64.zip` URL and no
+hash for one. The macOS prebuilt job may append one line after publishing:
+
+```text
+macOS prebuilt (release asset): https://github.com/Vexa1/Custom-Launcher/releases/download/v<ver>/CREBLOX-<ver>-macos-x64.zip — 3,400,000 B — sha256 <hash>
+```
+
+That line is written by the workflow from the bytes it built, never by hand; until the job has
+run the body is exactly the block above. When Windows is turned back on, the Windows job appends
 its own `macOS update (release asset):` / `Windows x64:` lines with the `sha256` on the following
 line (§3.5). Those are appended, not substituted: the `### Downloads` block above stays the one
 you write, and the asset lines only add the identical archives under their release URLs, which
@@ -336,6 +359,13 @@ How the parser reads it (`src/updater.rs`, platform rules in `src/release_links.
   is exactly what made 0.5.39 update zip fail verification: hash above the link, and the
   link-relative search took the full build's hash). Prefer `— <url> — SHA-256 <hash>` on one line
   for older installs, whose parser only looks after the URL.
+- **macOS installs the prebuilt app first.** `CREBLOX-<ver>-macos-x64.zip` is picked by its exact
+  name from the assets (else its one-line link from the notes) and kept beside the source overlay.
+  `download_update_zip` fetches it when it exists, `install_macos_update_in_app` extracts
+  `CREBLOX.app`, fixes its mode bits, runs `xattr -cr`, re-signs it ad-hoc, and swaps the bundle
+  in; there is no source folder, cargo or compiler in that path. No prebuilt zip means the
+  overlay is downloaded and built exactly as before. A prebuilt archive is never treated as a
+  source overlay (it has no `Cargo.toml`) and the overlay is never treated as an app.
 - `parse_github_release_update`: drafts ignored; tag must be semver-newer than the running
   version; body is the notes; `assets` are scanned for a hotfix JSON, the platform zip above and,
   on Windows only, a `.exe` fallback.

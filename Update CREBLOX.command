@@ -109,6 +109,68 @@ fi
 mkdir -p "$SUPPORT" 2>/dev/null || true
 printf '%s' "$TARGET" > "$SAVED_POINTER" 2>/dev/null || true
 
+# --- Prebuilt app fast path ----------------------------------------------
+# A release may ship CREBLOX-<version>-macos-x64.zip: a finished app bundle built by CI.
+# Installing that is a ditto + open, with no Rust toolchain and no compile step. It is looked
+# for beside this command (a manual download) and in the launcher's update cache (an in-app
+# download). Without it, the source build below runs exactly as before.
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" 2>/dev/null | head -1)"
+PREBUILT=""
+if [[ -n "$VERSION" ]]; then
+    for candidate in \
+        "$HERE/CREBLOX-$VERSION-macos-x64.zip" \
+        "$SUPPORT/updates/CREBLOX-$VERSION-macos-x64.zip"; do
+        if [[ -f "$candidate" ]]; then
+            PREBUILT="$candidate"
+            break
+        fi
+    done
+fi
+
+if [[ -n "$PREBUILT" ]]; then
+    echo "==> Using the prebuilt app: $PREBUILT"
+    STAGE="$(mktemp -d "${TMPDIR:-/tmp}/creblox-prebuilt.XXXXXX")"
+    APP=""
+    if ditto -x -k "$PREBUILT" "$STAGE" 2>/dev/null; then
+        APP="$(find "$STAGE" -maxdepth 2 -name 'CREBLOX.app' -type d -print -quit)"
+    fi
+    if [[ -n "$APP" && -f "$APP/Contents/MacOS/creblox" ]]; then
+        DEST_DIR="/Applications"
+        if [[ ! -w "$DEST_DIR" ]]; then
+            DEST_DIR="$HOME/Applications"
+            mkdir -p "$DEST_DIR"
+        fi
+        DEST="$DEST_DIR/CREBLOX.app"
+        echo "==> Installing CREBLOX $VERSION (no build needed)"
+        # Quit a running copy first so the bundle can be replaced cleanly.
+        if pgrep -x creblox >/dev/null 2>&1; then
+            osascript -e 'tell application id "com.creblox.app" to quit' >/dev/null 2>&1 || true
+            for _ in 1 2 3 4 5 6; do
+                pgrep -x creblox >/dev/null 2>&1 || break
+                sleep 0.4
+            done
+            pkill -x creblox >/dev/null 2>&1 || true
+        fi
+        # A ditto archive keeps its mode bits, but fix them anyway: the launcher must be
+        # executable, the quarantine flag must go, and an ad-hoc signature keeps Gatekeeper and
+        # the Keychain happy - the same three steps build-macos-app.sh performs.
+        chmod +x "$APP/Contents/MacOS/"* 2>/dev/null || true
+        xattr -cr "$APP" 2>/dev/null || true
+        codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+        rm -rf "$DEST"
+        if ditto "$APP" "$DEST"; then
+            rm -rf "$STAGE"
+            echo "==> CREBLOX $VERSION is installed: $DEST"
+            open -n "$DEST" >/dev/null 2>&1 || true
+            pause_and_exit 0
+        fi
+        echo "    Could not install the prebuilt app; building from source instead."
+    else
+        echo "    The prebuilt archive has no CREBLOX.app; building from source instead."
+    fi
+    rm -rf "$STAGE"
+fi
+
 # --- Build and install ---------------------------------------------------
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 

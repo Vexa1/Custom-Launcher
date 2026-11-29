@@ -8,22 +8,33 @@ cd "$(dirname "$0")/.."
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-10.15}"
 
+# Set CREBLOX_BUILD_TARGET=x86_64-apple-darwin to build the Intel app that ships, which is
+# what the release workflow does on an arm64 runner. It implies a portable binary, because
+# target-cpu=native is invalid for a cross target.
+TARGET_TRIPLE="${CREBLOX_BUILD_TARGET:-}"
+
 # Compile for the exact CPU in this Mac so LLVM can use its SIMD instructions
 # (SSE4/AVX/AVX2 as available). This is a local build for your own machine; set
 # CREBLOX_PORTABLE=1 to produce a generic x86-64 binary instead. CREBLOX always
 # runs on macOS 10.15+ either way.
-if [[ "${CREBLOX_PORTABLE:-0}" != "1" ]]; then
+if [[ -z "$TARGET_TRIPLE" && "${CREBLOX_PORTABLE:-0}" != "1" ]]; then
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native"
 fi
 
-echo "==> Building CREBLOX $VERSION (release, deployment target $MACOSX_DEPLOYMENT_TARGET)"
-cargo build --release
+echo "==> Building CREBLOX $VERSION (release, deployment target $MACOSX_DEPLOYMENT_TARGET${TARGET_TRIPLE:+, target $TARGET_TRIPLE})"
+if [[ -n "$TARGET_TRIPLE" ]]; then
+    cargo build --release --locked --target "$TARGET_TRIPLE"
+    BUILT_BIN="target/$TARGET_TRIPLE/release/creblox"
+else
+    cargo build --release
+    BUILT_BIN="target/release/creblox"
+fi
 
 APP="dist/CREBLOX.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp "target/release/creblox" "$APP/Contents/MacOS/creblox"
+cp "$BUILT_BIN" "$APP/Contents/MacOS/creblox"
 chmod +x "$APP/Contents/MacOS/creblox"
 cp assets/logo.png "$APP/Contents/Resources/logo.png"
 
