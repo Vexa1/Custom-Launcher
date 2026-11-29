@@ -24,10 +24,11 @@
 
 ### Improved
 
-- **Live, event-driven updates.** Presence is pushed as soon as a setting is committed or a
-  toggle changes, and the sender sleeps completely when Discord is not running or Rich Presence
-  is off. Identical rendered activities are deduplicated, so Discord never receives redundant
-  IPC frames; turning the feature off clears the activity cleanly.
+- **Live, event-driven updates.** Presence changes as you edit a field or toggle an option,
+  without waiting for Enter. Settings are still saved when the field is committed, so typing
+  does not rewrite `settings.json` on every key. The sender sleeps completely when Discord is
+  not running or Rich Presence is off, identical rendered activities are deduplicated, and
+  turning the feature off clears the activity cleanly.
 - **Clean template rendering.** Unknown values disappear together with their separators and
   units instead of leaving text such as `In {region} · ms`, and empty templates fall back to a
   readable status. The profile preview uses the same renderer as the real presence.
