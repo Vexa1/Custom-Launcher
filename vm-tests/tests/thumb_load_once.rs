@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use creblox_vm_tests::thumb_alias::{self, Aliases};
 use creblox_vm_tests::thumb_pipeline::{
-    adopt_media, adopt_url, same_image, should_request, AdoptUrl, TextureBudget, CARD_TEXTURE_BYTES,
+    adopt_media, adopt_url, lane_settled, same_image, should_request, AdoptUrl, TextureBudget,
+    CARD_TEXTURE_BYTES,
 };
 
 const RETRY: Duration = Duration::from_secs(10);
@@ -239,6 +240,135 @@ fn scrolling_away_and_back_requests_nothing_for_loaded_rows() {
         pool.requests, 6,
         "three cards per screen, once each, ever"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Both lanes: a card is resolved when either its cover or its icon is in RAM.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_empty_refresh_reply_never_erases_a_loaded_picture() {
+    let cached = old_url(3);
+    assert_eq!(
+        adopt_url(Some(&cached), "", true),
+        AdoptUrl::Keep,
+        "a pending/moderated icon is not a new picture"
+    );
+    assert_eq!(
+        adopt_url(Some(&cached), "   ", false),
+        AdoptUrl::Keep,
+        "whitespace is not a reason to drop a loaded card either"
+    );
+}
+
+/// The launcher's two URL maps, exactly as `request_thumbs` and `pump_thumbs` read them.
+#[derive(Default)]
+struct LanePool {
+    lanes: HashMap<u64, (String, String)>,
+    textures: HashSet<String>,
+    busy: HashSet<String>,
+    requested: HashMap<u64, Instant>,
+    requests: usize,
+}
+
+impl LanePool {
+    fn paint_icon(&mut self, id: u64) {
+        let (_, icon) = self.lanes.get(&id).expect("lanes assigned");
+        self.textures.insert(icon.clone());
+    }
+
+    fn paint_wide(&mut self, id: u64) {
+        let (wide, _) = self.lanes.get(&id).expect("lanes assigned");
+        self.textures.insert(wide.clone());
+    }
+
+    fn resolved(&self, id: u64) -> bool {
+        let Some((wide, icon)) = self.lanes.get(&id) else {
+            return false;
+        };
+        lane_settled([Some(wide.as_str()), Some(icon.as_str())], |url| {
+            self.textures.contains(url) || self.busy.contains(url)
+        })
+    }
+
+    /// One `request_thumbs(ids)` pass: loaded and in-flight both suppress the network.
+    fn request(&mut self, ids: &[u64], now: Instant) -> Vec<u64> {
+        let mut out = Vec::new();
+        for id in ids {
+            let Some((wide, icon)) = self.lanes.get(id) else {
+                // A brand-new id has no URLs yet: it is the one that costs a request.
+                if should_request(false, false, self.requested.get(id).copied(), RETRY, now) {
+                    self.requested.insert(*id, now);
+                    self.requests += 1;
+                    out.push(*id);
+                }
+                continue;
+            };
+            let loaded = lane_settled(
+                [Some(wide.as_str()), Some(icon.as_str())],
+                |url| self.textures.contains(url),
+            );
+            if should_request(
+                loaded,
+                self.resolved(*id),
+                self.requested.get(id).copied(),
+                RETRY,
+                now,
+            ) {
+                self.requested.insert(*id, now);
+                self.requests += 1;
+                out.push(*id);
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn icon_only_cards_are_settled_and_refresh_requests_nothing() {
+    let start = Instant::now();
+    let ids = [1u64, 2, 3];
+    let mut pool = LanePool::default();
+    for id in ids {
+        pool.lanes.insert(id, (old_url(id), resigned(id, 1)));
+        pool.paint_icon(id);
+    }
+
+    // Only the square icons are uploaded; the wide covers never were. Every card can
+    // still paint, so the refresh pass must be silent in both lanes.
+    assert!(pool.request(&ids, start).is_empty());
+    assert!(ids.iter().all(|id| pool.resolved(*id)));
+
+    // Ten background refreshes over a long session, each with a rotated CDN signature.
+    for minute in 1..=10 {
+        let when = start + Duration::from_secs(60 * minute);
+        for id in ids {
+            let icon = resigned(id, minute + 1);
+            let cached = pool.lanes.get(&id).unwrap().1.clone();
+            assert_eq!(adopt_url(Some(&cached), &icon, true), AdoptUrl::Keep);
+        }
+        assert!(pool.request(&ids, when).is_empty());
+        assert!(ids.iter().all(|id| pool.resolved(*id)));
+    }
+
+    // A refresh that adds one genuinely new game requests exactly that game.
+    let refreshed = [1u64, 2, 3, 7];
+    assert_eq!(pool.request(&refreshed, start + Duration::from_secs(700)), vec![7]);
+    pool.lanes.insert(7, (old_url(7), resigned(7, 2)));
+    pool.paint_wide(7);
+    assert!(pool.request(&refreshed, start + Duration::from_secs(710)).is_empty());
+
+    // Revisiting rows and switching tabs hours later costs no request for any loaded id.
+    assert!(pool
+        .request(&refreshed, start + Duration::from_secs(36_000))
+        .is_empty());
+    assert_eq!(pool.requests, 1, "only the newcomer was ever fetched");
+    for id in ids {
+        assert!(
+            pool.textures.contains(&resigned(id, 1)),
+            "a loaded icon never drops back to Loading/Unloaded"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1809,14 +1809,20 @@ pub fn fetch_thumbs(ids: Vec<u64>) -> Msg {
                     d["universeId"].as_u64(),
                     d["thumbnails"][0]["imageUrl"].as_str(),
                 ) {
-                    wide.insert(id, url.to_string());
+                    // A pending/moderated reply carries no URL; dropping it keeps the
+                    // already-loaded card's picture instead of overwriting it with blank.
+                    if !url.trim().is_empty() {
+                        wide.insert(id, url.to_string());
+                    }
                 }
             }
         }
         if let Some(v) = icon_json {
             for d in v["data"].as_array().into_iter().flatten() {
                 if let (Some(id), Some(url)) = (d["targetId"].as_u64(), d["imageUrl"].as_str()) {
-                    icon.insert(id, url.to_string());
+                    if !url.trim().is_empty() {
+                        icon.insert(id, url.to_string());
+                    }
                 }
             }
         }

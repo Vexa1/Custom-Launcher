@@ -68,6 +68,13 @@ impl Creblox {
                 } else {
                     media.get(active_idx)
                 };
+                if media.is_empty() {
+                    // The hero is painted from the card lane when the gallery is empty, so
+                    // count it as visible here too: a chart scroll must not evict the cover
+                    // the page is showing, and a missing one must come back through our
+                    // pipeline rather than egui's loader.
+                    acts.push(Action::ThumbNeeded(g.universe_id, true));
+                }
 
                 // Compact Roblox-proportioned Hero Row (max 980px total)
                 let media_w = (page_w * 0.59).clamp(320.0, 580.0);

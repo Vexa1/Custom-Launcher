@@ -729,6 +729,11 @@ pub fn wide_row(
                         ui.allocate_exact_size(egui::vec2(w, card_h), Sense::hover());
                         continue;
                     }
+                    // Horizontal rows used to draw their thumbnails without ever reporting
+                    // them as visible, so they were never LRU-touched and were fetched by
+                    // egui again after scrolling or a tab change. Report every card that is
+                    // actually built.
+                    acts.push(Action::ThumbNeeded(g.universe_id, true));
                     wide_card(ui, g, wide, preview, playtime, w, acts);
                 }
             });
@@ -759,6 +764,9 @@ pub fn icon_row(
                         ui.allocate_exact_size(egui::vec2(128.0, card_h), Sense::hover());
                         continue;
                     }
+                    // Same load-once rule as the grids: a visible icon is a use of its
+                    // texture, and a missing one is queued through our own pipeline.
+                    acts.push(Action::ThumbNeeded(g.universe_id, true));
                     icon_card(ui, g, icons, preview, playtime, 128.0, acts);
                 }
             });

@@ -65,6 +65,11 @@ pub const PASS_TARGET: [u32; 2] = [256, 256];
 /// passes across a few games fits in its own lane.
 pub const PASS_TEXTURE_CAP: usize = 12;
 
+/// Decoded user headshots kept alive. They are tiny (~90 KB at 150x150) and the Friends
+/// strip, profile headers and request lists share them; a few screens' worth is plenty.
+pub const HEADSHOT_TARGET: [u32; 2] = [150, 150];
+pub const HEADSHOT_TEXTURE_CAP: usize = 64;
+
 /// Decoded `ColorImage`s that may wait for an upload slot. Past this the newest batch is
 /// dropped (and its URLs forgotten) so it is re-requested instead of decoded into RAM.
 pub const MAX_PENDING_IMAGES: usize = 48;
@@ -121,10 +126,29 @@ pub enum AdoptUrl {
 pub fn adopt_url(cached: Option<&str>, incoming: &str, cached_loaded: bool) -> AdoptUrl {
     match cached {
         None => AdoptUrl::Replace,
+        // A refresh that answers without art (a pending or moderated icon) is not a new
+        // picture. Keeping the entry is what stops a loaded card from turning into a blank
+        // placeholder until the next successful resolve.
+        Some(_) if incoming.trim().is_empty() => AdoptUrl::Keep,
         Some(old) if old == incoming || same_image(old, incoming) => AdoptUrl::Keep,
         Some(_) if cached_loaded => AdoptUrl::Alias,
         Some(_) => AdoptUrl::Replace,
     }
+}
+
+/// Whether one of a card's two image lanes is already resolved.
+///
+/// A game has a wide cover and a square icon; either lane is enough to paint the card, and a
+/// refresh must not fetch the other one again just because its own map has no texture. The
+/// callback answers whether a URL is uploaded, waiting for upload, or downloading.
+pub fn lane_settled<'a, I, F>(urls: I, resolved: F) -> bool
+where
+    I: IntoIterator<Item = Option<&'a str>>,
+    F: Fn(&str) -> bool,
+{
+    urls.into_iter()
+        .flatten()
+        .any(|url| !url.trim().is_empty() && resolved(url))
 }
 
 /// Replaces each freshly resolved gallery URL with the one already on screen when only the
@@ -170,6 +194,7 @@ pub struct TextureBudget {
     card_bytes: usize,
     passes: VecDeque<String>,
     gallery: VecDeque<String>,
+    headshots: VecDeque<String>,
 }
 
 impl TextureBudget {
@@ -211,6 +236,11 @@ impl TextureBudget {
         Self::insert(&mut self.passes, url);
     }
 
+    /// Records an uploaded user headshot.
+    pub fn insert_headshot(&mut self, url: &str) {
+        Self::insert(&mut self.headshots, url);
+    }
+
     /// Records an uploaded gallery picture.
     pub fn insert_gallery(&mut self, url: &str) {
         Self::insert(&mut self.gallery, url);
@@ -228,6 +258,7 @@ impl TextureBudget {
         self.card_bytes = 0;
         self.passes.clear();
         self.gallery.clear();
+        self.headshots.clear();
     }
 
     /// The URLs to drop now, oldest use first: over-budget card thumbnails, then pass
@@ -252,6 +283,11 @@ impl TextureBudget {
         }
         while self.gallery.len() > GALLERY_TEXTURE_CAP {
             if let Some(old) = self.gallery.pop_front() {
+                out.push(old);
+            }
+        }
+        while self.headshots.len() > HEADSHOT_TEXTURE_CAP {
+            if let Some(old) = self.headshots.pop_front() {
                 out.push(old);
             }
         }
