@@ -223,6 +223,11 @@ pub fn load_settings_from(dir: &Path) -> Settings {
         keystrokes_show_mouse: v["keystrokes_show_mouse"]
             .as_bool()
             .unwrap_or(def.keystrokes_show_mouse),
+        locale: v["locale"]
+            .as_str()
+            .map(crate::i18n::normalize)
+            .unwrap_or("en")
+            .to_string(),
         overlay_corner: v["overlay_corner"]
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
@@ -514,6 +519,7 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "overlay_enabled": s.overlay_enabled,
         "keystrokes_enabled": s.keystrokes_enabled,
         "keystrokes_show_mouse": s.keystrokes_show_mouse,
+        "locale": crate::i18n::normalize(&s.locale),
         "overlay_corner": s.overlay_corner,
         "overlay_duration_secs": s.overlay_duration_secs,
         "overlay_opacity": s.overlay_opacity,

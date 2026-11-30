@@ -430,10 +430,14 @@ impl Creblox {
     pub fn page_settings(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let p = pal(ui);
         ui.add_space(12.0);
-        crate::theme::page_header(ui, "Settings");
+        crate::theme::page_header(
+            ui,
+            crate::i18n::t(&self.settings.locale, "settings.title"),
+        );
         ui.add_space(10.0);
 
         let mut section = (self.settings_section as usize).min(SETTINGS_SECTIONS.len() - 1);
+        let locale = self.settings.locale.clone();
         let available = ui.available_width();
         // A fixed rail width keeps every category on one line. 170 px fits the longest
         // label ("Performance") plus its icon with room to spare, and the content column
@@ -451,7 +455,8 @@ impl Creblox {
                     ui.set_width(rail_width - 16.0);
                     ui.set_min_width(rail_width - 16.0);
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for (i, label) in SETTINGS_SECTIONS.iter().enumerate() {
+                    for i in 0..SETTINGS_SECTIONS.len() {
+                        let label = crate::i18n::section(&locale, i);
                         let active = section == i;
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 31.0),
@@ -486,7 +491,7 @@ impl Creblox {
                         ui.painter().text(
                             egui::pos2(rect.left() + 35.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            *label,
+                            label,
                             egui::FontId::proportional(12.0),
                             if active { p.text } else { p.muted },
                         );
@@ -3989,7 +3994,11 @@ impl Creblox {
         let mut status = std::mem::take(&mut self.extras.status);
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Extras").size(17.0).strong());
+            ui.label(
+                RichText::new(crate::i18n::t(&self.settings.locale, "nav.extras"))
+                    .size(17.0)
+                    .strong(),
+            );
             small_text(
                 ui,
                 "Native, local-only tools. Nothing here reads Roblox memory or changes the client."
@@ -3997,7 +4006,35 @@ impl Creblox {
             );
             ui.add_space(10.0);
 
-            ui.label(RichText::new("Keystroke overlay").size(14.0).strong());
+            ui.horizontal(|ui| {
+                ui.label("Language");
+                let current = crate::i18n::LOCALES
+                    .iter()
+                    .find(|(tag, _)| *tag == crate::i18n::normalize(&self.settings.locale))
+                    .map(|(_, name)| *name)
+                    .unwrap_or("English");
+                egui::ComboBox::from_id_salt("creblox_locale")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (tag, name) in crate::i18n::LOCALES {
+                            if ui
+                                .selectable_label(self.settings.locale == tag, name)
+                                .clicked()
+                            {
+                                self.settings.locale = tag.to_string();
+                                save_settings(&self.settings);
+                                status = format!("Language set to {name}.");
+                            }
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new(crate::i18n::t(&self.settings.locale, "extras.keystrokes"))
+                    .size(14.0)
+                    .strong(),
+            );
             small_text(
                 ui,
                 "A separate transparent window shows the keys and mouse buttons you are holding. It polls the OS key state and never hooks Roblox."
@@ -4033,7 +4070,11 @@ impl Creblox {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("FastFlag profiles").size(14.0).strong());
+            ui.label(
+                RichText::new(crate::i18n::t(&self.settings.locale, "extras.profiles"))
+                    .size(14.0)
+                    .strong(),
+            );
             small_text(
                 ui,
                 "Save the current custom flags under a name and switch between sets without losing the others."
@@ -4154,7 +4195,11 @@ impl Creblox {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("Theme packs").size(14.0).strong());
+            ui.label(
+                RichText::new(crate::i18n::t(&self.settings.locale, "extras.themes"))
+                    .size(14.0)
+                    .strong(),
+            );
             small_text(
                 ui,
                 "Save the current colours, background, glass and corners as a reusable theme. Accounts, performance and flags are never included."
@@ -4228,7 +4273,11 @@ impl Creblox {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("Crash reports").size(14.0).strong());
+            ui.label(
+                RichText::new(crate::i18n::t(&self.settings.locale, "extras.crashes"))
+                    .size(14.0)
+                    .strong(),
+            );
             let crashes = crate::crash_report::report_count();
             small_text(
                 ui,

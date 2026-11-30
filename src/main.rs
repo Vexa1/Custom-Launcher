@@ -28,6 +28,7 @@ mod keystrokes_window;
 mod game_log;
 mod game_overlay;
 mod home_hydrate;
+mod i18n;
 mod inventory;
 mod live_refresh;
 mod log_tail;

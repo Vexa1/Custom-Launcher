@@ -77,6 +77,8 @@ pub struct Settings {
     /// Draw the separate click-through key display while a game is running.
     pub keystrokes_enabled: bool,
     pub keystrokes_show_mouse: bool,
+    /// BCP-47-ish tag; `i18n::normalize` maps unknown values to English.
+    pub locale: String,
     /// 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
     pub overlay_corner: u8,
     /// Seconds before the overlay hides itself; 0 = stay until the game closes.
@@ -236,6 +238,7 @@ impl Default for Settings {
             overlay_enabled: true,
             keystrokes_enabled: false,
             keystrokes_show_mouse: true,
+            locale: "en".to_string(),
             overlay_corner: 3,
             overlay_duration_secs: 10,
             overlay_opacity: 0.92,
