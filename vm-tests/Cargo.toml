@@ -23,6 +23,10 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # SVGs the launcher ships, so the screenshots and icon coverage test exercise the real path.
 resvg = { version = "0.45", default-features = false }
 
+# The harness compiles the real `src/ram_budget.rs`; its Windows branch reads physical memory.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }
+
 # `tests/stub_drift.rs` compares the stand-ins below with the real declarations.
 [dev-dependencies]
 syn = { version = "2", features = ["full", "parsing", "printing"] }
