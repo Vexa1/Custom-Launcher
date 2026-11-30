@@ -174,6 +174,29 @@ fn a_few_textures_are_uploaded_per_frame() {
 }
 
 #[test]
+fn a_png_thumbnail_becomes_an_opaque_color_image() {
+    // Regression for 0.5.92: a worker must hand the UI decoded pixels, never encoded PNG
+    // bytes that `load_texture` would read as raw RGBA. A one-pixel picture is enough to
+    // prove the size and the alpha survived the decoder.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([12, 34, 56, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            image::ImageFormat::Png,
+        )
+        .expect("encode the fixture PNG");
+
+    let decoded = creblox_vm_tests::thumbnail_cache::decode(&png)
+        .expect("a valid PNG must decode into a ColorImage");
+    assert_eq!(decoded.size, [1, 1], "decoded size is the picture size");
+    assert!(
+        decoded.pixels[0].a() > 0,
+        "the pixel is opaque, not a transparent placeholder: {:?}",
+        decoded.pixels[0]
+    );
+}
+
+#[test]
 fn cards_download_a_card_sized_image_not_a_full_cover() {
     // 256x144 is both the decoded size and the request: the largest a grid thumbnail may
     // ask for, so a 512x512 cover can never arrive behind the user's back.

@@ -432,9 +432,10 @@ pub fn game_card(
                 None => (None, false),
             };
 
-            // A game cover always belongs to the launcher's own pipeline. Never hand it back
-            // to egui's loader: that would fetch the same image twice and swap one texture
-            // for the other as the two arrive, which reads as a one-frame flicker.
+            // The launcher's own pipeline paints a cover whenever it has one. egui's loader
+            // is only the last resort when neither a texture nor an owned download exists
+            // (`Failed`), so a dropped worker can never leave a permanent grey card; a
+            // `Pending` cover keeps the placeholder and is never fetched twice.
             let a = thumb_styled_with_video(
                 ui,
                 thumb_url,
@@ -443,7 +444,7 @@ pub fn game_card(
                 thumb_size,
                 8,
                 false,
-                false,
+                true,
             );
             let gp = pal(ui);
             let prev_hover = ui

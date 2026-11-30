@@ -169,13 +169,8 @@ pub fn fetch_inventory_thumbnails(
         if !crate::api::image_dimensions_fit(&bytes) {
             return None;
         }
-        let image = image::load_from_memory(&bytes).ok()?;
-        let rgba = image.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        Some(egui::ColorImage::from_rgba_unmultiplied(
-            size,
-            rgba.as_flat_samples().as_slice(),
-        ))
+        // One decoder for every lane: this hands the UI pixels, never encoded bytes.
+        crate::thumbnail_cache::decode(&bytes).ok()
     };
 
     // The same pool as the game covers: independent images, one connection each.
@@ -2032,7 +2027,7 @@ fn decode_images(
         // The encoded bytes are dead after the decode. Dropping them here releases the
         // download buffer before the resize below allocates its own full-size image, so a
         // batch of large pictures cannot stack encoded and decoded copies in one worker.
-        let image = image::load_from_memory(&bytes).ok()?;
+        let image = crate::thumbnail_cache::decode_dynamic(&bytes).ok()?;
         drop(bytes);
         // Downscale once, on the worker: the texture the UI uploads is never bigger than the
         // size it is drawn at. A card thumbnail fills its tile; a gallery picture is fitted.
@@ -2131,7 +2126,9 @@ fn fetch_users_payload(ids: &[u64], cookie: Option<&str>) -> Option<Value> {
             "https://users.roblox.com/v1/users",
             serde_json::json!({ "userIds": chunk, "excludeBannedUsers": false }),
             cookie,
-            None,
+            // Roblox expects a site referer on this batch endpoint; without it the call can
+            // be refused, which used to leave every friend row nameless ("Player").
+            Some("https://www.roblox.com/"),
         ) else {
             continue;
         };
@@ -2139,6 +2136,23 @@ fn fetch_users_payload(ids: &[u64], cookie: Option<&str>) -> Option<Value> {
             continue;
         };
         data.extend(v["data"].as_array().cloned().into_iter().flatten());
+    }
+    // One batch refusal must not turn the whole strip into "Player". Ask the public
+    // single-user endpoint for the rows the batch did not answer, capped so a bad batch
+    // cannot become one request per friend.
+    let named: std::collections::HashSet<u64> = data
+        .iter()
+        .filter_map(|row| row["id"].as_u64())
+        .collect();
+    for id in ids.iter().filter(|id| !named.contains(id)).take(25) {
+        let Ok(v) = get_json(&format!("https://users.roblox.com/v1/users/{id}")) else {
+            continue;
+        };
+        if v["id"].as_u64() == Some(*id)
+            && !v["name"].as_str().unwrap_or_default().trim().is_empty()
+        {
+            data.push(v);
+        }
     }
     if data.is_empty() {
         None
@@ -4242,8 +4256,9 @@ pub fn load_friends_cache() -> Vec<User> {
                 verified: f["verified"].as_bool().unwrap_or(false),
             })
         })
-        // Skip nameless leftovers from an old bad fetch: they rendered as "Player".
-        .filter(|u: &User| !u.name.is_empty())
+        // Skip rows with neither name field: they can only render as "Player". A display
+        // name alone is still a usable label, so it must survive the cache.
+        .filter(|u: &User| !u.name.is_empty() || !u.display.is_empty())
         .collect()
 }
 

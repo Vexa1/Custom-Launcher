@@ -36,6 +36,34 @@ pub enum ThumbState {
     Failed,
 }
 
+/// Decodes one downloaded picture on the calling (worker) thread.
+///
+/// `egui::Context::load_texture` only accepts pixels, never encoded bytes: a `Vec<u8>`
+/// interpreted as RGBA is a corrupt texture. Every download lane therefore goes through
+/// this one decoder and hands the UI a ready [`egui::ColorImage`].
+pub fn decode(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let rgba = decode_rgba(bytes)?;
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err("decoded an empty picture".to_string());
+    }
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
+/// The decoded RGBA buffer, before it becomes an egui image. Kept separate so a lane that
+/// must crop or scale first (a card cover) can still decode here and not re-read the bytes.
+pub fn decode_rgba(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    Ok(decode_dynamic(bytes)?.to_rgba8())
+}
+
+/// The full-size decode, for a lane that crops or downscales before upload.
+pub fn decode_dynamic(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    image::load_from_memory(bytes).map_err(|e| e.to_string())
+}
+
 fn texture_id() -> egui::Id {
     egui::Id::NULL.with("creblox-thumb-textures")
 }

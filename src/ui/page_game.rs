@@ -98,7 +98,7 @@ impl Creblox {
                             egui::vec2(media_w, media_h),
                             12,
                             false,
-                            false,
+                            true,
                         );
                         // Same rule as the cards: a hero that flies past the pointer during
                         // a fling must not start a preview.
