@@ -586,8 +586,8 @@ pub fn force_kill_roblox_bundle(helpers_only: bool) -> usize {
 }
 
 pub use crate::game_log::{
-    extract_active_place_id_from_log, extract_server_info_from_log, inspect_player_log_text,
-    is_player_log_name, pick_player_log, LogFile, LogSessionState, ServerInfo,
+    LogFile, LogSessionState, ServerInfo, extract_active_place_id_from_log,
+    extract_server_info_from_log, inspect_player_log_text, is_player_log_name, pick_player_log,
 };
 
 /// True when a running Roblox player has a *join banner* in its log.
@@ -1470,23 +1470,20 @@ pub fn restore() -> Result<String, String> {
 // to rewrite. These keep the same API for the settings screen.
 #[cfg(target_os = "macos")]
 pub fn handler_status() -> String {
-    match find_player() {
-        Some(_) => "Roblox app (macOS default)".to_string(),
-        None => "Not installed (install Roblox first)".to_string(),
+    if find_player().is_none() {
+        return "Not installed (install Roblox first)".to_string();
     }
+    crate::uri_handoff::mac_handler_status()
 }
 
 #[cfg(target_os = "macos")]
 pub fn register() -> Result<String, String> {
-    Ok(
-        "macOS opens roblox-player links with the installed Roblox app, so no change is needed."
-            .to_string(),
-    )
+    crate::uri_handoff::mac_register()
 }
 
 #[cfg(target_os = "macos")]
 pub fn restore() -> Result<String, String> {
-    Ok("macOS manages Roblox links itself; there is no launcher override to restore.".to_string())
+    crate::uri_handoff::mac_restore()
 }
 
 type ProcScan = (Vec<RbxProc>, HashMap<u32, PathBuf>);

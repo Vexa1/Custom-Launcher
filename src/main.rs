@@ -3,70 +3,70 @@
 
 mod api;
 mod app;
-mod autorelease;
-mod auto_update;
 mod auth;
+mod auto_update;
+mod autorelease;
 mod avatar_anim;
 /// egui from the one place this crate gets it, so shared modules can name its types
 /// without a direct `egui` dependency.
 pub use eframe::egui;
 
+mod avatar_3d;
 mod avatar_render;
 mod avatar_scene;
 mod avatar_sync;
 mod chart_feed;
-mod avatar_3d;
 mod companion;
 mod discord_rpc;
 mod fastflags;
 mod friend_names;
-mod live_refresh;
 mod game_log;
-mod log_tail;
+mod game_overlay;
 mod home_hydrate;
 mod inventory;
-mod sha256;
-mod game_overlay;
+mod live_refresh;
+mod log_tail;
+mod memory_pressure;
+#[cfg(target_os = "macos")]
+mod memory_pressure_macos;
 mod net_probe;
 mod overlay_spec;
-mod settings;
-mod settings_json;
-mod startup_log;
 mod overlay_window;
-mod party_hud;
 mod party;
+mod party_hud;
 mod party_server;
 mod platform;
 mod playtime;
 mod profile_cache;
-mod memory_pressure;
-#[cfg(target_os = "macos")]
-mod memory_pressure_macos;
 mod ram_budget;
 mod refresh_policy;
 mod release_links;
 mod roblox_process;
 mod scroll;
 mod server_hop;
+mod settings;
+mod settings_json;
+mod sha256;
+mod startup_log;
 #[allow(dead_code)]
 mod telemetry;
 mod theme;
-mod thumbnail_cache;
 mod thumb_alias;
 mod thumb_pipeline;
+mod thumbnail_cache;
 mod tray;
 mod types;
 mod ui;
-mod window_lifecycle;
 mod updater;
+mod uri_handoff;
 mod video_preview;
 mod watchdog;
+mod window_lifecycle;
 
 #[cfg(windows)]
 mod zip_update;
 
 use std::env;
-
 
 use app::Creblox;
 use auth::log;
@@ -124,14 +124,15 @@ fn app_main() -> eframe::Result<()> {
     }
     updater::cleanup_old_binary();
     // Started by a roblox-player: link from the website? Launch the game and exit.
-    if let Some(uri) = args.get(1) {
-        if uri.starts_with("roblox-player:") {
-            if let Err(e) = launch_from_uri(uri, false) {
+    if let Some(arg) = args.get(1) {
+        if let Some(uri) = uri_handoff::extract_player_uri(arg) {
+            if let Err(e) = launch_from_uri(&uri, false) {
                 log(&format!("Launch failed: {e}"));
             }
             crate::startup_log::set_exit_reason("uri_launch");
             return Ok(());
         }
+        let uri = arg.as_str();
         // A party invite link opens the launcher with the code already in the join box.
         if uri.starts_with("creblox://party/") {
             party::set_pending_invite(uri);
@@ -141,7 +142,9 @@ fn app_main() -> eframe::Result<()> {
     // reach this process at all. Best effort, no elevation, and harmless to repeat.
     #[cfg(windows)]
     if let Err(e) = roblox_process::register_invite_protocol() {
-        log(&format!("party: could not register the creblox: link handler: {e}"));
+        log(&format!(
+            "party: could not register the creblox: link handler: {e}"
+        ));
     }
 
     log(&format!(

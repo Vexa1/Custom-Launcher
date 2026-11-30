@@ -79,6 +79,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.creblox.app.roblox-player</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>roblox-player</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>

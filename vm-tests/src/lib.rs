@@ -93,6 +93,9 @@ pub mod settings;
 #[path = "../../src/startup_log.rs"]
 pub mod startup_log;
 
+#[path = "../../src/uri_handoff.rs"]
+pub mod uri_handoff;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 
