@@ -95,10 +95,3 @@ lto = "thin"
 codegen-units = 1
 strip = true
 debug = false
-# Rebuild only what changed. Dependencies keep the exact settings above, so their
-# cached build artifacts stay valid; only the CREBLOX crate itself is built
-# incrementally (and in parallel), which turns minutes-long rebuilds into seconds.
-incremental = true
-
-[profile.release.package.creblox]
-codegen-units = 16
