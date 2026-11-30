@@ -4070,6 +4070,35 @@ impl Creblox {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(8.0);
+            ui.label(RichText::new("Global shortcuts").size(14.0).strong());
+            if toggle_switch(
+                ui,
+                &mut self.settings.global_shortcuts_enabled,
+                "Enable Cmd/Ctrl+Shift shortcuts",
+            )
+            .changed()
+            {
+                save_settings(&self.settings);
+                crate::global_shortcuts::set_enabled(self.settings.global_shortcuts_enabled);
+                status = if self.settings.global_shortcuts_enabled {
+                    "Global shortcuts enabled.".to_string()
+                } else {
+                    "Global shortcuts disabled.".to_string()
+                };
+            }
+            small_text(
+                ui,
+                if cfg!(target_os = "macos") {
+                    "Cmd+Shift+L shows the launcher; Cmd+Shift+O toggles the server HUD."
+                } else {
+                    "Ctrl+Shift+L shows the launcher; Ctrl+Shift+O toggles the server HUD."
+                }
+                .to_string(),
+            );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
             ui.label(
                 RichText::new(crate::i18n::t(&self.settings.locale, "extras.profiles"))
                     .size(14.0)

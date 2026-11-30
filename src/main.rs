@@ -27,6 +27,7 @@ mod keystrokes;
 mod keystrokes_window;
 mod game_log;
 mod game_overlay;
+mod global_shortcuts;
 mod home_hydrate;
 mod i18n;
 mod inventory;
@@ -55,6 +56,7 @@ mod server_hop;
 mod settings;
 mod settings_json;
 mod sha256;
+mod shortcuts;
 mod startup_log;
 #[allow(dead_code)]
 mod telemetry;

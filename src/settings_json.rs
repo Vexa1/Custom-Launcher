@@ -228,6 +228,9 @@ pub fn load_settings_from(dir: &Path) -> Settings {
             .map(crate::i18n::normalize)
             .unwrap_or("en")
             .to_string(),
+        global_shortcuts_enabled: v["global_shortcuts_enabled"]
+            .as_bool()
+            .unwrap_or(def.global_shortcuts_enabled),
         overlay_corner: v["overlay_corner"]
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
@@ -520,6 +523,7 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "keystrokes_enabled": s.keystrokes_enabled,
         "keystrokes_show_mouse": s.keystrokes_show_mouse,
         "locale": crate::i18n::normalize(&s.locale),
+        "global_shortcuts_enabled": s.global_shortcuts_enabled,
         "overlay_corner": s.overlay_corner,
         "overlay_duration_secs": s.overlay_duration_secs,
         "overlay_opacity": s.overlay_opacity,

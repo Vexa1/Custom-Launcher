@@ -21,6 +21,9 @@ pub enum Key {
     LeftMouse,
     RightMouse,
     MiddleMouse,
+    // Not displayed: these exist for chord shortcuts.
+    L,
+    O,
 }
 
 pub const ALL: [Key; 12] = [
@@ -59,6 +62,8 @@ impl Key {
             Key::LeftMouse => "LMB",
             Key::RightMouse => "RMB",
             Key::MiddleMouse => "MMB",
+            Key::L => "L",
+            Key::O => "O",
         }
     }
 
@@ -119,6 +124,11 @@ pub fn read_down() -> Vec<Key> {
         .collect()
 }
 
+/// Raw key state for a shortcut poller. Not part of the displayed key set.
+pub fn is_held(key: Key) -> bool {
+    platform::is_down(key)
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::Key;
@@ -146,6 +156,8 @@ mod platform {
             Key::LeftMouse => (0, true),
             Key::RightMouse => (1, true),
             Key::MiddleMouse => (2, true),
+            Key::L => (37, false),
+            Key::O => (31, false),
         };
         unsafe {
             if mouse {
@@ -184,6 +196,8 @@ mod platform {
             Key::LeftMouse => VK_LBUTTON,
             Key::RightMouse => VK_RBUTTON,
             Key::MiddleMouse => VK_MBUTTON,
+            Key::L => 0x4C,
+            Key::O => 0x4F,
         };
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }

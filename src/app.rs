@@ -449,6 +449,8 @@ impl Creblox {
         let cookie = load_cookie();
         let logged_in = cookie.is_some();
         let mut settings = load_settings();
+        crate::global_shortcuts::install(tx.clone());
+        crate::global_shortcuts::set_enabled(settings.global_shortcuts_enabled);
         let startup_live = is_startup_enabled();
         if startup_live {
             sync_startup_path_if_enabled(settings.start_minimized_to_tray);

@@ -79,6 +79,8 @@ pub struct Settings {
     pub keystrokes_show_mouse: bool,
     /// BCP-47-ish tag; `i18n::normalize` maps unknown values to English.
     pub locale: String,
+    /// Cmd/Ctrl+Shift+L and +O, polled locally; no OS hotkey registration.
+    pub global_shortcuts_enabled: bool,
     /// 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
     pub overlay_corner: u8,
     /// Seconds before the overlay hides itself; 0 = stay until the game closes.
@@ -239,6 +241,7 @@ impl Default for Settings {
             keystrokes_enabled: false,
             keystrokes_show_mouse: true,
             locale: "en".to_string(),
+            global_shortcuts_enabled: false,
             overlay_corner: 3,
             overlay_duration_secs: 10,
             overlay_opacity: 0.92,

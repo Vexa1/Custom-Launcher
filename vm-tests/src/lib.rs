@@ -114,6 +114,9 @@ pub mod mcp_protocol;
 #[path = "../../src/i18n.rs"]
 pub mod i18n;
 
+#[path = "../../src/shortcuts.rs"]
+pub mod shortcuts;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 
