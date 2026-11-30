@@ -23,6 +23,8 @@ mod extras;
 mod fastflag_profiles;
 mod fastflags;
 mod friend_names;
+mod keystrokes;
+mod keystrokes_window;
 mod game_log;
 mod game_overlay;
 mod home_hydrate;
@@ -119,6 +121,13 @@ fn app_main() -> eframe::Result<()> {
         crate::startup_log::set_exit_reason("companion");
         return Ok(());
     }
+    if args
+        .get(1)
+        .is_some_and(|a| a == keystrokes_window::WINDOW_FLAG)
+    {
+        crate::startup_log::set_exit_reason("keystrokes_window");
+        return keystrokes_window::run();
+    }
     if updater::try_run_quiet_apply_cli(&args) {
         crate::startup_log::set_exit_reason("quiet_apply");
         return Ok(());
@@ -200,6 +209,7 @@ fn app_main() -> eframe::Result<()> {
             crate::startup_log::milestone("window_created");
             let mut app = Creblox::new(cc, start_in_tray);
             app.apply_startup_invite();
+            app.sync_keystrokes_on_startup();
             Ok(Box::new(app))
         }),
     );

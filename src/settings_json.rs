@@ -217,6 +217,12 @@ pub fn load_settings_from(dir: &Path) -> Settings {
         overlay_enabled: v["overlay_enabled"]
             .as_bool()
             .unwrap_or(def.overlay_enabled),
+        keystrokes_enabled: v["keystrokes_enabled"]
+            .as_bool()
+            .unwrap_or(def.keystrokes_enabled),
+        keystrokes_show_mouse: v["keystrokes_show_mouse"]
+            .as_bool()
+            .unwrap_or(def.keystrokes_show_mouse),
         overlay_corner: v["overlay_corner"]
             .as_u64()
             .and_then(|n| u8::try_from(n).ok())
@@ -506,6 +512,8 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "auto_download_updates": s.auto_download_updates,
         "auto_refresh": s.auto_refresh,
         "overlay_enabled": s.overlay_enabled,
+        "keystrokes_enabled": s.keystrokes_enabled,
+        "keystrokes_show_mouse": s.keystrokes_show_mouse,
         "overlay_corner": s.overlay_corner,
         "overlay_duration_secs": s.overlay_duration_secs,
         "overlay_opacity": s.overlay_opacity,

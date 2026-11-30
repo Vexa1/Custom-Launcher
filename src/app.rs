@@ -5615,6 +5615,15 @@ impl Creblox {
     /// Fills the party join box with an invite link the launcher was started with. Joining
     /// stays an explicit click, and an unsigned-in user sees the same sign-in hint as a
     /// pasted code.
+    /// Start the separate keystroke helper if the setting was left on in a previous session.
+    pub fn sync_keystrokes_on_startup(&mut self) {
+        if self.settings.keystrokes_enabled {
+            if let Err(e) = self.extras.start_keystrokes() {
+                self.extras.status = e;
+            }
+        }
+    }
+
     pub fn apply_startup_invite(&mut self) {
         let Some(raw) = crate::party::take_pending_invite() else {
             return;

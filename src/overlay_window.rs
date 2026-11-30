@@ -463,7 +463,7 @@ fn main_display_bounds() -> Option<CGRect> {
 /// Nothing to do on Windows: a plain Win32 window has no Dock icon and no activation
 /// policy; `tweak_overlay_window` keeps it out of the taskbar and out of focus instead.
 #[cfg(windows)]
-fn set_accessory_policy() {}
+pub(crate) fn set_accessory_policy() {}
 
 #[cfg(windows)]
 fn frontmost_application() -> Option<(String, i32)> {
@@ -792,7 +792,7 @@ struct OverlayImage {
 /// process could become the frontmost app for a moment, the "is Roblox in front" check
 /// then failed, and the overlay hid itself - and never came back.
 #[cfg(target_os = "macos")]
-fn set_accessory_policy() {
+pub(crate) fn set_accessory_policy() {
     unsafe {
         let class = objc_getClass(c"NSApplication".as_ptr());
         if class.is_null() {

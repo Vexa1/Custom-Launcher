@@ -74,6 +74,9 @@ pub struct Settings {
     pub auto_refresh: bool,
     /// Show the server region popup on top of the Roblox game window.
     pub overlay_enabled: bool,
+    /// Draw the separate click-through key display while a game is running.
+    pub keystrokes_enabled: bool,
+    pub keystrokes_show_mouse: bool,
     /// 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
     pub overlay_corner: u8,
     /// Seconds before the overlay hides itself; 0 = stay until the game closes.
@@ -231,6 +234,8 @@ impl Default for Settings {
             auto_download_updates: false,
             auto_refresh: true,
             overlay_enabled: true,
+            keystrokes_enabled: false,
+            keystrokes_show_mouse: true,
             overlay_corner: 3,
             overlay_duration_secs: 10,
             overlay_opacity: 0.92,

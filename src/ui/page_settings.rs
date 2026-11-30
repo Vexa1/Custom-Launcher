@@ -3997,6 +3997,42 @@ impl Creblox {
             );
             ui.add_space(10.0);
 
+            ui.label(RichText::new("Keystroke overlay").size(14.0).strong());
+            small_text(
+                ui,
+                "A separate transparent window shows the keys and mouse buttons you are holding. It polls the OS key state and never hooks Roblox."
+                    .to_string(),
+            );
+            let mut keystrokes_changed = toggle_switch(
+                ui,
+                &mut self.settings.keystrokes_enabled,
+                "Show keystrokes while playing",
+            )
+            .changed();
+            keystrokes_changed |= toggle_switch(
+                ui,
+                &mut self.settings.keystrokes_show_mouse,
+                "Include mouse buttons",
+            )
+            .changed();
+            if keystrokes_changed {
+                save_settings(&self.settings);
+                self.extras.stop_keystrokes();
+                status = if self.settings.keystrokes_enabled {
+                    match self.extras.start_keystrokes() {
+                        Ok(()) => "Keystroke overlay started.".to_string(),
+                        Err(e) => e,
+                    }
+                } else {
+                    "Keystroke overlay stopped.".to_string()
+                };
+            } else if self.extras.keystrokes_running() {
+                small_text(ui, "Overlay is running.".to_string());
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
             ui.label(RichText::new("FastFlag profiles").size(14.0).strong());
             small_text(
                 ui,
