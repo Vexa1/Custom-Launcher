@@ -4,10 +4,12 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use creblox_vm_tests::thumb_pipeline::{
-    chunks, headshot_pending, headshots_to_retry, still_wanted, TextureBudget, Viewport,
-    CARD_TEXTURE_BYTES, FRIEND_LOOKAHEAD, HEADSHOT_ATTEMPTS, HEADSHOT_TEXTURE_CAP, MAX_BATCH,
+    chunks, headshot_action, headshot_pending, headshots_to_retry, still_wanted, HeadshotAction,
+    TextureBudget, Viewport, CARD_TEXTURE_BYTES, FRIEND_LOOKAHEAD, HEADSHOT_ATTEMPTS,
+    HEADSHOT_ID_RETRY, HEADSHOT_TEXTURE_CAP, HEADSHOT_URL_RETRY, MAX_BATCH,
 };
 
 /// One 256x256 RGBA card: the worst case the card lane budgets against.
@@ -112,6 +114,73 @@ fn a_pending_headshot_slot_is_retried_instead_of_remembered_as_no_face() {
     assert!(
         HEADSHOT_ATTEMPTS >= 2,
         "a pending slot is asked for again, not remembered as blank"
+    );
+}
+
+#[test]
+fn a_face_with_a_url_is_fetched_once_per_retry_window() {
+    let now = Instant::now();
+    let url = face("zay");
+    assert_eq!(
+        headshot_action(7, &url, false, false, None, None, now),
+        HeadshotAction::FetchUrl,
+        "a face that was never tried is fetched"
+    );
+    // Loaded, downloading or queued: no request.
+    assert_eq!(
+        headshot_action(7, &url, true, false, None, None, now),
+        HeadshotAction::Idle
+    );
+    // A face whose download failed waits out its retry window.
+    let recent = now - Duration::from_millis(100);
+    assert_eq!(
+        headshot_action(7, &url, false, false, Some(recent), None, now),
+        HeadshotAction::Idle
+    );
+    let stale = now - HEADSHOT_URL_RETRY - Duration::from_millis(1);
+    assert_eq!(
+        headshot_action(7, &url, false, false, Some(stale), None, now),
+        HeadshotAction::FetchUrl
+    );
+    // An evicted face (not loaded, retry window passed) is asked for again.
+    assert_eq!(
+        headshot_action(7, &url, false, false, Some(stale), Some(stale), now),
+        HeadshotAction::FetchUrl
+    );
+}
+
+#[test]
+fn an_unrendered_face_is_resolved_by_id_on_a_slower_clock() {
+    let now = Instant::now();
+    assert_eq!(
+        headshot_action(42, "", false, false, None, None, now),
+        HeadshotAction::ResolveId,
+        "a blank face is asked for by user id"
+    );
+    assert_eq!(
+        headshot_action(42, "   ", false, false, None, None, now),
+        HeadshotAction::ResolveId
+    );
+    // Already batched: not asked twice.
+    assert_eq!(
+        headshot_action(42, "", false, true, None, None, now),
+        HeadshotAction::Idle
+    );
+    // A pending avatar renders on a slower clock than a failed download.
+    let recent = now - Duration::from_secs(1);
+    assert_eq!(
+        headshot_action(42, "", false, false, None, Some(recent), now),
+        HeadshotAction::Idle
+    );
+    let stale = now - HEADSHOT_ID_RETRY - Duration::from_millis(1);
+    assert_eq!(
+        headshot_action(42, "", false, false, None, Some(stale), now),
+        HeadshotAction::ResolveId
+    );
+    // No user to ask about.
+    assert_eq!(
+        headshot_action(0, "", false, false, None, None, now),
+        HeadshotAction::Idle
     );
 }
 

@@ -134,7 +134,7 @@ pub struct Creblox {
     /// True on a frame that drew the Friends strip, so the list above is dropped the moment
     /// Home is left instead of requesting faces from another page.
     pub friend_thumbs_live: bool,
-    /// Faces the Home strip is drawing right now, protected from headshot-lane eviction.
+    /// Faces the current page is drawing right now, protected from headshot-lane eviction.
     pub friend_thumbs_keep: HashSet<String>,
     /// When each friend headshot was last handed to the download pool, so a face that really
     /// cannot be fetched is retried on a clock instead of on every frame.
@@ -2756,27 +2756,29 @@ impl Creblox {
         self.spawn(move || Msg::ThumbPixels(crate::api::download_headshots(jobs)));
     }
 
-    /// Records the Friends strip's faces for this frame: `(user id, headshot URL)` for the
-    /// bubbles inside the strip's clip plus [`crate::thumb_pipeline::FRIEND_LOOKAHEAD`] to its
-    /// right.
+    /// Records every face the current page draws for this frame: `(user id, headshot URL)`.
     ///
-    /// They are not grid rows, so nothing else re-queues them: `pump_friend_thumbs` is what
-    /// keeps a face warm after a dropped upload or a `Pending` answer.
+    /// The Friends strip hands over the bubbles inside its clip plus
+    /// [`crate::thumb_pipeline::FRIEND_LOOKAHEAD`] to the right, while a profile page reports
+    /// its header and the friend-request list reports its requesters. They are not grid rows,
+    /// so nothing else re-queues them: `pump_friend_thumbs` is what keeps a face warm after a
+    /// dropped upload or a `Pending` answer.
     pub fn set_friend_thumbs(&mut self, faces: Vec<(u64, String)>) {
         self.friend_thumbs = faces;
         self.friend_thumbs_live = true;
     }
 
-    /// Keeps the Friends strip's faces warm, independent of the game grid's viewport.
+    /// Keeps every face the current page draws warm, independent of the game grid's viewport.
     ///
-    /// A card is re-queued by `queue_thumbs` on every frame it is drawn; a friend bubble is
-    /// not, so one dropped upload, eviction or `Pending` CDN answer used to leave a grey
-    /// circle until the next friends refresh. Every face the strip reports is re-checked here,
-    /// a missing URL is resolved by user id in one batched call, and a failed download is
-    /// retried on a clock.
+    /// A card is re-queued by `queue_thumbs` on every frame it is drawn; a friend bubble, a
+    /// party member, a profile header or a friend request is not, so one dropped upload,
+    /// eviction or `Pending` CDN answer used to leave a grey circle until the next refresh.
+    /// Every reported face is re-checked here through
+    /// [`crate::thumb_pipeline::headshot_action`], a missing URL is resolved by user id in one
+    /// batched call, and a failed download is retried on a clock.
     fn pump_friend_thumbs(&mut self) {
         if !std::mem::take(&mut self.friend_thumbs_live) {
-            // Home is not drawing the strip: stop protecting or asking for faces.
+            // No page is drawing faces: stop protecting or asking for them.
             self.friend_thumbs.clear();
             self.friend_thumbs_keep.clear();
             self.friend_thumb_ids_in_flight.clear();
@@ -2788,29 +2790,31 @@ impl Creblox {
         let mut missing: Vec<u64> = Vec::new();
         for (id, url) in &self.friend_thumbs {
             let url = url.trim();
-            if url.is_empty() {
-                // Roblox has not rendered this face yet (or the last answer was pending):
-                // ask for it by id, one batch for the whole strip.
-                let due = self
-                    .friend_thumb_id_tries
-                    .get(id)
-                    .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(30));
-                if *id != 0 && !self.friend_thumb_ids_in_flight.contains(id) && due {
-                    missing.push(*id);
+            // Every face the page is showing stays protected while it is on screen, whether
+            // it was loaded just now or is still on its way.
+            if !url.is_empty() {
+                keep.insert(url.to_string());
+            }
+            let action = crate::thumb_pipeline::headshot_action(
+                *id,
+                url,
+                !url.is_empty() && self.thumb_busy(url),
+                self.friend_thumb_ids_in_flight.contains(id),
+                if url.is_empty() {
+                    None
+                } else {
+                    self.friend_thumb_tries.get(url).copied()
+                },
+                self.friend_thumb_id_tries.get(id).copied(),
+                now,
+            );
+            match action {
+                crate::thumb_pipeline::HeadshotAction::Idle => {}
+                crate::thumb_pipeline::HeadshotAction::FetchUrl => {
+                    self.friend_thumb_tries.insert(url.to_string(), now);
+                    shots.push(url.to_string());
                 }
-                continue;
-            }
-            keep.insert(url.to_string());
-            if self.thumb_busy(url) {
-                continue;
-            }
-            let due = self
-                .friend_thumb_tries
-                .get(url)
-                .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(5));
-            if due {
-                self.friend_thumb_tries.insert(url.to_string(), now);
-                shots.push(url.to_string());
+                crate::thumb_pipeline::HeadshotAction::ResolveId => missing.push(*id),
             }
         }
         self.friend_thumbs_keep = keep;

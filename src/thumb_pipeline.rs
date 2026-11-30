@@ -155,6 +155,58 @@ pub fn headshots_to_retry(rows: &[(u64, String, String)]) -> Vec<u64> {
         .collect()
 }
 
+/// How long a friend face with a resolved URL waits after a failed download or an eviction
+/// before it is asked for again. A loaded face is never re-fetched.
+pub const HEADSHOT_URL_RETRY: Duration = Duration::from_secs(5);
+
+/// How long a user id waits before Roblox is asked to render its face again. Avatar renders
+/// are expensive, so a pending slot is retried far less often than a download.
+pub const HEADSHOT_ID_RETRY: Duration = Duration::from_secs(30);
+
+/// What one frame should do with one visible friend face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadshotAction {
+    /// Nothing: the face is loaded, already on the wire, or inside its retry window.
+    Idle,
+    /// The face has a URL but no texture: hand it to the download pool.
+    FetchUrl,
+    /// The face has no URL yet: ask `avatar-headshot` to render it by user id.
+    ResolveId,
+}
+
+/// Decides whether a visible friend face needs work on this frame.
+///
+/// This is the keep-alive rule shared by the Friends strip, the party row, profile headers and
+/// the friend-request list. `busy` means the URL is uploaded, downloading or waiting for an
+/// upload slot; `id_in_flight` means the user id is already in an `avatar-headshot` batch.
+/// `last_url_try` and `last_id_try` are the retry clocks, and id `0` is a picture with no user
+/// to resolve.
+pub fn headshot_action(
+    id: u64,
+    url: &str,
+    busy: bool,
+    id_in_flight: bool,
+    last_url_try: Option<Instant>,
+    last_id_try: Option<Instant>,
+    now: Instant,
+) -> HeadshotAction {
+    if url.trim().is_empty() {
+        if id == 0
+            || id_in_flight
+            || last_id_try.is_some_and(|at| now.saturating_duration_since(at) < HEADSHOT_ID_RETRY)
+        {
+            return HeadshotAction::Idle;
+        }
+        HeadshotAction::ResolveId
+    } else if busy
+        || last_url_try.is_some_and(|at| now.saturating_duration_since(at) < HEADSHOT_URL_RETRY)
+    {
+        HeadshotAction::Idle
+    } else {
+        HeadshotAction::FetchUrl
+    }
+}
+
 /// Whether two image URLs point at the same picture, ignoring the CDN's signed query.
 ///
 /// Roblox hands out a fresh `?t=...` signature every time a thumbnail is re-resolved, so a

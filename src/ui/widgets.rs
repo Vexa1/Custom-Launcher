@@ -64,6 +64,14 @@ fn thumb_owned(ctx: &egui::Context, url: &str) -> bool {
     })
 }
 
+/// Whether one of our workers already owns this URL: uploaded, downloading or queued.
+///
+/// A page that paints a picture directly (a profile header) uses this to keep egui's loader
+/// from downloading the same URL a second time while ours is on the way.
+pub fn thumb_is_owned(ctx: &egui::Context, url: &str) -> bool {
+    thumb_owned(ctx, url)
+}
+
 /// A quiet placeholder for a value that has not arrived yet.
 ///
 /// It pulses very slowly with the frame clock, so a profile that is still filling in reads

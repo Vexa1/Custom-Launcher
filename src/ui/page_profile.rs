@@ -15,6 +15,11 @@ impl Creblox {
         is_self: bool,
         acts: &mut Vec<Action>,
     ) {
+        // A profile header is not a grid row either: its face gets the same keep-alive as the
+        // Friends strip while this page is open, so a dropped or pending headshot comes back
+        // instead of staying a blank circle.
+        self.set_friend_thumbs(vec![(profile.user.id, profile.user.headshot.clone())]);
+
         let max_w = ui.available_width().min(980.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(max_w);
@@ -226,9 +231,23 @@ impl Creblox {
         let inner_size = egui::vec2(148.0, 148.0);
         let inner_rect = egui::Rect::from_center_size(center, inner_size);
         if !img_url.is_empty() {
-            egui::Image::new(img_url)
-                .corner_radius(74)
-                .paint_at(ui, inner_rect);
+            // A headshot is downloaded and uploaded by our own pool, so paint the texture we
+            // already hold instead of handing the URL to egui's loader for a second copy.
+            match thumb_texture(ui.ctx(), img_url) {
+                Some(tex) => {
+                    egui::Image::new(&tex)
+                        .corner_radius(74)
+                        .paint_at(ui, inner_rect);
+                }
+                // Ours, on its way: the circle underneath is the placeholder until it lands.
+                None if !profile.user.headshot.is_empty()
+                    && thumb_is_owned(ui.ctx(), &profile.user.headshot) => {}
+                None => {
+                    egui::Image::new(img_url)
+                        .corner_radius(74)
+                        .paint_at(ui, inner_rect);
+                }
+            }
         } else {
             let initial = profile
                 .user

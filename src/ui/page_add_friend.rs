@@ -507,7 +507,16 @@ impl Creblox {
             SocialTab::Followers | SocialTab::Following => UserCardMode::SearchOrFollow,
         };
 
+        // The request list's faces get the same keep-alive as the Friends strip: this page is
+        // the only thing that draws them, so nothing else would re-request a dropped one.
+        let faces: Vec<(u64, String)> = if active_tab == SocialTab::Requests {
+            users.iter().map(|u| (u.id, u.headshot.clone())).collect()
+        } else {
+            Vec::new()
+        };
+
         self.render_social_grid(ui, &users, mode, p, accent, accent_fg, acts);
+        self.set_friend_thumbs(faces);
 
         let has_more = active_tab != SocialTab::Friends
             && self
