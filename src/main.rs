@@ -31,6 +31,8 @@ mod home_hydrate;
 mod inventory;
 mod live_refresh;
 mod log_tail;
+mod mcp;
+mod mcp_protocol;
 mod memory_pressure;
 #[cfg(target_os = "macos")]
 mod memory_pressure_macos;
@@ -127,6 +129,14 @@ fn app_main() -> eframe::Result<()> {
     {
         crate::startup_log::set_exit_reason("keystrokes_window");
         return keystrokes_window::run();
+    }
+    // Local, opt-in, read-only MCP server on stdin/stdout. Never opens a listen socket.
+    if args.get(1).is_some_and(|a| a == "--mcp") {
+        if let Err(e) = mcp::run() {
+            log(&format!("mcp: {e}"));
+        }
+        crate::startup_log::set_exit_reason("mcp");
+        return Ok(());
     }
     if updater::try_run_quiet_apply_cli(&args) {
         crate::startup_log::set_exit_reason("quiet_apply");

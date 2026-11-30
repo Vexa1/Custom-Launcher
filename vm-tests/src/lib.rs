@@ -108,6 +108,9 @@ pub mod crash_report;
 #[path = "../../src/keystrokes.rs"]
 pub mod keystrokes;
 
+#[path = "../../src/mcp_protocol.rs"]
+pub mod mcp_protocol;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 
