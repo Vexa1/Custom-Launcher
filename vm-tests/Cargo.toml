@@ -25,7 +25,10 @@ resvg = { version = "0.45", default-features = false }
 
 # The harness compiles the real `src/ram_budget.rs`; its Windows branch reads physical memory.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 
 # `tests/stub_drift.rs` compares the stand-ins below with the real declarations.
 [dev-dependencies]
