@@ -4189,6 +4189,38 @@ impl Creblox {
                 self.extras.theme_name = name;
             }
 
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Crash reports").size(14.0).strong());
+            let crashes = crate::crash_report::report_count();
+            small_text(
+                ui,
+                if crashes == 0 {
+                    "No local crash reports. Reports stay on this machine and are never uploaded."
+                        .to_string()
+                } else {
+                    format!(
+                        "{crashes} local crash report{} in the data folder. Nothing is uploaded.",
+                        if crashes == 1 { "" } else { "s" }
+                    )
+                },
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Open reports folder").clicked() {
+                    status = match crate::crash_report::open_reports_folder() {
+                        Ok(()) => "Opened the crash reports folder.".to_string(),
+                        Err(e) => e,
+                    };
+                }
+                if crashes > 0 && ui.button("Clear reports").clicked() {
+                    status = match crate::crash_report::clear_reports() {
+                        Ok(n) => format!("Removed {n} crash report(s)."),
+                        Err(e) => e,
+                    };
+                }
+            });
+
             if !status.is_empty() {
                 ui.add_space(6.0);
                 small_text(ui, status.clone());

@@ -17,6 +17,7 @@ mod avatar_scene;
 mod avatar_sync;
 mod chart_feed;
 mod companion;
+mod crash_report;
 mod discord_rpc;
 mod extras;
 mod fastflag_profiles;
@@ -89,6 +90,7 @@ fn main() -> eframe::Result<()> {
         crate::startup_log::install();
         crate::startup_log::milestone("start");
     }
+    crate::crash_report::install();
     let result = app_main();
     crate::startup_log::exit_milestone(if result.is_ok() { 0 } else { 1 });
     result

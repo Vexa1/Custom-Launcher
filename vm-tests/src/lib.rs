@@ -102,6 +102,9 @@ pub mod fastflag_profiles;
 #[path = "../../src/theme_packs.rs"]
 pub mod theme_packs;
 
+#[path = "../../src/crash_report.rs"]
+pub mod crash_report;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 
