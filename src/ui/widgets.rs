@@ -24,7 +24,7 @@ pub fn fast_scrolling(ui: &egui::Ui) -> bool {
 // already reaches them through `use crate::ui::widgets::*`.
 pub use crate::thumbnail_cache::{
     is_owned as thumb_is_owned, publish_owned as publish_thumb_owned,
-    publish_textures as publish_thumb_textures, texture as thumb_texture,
+    texture as thumb_texture,
 };
 
 /// A quiet placeholder for a value that has not arrived yet.

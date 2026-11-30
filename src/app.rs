@@ -128,8 +128,9 @@ pub struct Creblox {
     pub thumb_owned_dirty: bool,
     /// Decoded, card-sized pixels waiting for a frame slot to be uploaded.
     pub thumb_pixels: std::collections::VecDeque<(String, egui::ColorImage)>,
-    /// Uploaded textures by image URL.
-    pub thumb_tex: HashMap<String, egui::TextureHandle>,
+    /// Uploaded textures and replacement aliases, shared live with the widgets. An upload
+    /// takes the write lock for the one URL it adds; a card only takes the read lock.
+    pub thumb_cache: crate::thumbnail_cache::SharedThumbCache,
     /// Which lane each uploaded texture came from, so gallery pictures can never evict a card
     /// thumbnail when their own budget overflows.
     pub thumb_budget: crate::thumb_pipeline::TextureBudget,
@@ -141,8 +142,6 @@ pub struct Creblox {
     pub thumb_headshots: HashSet<String>,
     /// Bytes each uploaded thumbnail texture holds, so the RAM budget is byte-accurate.
     pub thumb_bytes: HashMap<String, usize>,
-    /// Set when a texture is uploaded or dropped, so the cards' map is republished.
-    pub thumb_tex_dirty: bool,
     /// One thumbnail batch in flight; the next is taken when this one answers.
     pub thumb_in_flight: bool,
     /// Image URLs in the current download batch, so a failure can be forgotten (and asked
@@ -167,9 +166,6 @@ pub struct Creblox {
     /// When each friend id was last sent to a headshot batch, so an avatar Roblox never
     /// finishes rendering is retried on a clock instead of in a loop.
     pub friend_thumb_id_tries: HashMap<u64, Instant>,
-    /// New image URL -> the URL it replaced. A card keeps painting its old texture until the
-    /// replacement is decoded and uploaded, so a refreshed thumbnail never flashes a grey box.
-    pub thumb_aliases: crate::thumb_alias::Aliases,
     /// Set when a section button is clicked, consumed by the page scroll area.
     pub scroll_to_top: bool,
     /// Cursor, dedupe set and back-off for the charts feed's infinite scroll.
@@ -570,13 +566,12 @@ impl Creblox {
             thumb_owned: HashSet::new(),
             thumb_owned_dirty: false,
             thumb_pixels: std::collections::VecDeque::new(),
-            thumb_tex: HashMap::new(),
+            thumb_cache: crate::thumbnail_cache::new_cache(),
             thumb_budget: crate::thumb_pipeline::TextureBudget::default(),
             thumb_gallery: HashSet::new(),
             thumb_passes: HashSet::new(),
             thumb_headshots: HashSet::new(),
             thumb_bytes: HashMap::new(),
-            thumb_tex_dirty: false,
             thumb_in_flight: false,
             thumb_downloading: HashSet::new(),
             thumb_failed_at: HashMap::new(),
@@ -586,7 +581,6 @@ impl Creblox {
             friend_thumb_tries: HashMap::new(),
             friend_thumb_ids_in_flight: HashSet::new(),
             friend_thumb_id_tries: HashMap::new(),
-            thumb_aliases: crate::thumb_alias::Aliases::new(),
             scroll_to_top: false,
             chart_feed: crate::chart_feed::ChartFeed::default(),
             chart_players_box: crate::chart_feed::FilterBox::default(),
@@ -789,6 +783,7 @@ impl Creblox {
             ff_json_open: false,
             ff_err: None,
         };
+        crate::thumbnail_cache::publish_cache(&cc.egui_ctx, app.thumb_cache.clone());
         // Let a later launch (Finder, Dock, `open`, Spotlight) ask this instance to show
         // itself instead of the second process exiting with nothing on screen.
         #[cfg(target_os = "macos")]
@@ -2229,13 +2224,55 @@ impl Creblox {
                 self.wide.get(&id).map(String::as_str),
                 self.icon.get(&id).map(String::as_str),
             ],
-            |url| self.thumb_tex.contains_key(url),
+            |url| self.thumb_has_texture(url),
         )
+    }
+
+    /// Shared-cache locks. Only the UI thread writes; a poisoned lock still hands back the
+    /// cache rather than taking the launcher down.
+    fn thumb_cache_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, crate::thumbnail_cache::ThumbCache> {
+        self.thumb_cache.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn thumb_cache_write(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, crate::thumbnail_cache::ThumbCache> {
+        self.thumb_cache.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Direct residency check. A URL whose replacement alias is loaded is still not resident
+    /// under its own name, which is what the request and upload gates must keep seeing.
+    fn thumb_has_texture(&self, url: &str) -> bool {
+        self.thumb_cache_read().textures.contains_key(url)
+    }
+
+    /// Whether `url` can paint right now, either from its own texture or an alias.
+    fn thumb_resolved(&self, url: &str) -> bool {
+        let cache = self.thumb_cache_read();
+        cache.textures.contains_key(url)
+            || crate::thumb_alias::find(&cache.textures, &cache.aliases, url).is_some()
+    }
+
+    fn record_thumb_alias(&self, fresh: &str, old: &str) {
+        let mut cache = self.thumb_cache_write();
+        crate::thumb_alias::record(&mut cache.aliases, fresh, old);
+    }
+
+    fn record_thumb_media(&self, fresh: &[String], old: &[String]) {
+        let mut cache = self.thumb_cache_write();
+        crate::thumb_alias::record_media(&mut cache.aliases, fresh, old);
+    }
+
+    fn record_thumb_keyed(&self, fresh: &[(u64, String)], old: &[(u64, String)]) {
+        let mut cache = self.thumb_cache_write();
+        crate::thumb_alias::record_keyed(&mut cache.aliases, fresh, old);
     }
 
     /// Whether a URL is uploaded, waiting for an upload slot, or being downloaded.
     fn thumb_busy(&self, url: &str) -> bool {
-        self.thumb_tex.contains_key(url)
+        self.thumb_has_texture(url)
             || self.thumb_downloading.contains(url)
             || self.thumb_pixels.iter().any(|(pending, _)| pending == url)
     }
@@ -2323,7 +2360,7 @@ impl Creblox {
         let mut used: Vec<String> = Vec::new();
         for id in visible.iter().chain(lookahead.iter()) {
             for url in [self.wide.get(id), self.icon.get(id)].into_iter().flatten() {
-                if self.thumb_tex.contains_key(url) {
+                if self.thumb_has_texture(url) {
                     used.push(url.clone());
                 }
             }
@@ -2360,7 +2397,7 @@ impl Creblox {
             let Some((url, image)) = self.thumb_pixels.pop_front() else {
                 break;
             };
-            if self.thumb_tex.contains_key(&url) {
+            if self.thumb_has_texture(&url) {
                 continue;
             }
             let bytes = crate::ram_budget::texture_bytes(image.width(), image.height());
@@ -2380,9 +2417,8 @@ impl Creblox {
             } else {
                 self.thumb_budget.insert_card(&url, bytes);
             }
-            self.thumb_tex.insert(url.clone(), tex);
+            self.thumb_cache_write().textures.insert(url.clone(), tex);
             self.thumb_bytes.insert(url.clone(), bytes);
-            self.thumb_tex_dirty = true;
             uploaded += 1;
         }
         // Faces on the Friends strip are not grid rows: they are re-checked and protected
@@ -2423,9 +2459,8 @@ impl Creblox {
             // placeholder while the queue fetches it back, never a grey frame from egui's
             // loader. The fetch gate below only looks at what is actually in RAM or in
             // flight, so the eviction does not block the re-request.
-            self.thumb_tex.remove(&old);
+            self.thumb_cache_write().textures.remove(&old);
             self.thumb_bytes.remove(&old);
-            self.thumb_tex_dirty = true;
         }
         debug_assert!(
             self.thumb_budget.card_bytes() <= self.thumb_budget.card_cap(),
@@ -2491,11 +2526,8 @@ impl Creblox {
             }
         }
 
-        // 3. Publish the textures the cards may paint, and the URLs they must not hand back
-        // to egui's loader (which would download the same image again).
-        if std::mem::take(&mut self.thumb_tex_dirty) {
-            self.republish_thumbs_now();
-        }
+        // 3. Publish the URLs the cards must not hand back to egui's loader (which would
+        // download the same image again). Textures are already live in the shared cache.
         if std::mem::take(&mut self.thumb_owned_dirty) {
             widgets::publish_thumb_owned(&self.ctx, std::sync::Arc::new(self.thumb_owned.clone()));
         }
@@ -2878,26 +2910,19 @@ impl Creblox {
         }
     }
 
-    /// Republishes the texture map straight away instead of waiting for the frame's upload
-    /// pump, so a URL that just gained a replacement alias paints its old image on this very
-    /// frame rather than showing a placeholder for one.
-    fn republish_thumbs_now(&mut self) {
-        let published = crate::thumb_alias::published(&self.thumb_tex, &self.thumb_aliases);
-        crate::ui::widgets::publish_thumb_textures(&self.ctx, std::sync::Arc::new(published));
-        self.thumb_tex_dirty = false;
-    }
-
     /// Drops every decoded and uploaded thumbnail. Nothing here is on disk, so this is the
     /// whole cache.
     pub fn reset_thumb_pipeline(&mut self) {
         self.thumb_budget.clear();
-        self.thumb_tex.clear();
+        {
+            let mut cache = self.thumb_cache_write();
+            cache.textures.clear();
+            cache.aliases.clear();
+        }
         self.thumb_bytes.clear();
         self.thumb_gallery.clear();
         self.thumb_passes.clear();
         self.thumb_headshots.clear();
-        self.thumb_aliases.clear();
-        self.thumb_tex_dirty = true;
         self.thumb_pixels.clear();
         self.thumb_owned.clear();
         self.thumb_owned_dirty = true;
@@ -3149,20 +3174,9 @@ impl Creblox {
                     // A revalidation usually answers with the same gallery; when a URL does
                     // change, the hero keeps painting the picture it already shows until the
                     // replacement is decoded and uploaded.
-                    let replaced =
-                        if let Some(shown) = self.game_extra.as_ref().filter(|e| e.universe_id == uid)
-                        {
-                            crate::thumb_alias::record_media(
-                                &mut self.thumb_aliases,
-                                &ex.media,
-                                &shown.media,
-                            )
-                        } else {
-                            0
-                        };
-                    if replaced > 0 {
-                        // Published now, so this frame paints the old hero, not a placeholder.
-                        self.republish_thumbs_now();
+                    if let Some(shown) = self.game_extra.as_ref().filter(|e| e.universe_id == uid)
+                    {
+                        self.record_thumb_media(&ex.media, &shown.media);
                     }
                     if matches!(&self.page, Page::Game(cur) if cur.universe_id == uid) {
                         self.game_extra = Some(*ex);
@@ -3277,14 +3291,7 @@ impl Creblox {
                                     .iter()
                                     .map(|p| (p.id, p.thumb.clone()))
                                     .collect();
-                                let replaced = crate::thumb_alias::record_keyed(
-                                    &mut self.thumb_aliases,
-                                    &fresh,
-                                    &old,
-                                );
-                                if replaced > 0 {
-                                    self.republish_thumbs_now();
-                                }
+                                self.record_thumb_keyed(&fresh, &old);
                                 if let Some(ex) = &mut self.game_extra {
                                     ex.passes = passes;
                                     ex.passes_loaded = true;
@@ -3477,7 +3484,6 @@ impl Creblox {
                     if !logged_in {
                         continue;
                     }
-                    let mut replaced = false;
                     for (uid, url) in wide {
                         if uid == 0 || url.trim().is_empty() {
                             continue;
@@ -3486,14 +3492,9 @@ impl Creblox {
                         // A URL can already be painting an older texture through an alias;
                         // that still counts as loaded, so the next replacement bridges from
                         // the picture on screen rather than falling back to a placeholder.
-                        let loaded = cached.as_deref().is_some_and(|old| {
-                            crate::thumb_alias::find(
-                                &self.thumb_tex,
-                                &self.thumb_aliases,
-                                old,
-                            )
-                            .is_some()
-                        });
+                        let loaded = cached
+                            .as_deref()
+                            .is_some_and(|old| self.thumb_resolved(old));
                         match crate::thumb_pipeline::adopt_url(cached.as_deref(), &url, loaded) {
                             // A rotated CDN signature is the same picture: keep the entry the
                             // card already paints, with no request and no placeholder frame.
@@ -3503,13 +3504,8 @@ impl Creblox {
                                     // The card keeps the old texture until the new URL's own
                                     // is uploaded, then swaps in one frame. Touching the old
                                     // entry keeps that bridge from being the first eviction.
-                                    crate::thumb_alias::record(
-                                        &mut self.thumb_aliases,
-                                        &url,
-                                        &old,
-                                    );
+                                    self.record_thumb_alias(&url, &old);
                                     self.thumb_budget.touch_card(&old);
-                                    replaced = true;
                                 }
                                 self.wide.insert(uid, url);
                             }
@@ -3523,25 +3519,15 @@ impl Creblox {
                             continue;
                         }
                         let cached = self.icon.get(&uid).cloned();
-                        let loaded = cached.as_deref().is_some_and(|old| {
-                            crate::thumb_alias::find(
-                                &self.thumb_tex,
-                                &self.thumb_aliases,
-                                old,
-                            )
-                            .is_some()
-                        });
+                        let loaded = cached
+                            .as_deref()
+                            .is_some_and(|old| self.thumb_resolved(old));
                         match crate::thumb_pipeline::adopt_url(cached.as_deref(), &url, loaded) {
                             crate::thumb_pipeline::AdoptUrl::Keep => {}
                             crate::thumb_pipeline::AdoptUrl::Alias => {
                                 if let Some(old) = cached {
-                                    crate::thumb_alias::record(
-                                        &mut self.thumb_aliases,
-                                        &url,
-                                        &old,
-                                    );
+                                    self.record_thumb_alias(&url, &old);
                                     self.thumb_budget.touch_card(&old);
-                                    replaced = true;
                                 }
                                 self.icon.insert(uid, url);
                             }
@@ -3549,11 +3535,6 @@ impl Creblox {
                                 self.icon.insert(uid, url);
                             }
                         }
-                    }
-                    if replaced {
-                        // Before the frame draws, so the card paints its old image rather
-                        // than a placeholder for one frame.
-                        self.republish_thumbs_now();
                     }
                     self.enqueue_thumb_downloads();
                     self.thumb_in_flight = false;
@@ -3620,7 +3601,6 @@ impl Creblox {
                         continue;
                     }
                     let mut shots: Vec<String> = Vec::new();
-                    let mut aliased = false;
                     for (id, url) in rows {
                         let old = self
                             .friends
@@ -3633,16 +3613,12 @@ impl Creblox {
                             && !crate::thumb_pipeline::same_image(&old, &url)
                         {
                             // Keep painting the old face until the new one is uploaded.
-                            crate::thumb_alias::record(&mut self.thumb_aliases, &url, &old);
-                            aliased = true;
+                            self.record_thumb_alias(&url, &old);
                         }
                         if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
                             f.headshot = url.clone();
                         }
                         shots.push(url);
-                    }
-                    if aliased {
-                        self.republish_thumbs_now();
                     }
                     self.request_user_thumbs(shots);
                     self.ctx.request_repaint();
@@ -3791,7 +3767,6 @@ impl Creblox {
                                     .iter()
                                     .map(|u| (u.id, u.headshot.clone()))
                                     .collect();
-                                let mut headshots_replaced = false;
                                 for u in &mut users {
                                     if let Some(old) = prev.get(&u.id) {
                                         if u.headshot.trim().is_empty() {
@@ -3802,21 +3777,13 @@ impl Creblox {
                                             ) {
                                                 u.headshot = old.clone();
                                             } else {
-                                                crate::thumb_alias::record(
-                                                    &mut self.thumb_aliases,
-                                                    &u.headshot,
-                                                    old,
-                                                );
-                                                headshots_replaced = true;
+                                                self.record_thumb_alias(&u.headshot, old);
                                             }
                                         }
                                     }
                                 }
                                 self.friends = users;
                                 self.friends_err = None;
-                                if headshots_replaced {
-                                    self.republish_thumbs_now();
-                                }
                                 let shots: Vec<String> =
                                     self.friends.iter().map(|u| u.headshot.clone()).collect();
                                 self.request_user_thumbs(shots);
@@ -4319,7 +4286,6 @@ impl Creblox {
                         Ok((mut profile, mut friends)) => {
                             let profile_id = profile.user.id;
                             self.status.clear();
-                            let mut headshots_replaced = false;
                             if let Some(prev) = &self.me {
                                 if profile.user.headshot.trim().is_empty() {
                                     // A blank reply is not an avatar change: keep the face
@@ -4340,12 +4306,10 @@ impl Creblox {
                                         // A genuinely new avatar: the old texture keeps
                                         // painting through this alias until the new one is
                                         // uploaded, then swaps on one frame.
-                                        crate::thumb_alias::record(
-                                            &mut self.thumb_aliases,
+                                        self.record_thumb_alias(
                                             &profile.user.headshot,
                                             &prev.user.headshot,
                                         );
-                                        headshots_replaced = true;
                                         self.ctx.forget_image(&prev.user.headshot);
                                     }
                                 }
@@ -4365,12 +4329,7 @@ impl Creblox {
                                             // URL so the Friends strip stays bright.
                                             f.headshot = old.clone();
                                         } else {
-                                            crate::thumb_alias::record(
-                                                &mut self.thumb_aliases,
-                                                &f.headshot,
-                                                old,
-                                            );
-                                            headshots_replaced = true;
+                                            self.record_thumb_alias(&f.headshot, old);
                                             self.ctx.forget_image(old);
                                         }
                                     }
@@ -4382,11 +4341,6 @@ impl Creblox {
                             crate::api::save_friends_cache(&friends);
                             self.friends = friends;
                             self.friends_err = None;
-                            if headshots_replaced {
-                                // The alias must be published before the strip paints, or
-                                // the new URL falls through to egui's placeholder.
-                                self.republish_thumbs_now();
-                            }
                             let mut shots: Vec<String> =
                                 self.friends.iter().map(|u| u.headshot.clone()).collect();
                             if let Some(me) = &self.me {

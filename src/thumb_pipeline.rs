@@ -313,7 +313,7 @@ pub fn should_request(
 /// The two texture budgets share one map but never each other's evictions.
 ///
 /// Card thumbnails and Game Details gallery pictures are both `TextureHandle`s in
-/// `Creblox::thumb_tex`. They used to share one insertion queue, so opening a few game pages
+/// the shared thumbnail cache. They used to share one insertion queue, so opening a few game pages
 /// pushed card thumbnails out of the cache and every row then re-downloaded. Gallery pictures
 /// are an order of magnitude bigger, so they get their own queue and their own, smaller budget.
 #[derive(Debug, Clone)]

@@ -1,7 +1,7 @@
 //! Byte-capped texture lanes: cards are evicted by measured pixels, by least recent use.
 //!
 //! `src/thumb_pipeline.rs` is the real module, included by path. These tests model the launcher
-//! uploading card thumbnails and Game Details gallery pictures into the same `thumb_tex` map:
+//! uploading card thumbnails and Game Details gallery pictures into the same shared cache:
 //! the card lane is capped in bytes (not card count) and is least-recently-used, the gallery
 //! and pass lanes are separate, and none of them may evict another lane's pictures.
 

@@ -234,9 +234,13 @@ fn a_published_texture_is_loaded_by_url_with_the_picture_size() {
     let image = creblox_vm_tests::thumbnail_cache::decode(&png).unwrap();
     let ctx = creblox_vm_tests::egui::Context::default();
     let tex = ctx.load_texture("thumb-test", image, creblox_vm_tests::egui::TextureOptions::LINEAR);
-    let mut map = std::collections::HashMap::new();
-    map.insert("https://example.invalid/a.png".to_string(), tex);
-    creblox_vm_tests::thumbnail_cache::publish_textures(&ctx, std::sync::Arc::new(map));
+    let cache = creblox_vm_tests::thumbnail_cache::new_cache();
+    cache
+        .write()
+        .unwrap()
+        .textures
+        .insert("https://example.invalid/a.png".to_string(), tex);
+    creblox_vm_tests::thumbnail_cache::publish_cache(&ctx, cache);
     match creblox_vm_tests::thumbnail_cache::state(&ctx, "https://example.invalid/a.png") {
         creblox_vm_tests::thumbnail_cache::ThumbState::Loaded(texture) => {
             assert_eq!(texture.size(), [1, 1]);

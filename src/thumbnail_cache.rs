@@ -1,9 +1,8 @@
 //! Where thumbnail textures live between the upload pump and the widgets.
 //!
-//! The app uploads decoded pixels a few per frame and publishes the whole map here once it
-//! has changed. A card looks its image URL up and paints that `TextureHandle`; the handle
-//! itself stays owned by the app's cache for as long as the picture is resident, so a frame
-//! can never create and drop a GPU texture.
+//! The app and the widgets share one [`ThumbCache`] behind an `RwLock`. The upload pump takes
+//! the write lock only to insert or remove a single texture; a card takes the read lock for
+//! its lookup. Nothing rebuilds or clones the whole map on an upload frame.
 //!
 //! Keys are image URLs, not universe ids: one game has both a wide cover and an icon, and the
 //! gallery, pass, headshot and inventory lanes have no universe id at all. A `u64` key would
@@ -14,12 +13,22 @@
 //! The module is deliberately free of downloads, threads and I/O. It is the published view of
 //! a cache, not a loader, so everything here runs on the UI thread inside a frame.
 
+use crate::thumb_alias::Aliases;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-/// The published texture map.
-pub type ThumbTextures = Arc<HashMap<String, egui::TextureHandle>>;
+/// The textures and replacement aliases the cards may paint.
+#[derive(Default)]
+pub struct ThumbCache {
+    /// Uploaded textures by image URL.
+    pub textures: HashMap<String, egui::TextureHandle>,
+    /// New image URL -> the URL it replaced, resolved when the new texture is not ready.
+    pub aliases: Aliases,
+}
+
+/// The live cache shared by the upload pump and every widget.
+pub type SharedThumbCache = Arc<RwLock<ThumbCache>>;
 
 /// The published set of URLs the launcher downloads itself.
 pub type ThumbOwned = Arc<HashSet<String>>;
@@ -72,18 +81,33 @@ fn owned_id() -> egui::Id {
     egui::Id::NULL.with("creblox-thumb-owned")
 }
 
-pub fn publish_textures(ctx: &egui::Context, textures: ThumbTextures) {
-    ctx.data_mut(|d| d.insert_temp(texture_id(), textures));
+/// Creates the one cache the app will share with the widgets.
+pub fn new_cache() -> SharedThumbCache {
+    Arc::new(RwLock::new(ThumbCache::default()))
+}
+
+/// Makes `cache` the live cache the widgets read. The app keeps its own clone and mutates it
+/// under the write lock; there is no per-frame publication step.
+pub fn publish_cache(ctx: &egui::Context, cache: SharedThumbCache) {
+    ctx.data_mut(|d| d.insert_temp(texture_id(), cache));
 }
 
 pub fn publish_owned(ctx: &egui::Context, owned: ThumbOwned) {
     ctx.data_mut(|d| d.insert_temp(owned_id(), owned));
 }
 
+fn cache(ctx: &egui::Context) -> Option<SharedThumbCache> {
+    ctx.data(|d| d.get_temp::<SharedThumbCache>(texture_id()))
+}
+
+/// The texture to paint for `url`: its own if uploaded, otherwise the newest one along its
+/// replacement chain. This is the same direct-first-then-alias order the old published map
+/// encoded, now resolved under a read lock instead of copied into a new map.
 pub fn texture(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
-    ctx.data(|d| {
-        d.get_temp::<ThumbTextures>(texture_id())
-            .and_then(|map| map.get(url).cloned())
+    let cache = cache(ctx)?;
+    let cache = cache.read().unwrap_or_else(|e| e.into_inner());
+    cache.textures.get(url).cloned().or_else(|| {
+        crate::thumb_alias::find(&cache.textures, &cache.aliases, url).cloned()
     })
 }
 
@@ -99,7 +123,7 @@ pub fn is_owned(ctx: &egui::Context, url: &str) -> bool {
 }
 
 /// Resolves one URL to what a widget should paint. `Loaded` wins over `Pending`, so a handle
-/// that has just been published is painted on the same frame.
+/// that has just been inserted is painted on the same frame.
 pub fn state(ctx: &egui::Context, url: &str) -> ThumbState {
     if let Some(texture) = texture(ctx, url) {
         ThumbState::Loaded(texture)

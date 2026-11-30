@@ -85,8 +85,9 @@ pub fn find<'a, T>(
 }
 
 /// What the cards may paint: every uploaded texture plus a replacement alias for each replaced
-/// URL whose own texture is not uploaded yet. Built fresh on the frame the pool changed, so the
-/// swap to a decoded image lands in a single frame rather than passing through a placeholder.
+/// URL whose own texture is not uploaded yet. Kept for the VM harness; the launcher resolves
+/// aliases directly from the shared cache under its read lock.
+#[allow(dead_code)]
 pub fn published<T: Clone>(
     textures: &HashMap<String, T>,
     aliases: &Aliases,
