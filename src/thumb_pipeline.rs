@@ -15,7 +15,7 @@
 //!
 //! Everything is in RAM. No path in this module can write to disk.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -318,9 +318,14 @@ pub fn should_request(
 /// are an order of magnitude bigger, so they get their own queue and their own, smaller budget.
 #[derive(Debug, Clone)]
 pub struct TextureBudget {
-    /// Card thumbnails, oldest use first, with their real uploaded byte size.
+    /// Resident card thumbnails with their real uploaded byte size. The deque is the set of
+    /// cached cards; eviction order comes from `last_use`, not from the deque's position.
     cards: VecDeque<(String, usize)>,
     card_bytes: usize,
+    /// Last-use tick for every resident card. A touch updates one hash entry instead of
+    /// scanning the deque, so a frame with a screen full of cards stays O(cards).
+    last_use: HashMap<String, u64>,
+    next_tick: u64,
     /// The card lane's ceiling for this machine, fixed when the budget is created.
     card_cap: usize,
     passes: VecDeque<String>,
@@ -333,6 +338,8 @@ impl Default for TextureBudget {
         Self {
             cards: VecDeque::new(),
             card_bytes: 0,
+            last_use: HashMap::new(),
+            next_tick: 0,
             // Never above the desktop lane, however a future cap is reported.
             card_cap: crate::ram_budget::card_cap_bytes().min(CARD_TEXTURE_BYTES),
             passes: VecDeque::new(),
@@ -351,28 +358,40 @@ impl TextureBudget {
     /// Records an uploaded card thumbnail and its uploaded size in bytes.
     pub fn insert_card(&mut self, url: &str, bytes: usize) {
         if let Some(pos) = self.cards.iter().position(|(seen, _)| seen == url) {
-            self.card_bytes = self.card_bytes.saturating_sub(self.cards[pos].1);
-            if let Some((url, _)) = self.cards.remove(pos) {
-                self.cards.push_back((url, bytes));
-            }
-            self.card_bytes = self.card_bytes.saturating_add(bytes);
+            self.card_bytes = self
+                .card_bytes
+                .saturating_sub(self.cards[pos].1)
+                .saturating_add(bytes);
+            self.cards[pos].1 = bytes;
+            self.mark_used(url);
             return;
         }
         self.card_bytes = self.card_bytes.saturating_add(bytes);
         self.cards.push_back((url.to_string(), bytes));
+        self.mark_used(url);
     }
 
-    /// Marks a card thumbnail as just used, so it is the last one evicted.
+    /// Assigns the next tick to a card that is being inserted or re-inserted.
+    fn mark_used(&mut self, url: &str) {
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        if let Some(last) = self.last_use.get_mut(url) {
+            *last = tick;
+        } else {
+            self.last_use.insert(url.to_string(), tick);
+        }
+    }
+
+    /// Marks a resident card thumbnail as just used, so it is the last one evicted.
     ///
     /// Cards on screen are touched every frame; a row that scrolled away stops being touched
-    /// and therefore falls to the front of the eviction queue.
+    /// and therefore becomes the oldest tick in the eviction scan. No allocation or deque
+    /// movement happens here, and a touch for a card that is not resident is a no-op.
     pub fn touch_card(&mut self, url: &str) {
-        if let Some(pos) = self.cards.iter().position(|(seen, _)| seen == url) {
-            if pos + 1 != self.cards.len() {
-                if let Some(card) = self.cards.remove(pos) {
-                    self.cards.push_back(card);
-                }
-            }
+        let tick = self.next_tick;
+        self.next_tick = self.next_tick.wrapping_add(1);
+        if let Some(last) = self.last_use.get_mut(url) {
+            *last = tick;
         }
     }
 
@@ -406,6 +425,8 @@ impl TextureBudget {
     pub fn clear(&mut self) {
         self.cards.clear();
         self.card_bytes = 0;
+        self.last_use.clear();
+        self.next_tick = 0;
         self.passes.clear();
         self.gallery.clear();
         self.headshots.clear();
@@ -439,11 +460,20 @@ impl TextureBudget {
         let mut out = Vec::new();
         let mut protected = false;
         while self.card_bytes > self.card_cap {
-            let pick = self
-                .cards
-                .iter()
-                .position(|(url, _)| protected || !keep.contains(url));
-            let Some(pos) = pick else {
+            // Pick the smallest last-use tick among admissible cards. Ticks are unique, so
+            // this is exactly the order the old recency deque represented; the deque itself
+            // is only the residency set now.
+            let mut pick: Option<(usize, u64)> = None;
+            for (pos, (url, _)) in self.cards.iter().enumerate() {
+                if !protected && keep.contains(url) {
+                    continue;
+                }
+                let tick = self.last_use.get(url).copied().unwrap_or(0);
+                if pick.is_none_or(|(_, best)| tick < best) {
+                    pick = Some((pos, tick));
+                }
+            }
+            let Some((pos, _)) = pick else {
                 if protected {
                     break;
                 }
@@ -455,6 +485,7 @@ impl TextureBudget {
                 break;
             };
             self.card_bytes = self.card_bytes.saturating_sub(bytes);
+            self.last_use.remove(&old);
             out.push(old);
         }
         while self.passes.len() > PASS_TEXTURE_CAP {
