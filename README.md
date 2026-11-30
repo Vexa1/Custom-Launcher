@@ -1148,7 +1148,16 @@ Read this before editing. These are not preferences; breaking them breaks Catali
 
 ---
 
-## 8. License
+## 8. Credits
+
+The native Extras tools in 0.5.97 — URI handoff, FastFlag profiles/search, theme packs, local
+crash reports, the keystroke overlay, the read-only MCP server, the string catalog, global
+shortcuts and the release news feed — are informed by Voidstrap (KloBraticc/Voidstrap,
+[github.com/KloBraticc/Voidstrap](https://github.com/KloBraticc/Voidstrap)).
+Voidstrap is licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html); these are a
+native Rust reimplementation, and no Voidstrap binary, C# or .NET code ships in CREBLOX.
+
+## 9. License
 
 GPL-3.0-only. See `LICENSE`.
 
