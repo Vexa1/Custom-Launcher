@@ -430,6 +430,7 @@ pub struct Creblox {
 
     pub saved_accounts: Vec<StoredAccount>,
     pub fastflags: FastFlagsConfig,
+    pub extras: crate::extras::ExtrasState,
     pub ff_new_key: String,
     pub ff_new_val: String,
     pub ff_json_buf: String,
@@ -777,6 +778,7 @@ impl Creblox {
             startup_err: None,
             saved_accounts,
             fastflags,
+            extras: crate::extras::ExtrasState::default(),
             ff_new_key: String::new(),
             ff_new_val: String::new(),
             ff_json_buf: String::new(),

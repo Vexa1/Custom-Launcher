@@ -18,6 +18,8 @@ mod avatar_sync;
 mod chart_feed;
 mod companion;
 mod discord_rpc;
+mod extras;
+mod fastflag_profiles;
 mod fastflags;
 mod friend_names;
 mod game_log;

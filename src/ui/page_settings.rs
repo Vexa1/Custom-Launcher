@@ -2,28 +2,28 @@ use crate::app::Creblox;
 use crate::auth::{data_dir, save_settings, write_ids};
 use crate::discord_rpc::{PresenceContext, PresenceOptions, render_game_activity};
 use crate::fastflags::{
-    export_effective_flags_json, format_flag_value, import_custom_flags_json, parse_flag_value,
-    save_fastflags, sync_client_fastflags, LightingMode, RendererMode,
+    LightingMode, RendererMode, export_effective_flags_json, format_flag_value,
+    import_custom_flags_json, parse_flag_value, save_fastflags, sync_client_fastflags,
 };
 use crate::roblox_process::{
     apply_fps_setting, close_tray_roblox_processes, find_player, handler_status, register, restore,
 };
 use crate::theme::{
-    accent_color, apply_theme, card_frame, effective_dark_mode, is_dark_color, pal, Palette, BLUE,
-    GREEN, ORANGE, RED, THEME_PRESETS,
+    BLUE, GREEN, ORANGE, Palette, RED, THEME_PRESETS, accent_color, apply_theme, card_frame,
+    effective_dark_mode, is_dark_color, pal,
 };
 use crate::tray::set_startup;
 use crate::types::{Action, BgMode, Settings, TextColorMode};
-use crate::ui::icons::{paint as paint_icon, Icon};
+use crate::ui::icons::{Icon, paint as paint_icon};
 use crate::ui::page_login::draw_login_marquee;
 use crate::ui::update_card;
 use crate::ui::widgets::*;
-use crate::updater::{UpdateKind, CREBLOX_RELEASES_URL};
+use crate::updater::{CREBLOX_RELEASES_URL, UpdateKind};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 use std::sync::atomic::Ordering;
 
 /// Left-to-right order of the settings rail.
-pub const SETTINGS_SECTIONS: [&str; 9] = [
+pub const SETTINGS_SECTIONS: [&str; 10] = [
     "Accounts",
     "Appearance",
     "Performance",
@@ -33,10 +33,11 @@ pub const SETTINGS_SECTIONS: [&str; 9] = [
     "Discord",
     "Updates",
     "Logs",
+    "Extras",
 ];
 
 /// One 1.5 px painter icon per rail row, in `SETTINGS_SECTIONS` order.
-const SETTINGS_ICONS: [Icon; 9] = [
+const SETTINGS_ICONS: [Icon; 10] = [
     Icon::Users,
     Icon::Star,
     Icon::Charts,
@@ -46,6 +47,7 @@ const SETTINGS_ICONS: [Icon; 9] = [
     Icon::Party,
     Icon::Download,
     Icon::Terminal,
+    Icon::Check,
 ];
 
 /// Bytes as a short human string for the cache readout: `912 B`, `41.2 KB`, `17.3 MB`.
@@ -197,8 +199,13 @@ fn discord_preview(ui: &mut egui::Ui, settings: &Settings) {
                 }
                 ui.vertical(|ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(&activity.details).size(14.5).strong().color(white))
-                            .wrap(),
+                        egui::Label::new(
+                            RichText::new(&activity.details)
+                                .size(14.5)
+                                .strong()
+                                .color(white),
+                        )
+                        .wrap(),
                     );
                     ui.add(
                         egui::Label::new(RichText::new(&activity.state).size(11.5).color(muted))
@@ -230,9 +237,11 @@ fn discord_preview(ui: &mut egui::Ui, settings: &Settings) {
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(activity.small_text.as_deref().unwrap_or("CREBLOX"))
-                                        .size(9.5)
-                                        .color(muted),
+                                    RichText::new(
+                                        activity.small_text.as_deref().unwrap_or("CREBLOX"),
+                                    )
+                                    .size(9.5)
+                                    .color(muted),
                                 )
                                 .wrap(),
                             );
@@ -1061,6 +1070,10 @@ impl Creblox {
             // Logs: everything the app writes, readable and copyable in place.
             if section == 8 {
                 self.settings_logs_card(ui);
+            }
+
+            if section == 9 {
+                self.settings_extras_card(ui);
             }
             });
         });
@@ -3960,11 +3973,7 @@ fn choose_image_file() -> Option<String> {
             return None;
         }
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            None
-        } else {
-            Some(path)
-        }
+        if path.is_empty() { None } else { Some(path) }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -3973,6 +3982,147 @@ fn choose_image_file() -> Option<String> {
 }
 
 impl Creblox {
+    /// Extras: native tools ported from Voidstrap. FastFlag profiles live here because they
+    /// are a layer above the existing editor, not a second FastFlags page.
+    fn settings_extras_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut status = std::mem::take(&mut self.extras.status);
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Extras").size(17.0).strong());
+            small_text(
+                ui,
+                "Native, local-only tools. Nothing here reads Roblox memory or changes the client."
+                    .to_string(),
+            );
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("FastFlag profiles").size(14.0).strong());
+            small_text(
+                ui,
+                "Save the current custom flags under a name and switch between sets without losing the others."
+                    .to_string(),
+            );
+            ui.add_space(4.0);
+            let profiles = crate::fastflag_profiles::load_profiles();
+            let mut chosen = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.extras.profile_name)
+                        .desired_width(190.0)
+                        .hint_text("Profile name"),
+                );
+                if ui.button("Save profile").clicked() {
+                    match crate::fastflag_profiles::save_profile(
+                        &self.extras.profile_name,
+                        &self.fastflags.custom_flags,
+                    ) {
+                        Ok(name) => status = format!("Saved profile {name}."),
+                        Err(e) => status = e,
+                    }
+                }
+                if ui.button("Apply").clicked() {
+                    match crate::fastflag_profiles::load_profiles()
+                        .get(self.extras.profile_name.trim())
+                    {
+                        Some(flags) => {
+                            self.fastflags.custom_flags = flags.clone();
+                            let _ = save_fastflags(&self.fastflags);
+                            let _ = sync_client_fastflags(
+                                &self.fastflags,
+                                self.settings.target_fps,
+                                &[],
+                            );
+                            status = format!("Applied {} custom flags.", flags.len());
+                        }
+                        None => status = "No profile with that name.".to_string(),
+                    }
+                }
+                if ui.button("Delete").clicked() {
+                    match crate::fastflag_profiles::delete_profile(&self.extras.profile_name) {
+                        Ok(()) => status = "Profile deleted.".to_string(),
+                        Err(e) => status = e,
+                    }
+                }
+            });
+            if !profiles.is_empty() {
+                egui::ComboBox::from_id_salt("creblox_ff_profiles")
+                    .selected_text(if self.extras.profile_name.trim().is_empty() {
+                        "Choose a saved profile".to_string()
+                    } else {
+                        self.extras.profile_name.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for name in profiles.keys() {
+                            if ui
+                                .selectable_label(
+                                    self.extras.profile_name == *name,
+                                    format!("{name} ({} flags)", profiles[name].len()),
+                                )
+                                .clicked()
+                            {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    });
+            }
+            if let Some(name) = chosen {
+                self.extras.profile_name = name;
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("FastFlag search").size(14.0).strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.extras.flag_query)
+                    .desired_width(280.0)
+                    .hint_text("Search custom keys and values..."),
+            );
+            let matches = crate::fastflag_profiles::filter(
+                &self.fastflags.custom_flags,
+                &self.extras.flag_query,
+            );
+            let mut remove = None;
+            if matches.is_empty() {
+                small_text(ui, "No custom flag matches this search.".to_string());
+            } else {
+                for (key, value) in matches.iter().take(12) {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(*key)
+                                .font(crate::theme::font_tabular(11.0))
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format_flag_value(value))
+                                .font(crate::theme::font_tabular(11.0))
+                                .color(p.muted),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some((*key).clone());
+                        }
+                    });
+                }
+                if matches.len() > 12 {
+                    small_text(ui, format!("{} more matches; narrow the search.", matches.len() - 12));
+                }
+            }
+            if let Some(key) = remove {
+                self.fastflags.custom_flags.remove(&key);
+                let _ = save_fastflags(&self.fastflags);
+                let _ = sync_client_fastflags(&self.fastflags, self.settings.target_fps, &[]);
+                status = format!("Removed {key}.");
+            }
+
+            if !status.is_empty() {
+                ui.add_space(6.0);
+                small_text(ui, status.clone());
+            }
+        });
+        self.extras.status = status;
+    }
+
     /// Logs page: one virtualized, colour-coded tail of the app and overlay logs, with a
     /// level filter, search, copy, folder, refresh and auto-scroll.
     fn settings_logs_card(&mut self, ui: &mut egui::Ui) {

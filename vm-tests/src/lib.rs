@@ -96,6 +96,9 @@ pub mod startup_log;
 #[path = "../../src/uri_handoff.rs"]
 pub mod uri_handoff;
 
+#[path = "../../src/fastflag_profiles.rs"]
+pub mod fastflag_profiles;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 
