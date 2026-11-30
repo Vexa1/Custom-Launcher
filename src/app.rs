@@ -2497,6 +2497,12 @@ impl Creblox {
         }
         // After the uploads, so a frame that decoded a burst can never end above the cap.
         self.enforce_image_ram_budget();
+        // A slow tick while a batch is on the wire: the worker wakes the UI when it finishes,
+        // but this keeps a missed wake-up from freezing the pending placeholders.
+        if self.thumb_in_flight {
+            self.ctx
+                .request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     /// Hands every resolved thumbnail URL that we do not already have to the download pool.

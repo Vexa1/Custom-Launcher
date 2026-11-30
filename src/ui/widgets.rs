@@ -20,57 +20,12 @@ pub fn fast_scrolling(ui: &egui::Ui) -> bool {
         .unwrap_or(false)
 }
 
-/// Where the downloaded thumbnail textures live between the app and the cards.
-///
-/// The app uploads decoded pixels a few per frame and publishes the whole map here once it
-/// has changed; a card looks its image URL up and paints that texture. Keying by URL (not
-/// by universe id) means one entry serves both the wide cover and the icon of a card.
-pub type ThumbTextures = std::sync::Arc<std::collections::HashMap<String, egui::TextureHandle>>;
-
-fn thumb_tex_id() -> egui::Id {
-    egui::Id::NULL.with("creblox-thumb-textures")
-}
-
-fn thumb_owned_id() -> egui::Id {
-    egui::Id::NULL.with("creblox-thumb-owned")
-}
-
-pub fn publish_thumb_textures(ctx: &egui::Context, textures: ThumbTextures) {
-    ctx.data_mut(|d| d.insert_temp(thumb_tex_id(), textures));
-}
-
-pub fn thumb_texture(ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
-    ctx.data(|d| {
-        d.get_temp::<ThumbTextures>(thumb_tex_id())
-            .and_then(|map| map.get(url).cloned())
-    })
-}
-
-/// Publishes the set of image URLs the launcher downloads itself.
-///
-/// A URL in this set is never handed back to egui's image loader: the card shows its
-/// placeholder until our texture arrives, so nothing is fetched twice.
-pub fn publish_thumb_owned(
-    ctx: &egui::Context,
-    owned: std::sync::Arc<std::collections::HashSet<String>>,
-) {
-    ctx.data_mut(|d| d.insert_temp(thumb_owned_id(), owned));
-}
-
-fn thumb_owned(ctx: &egui::Context, url: &str) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<std::sync::Arc<std::collections::HashSet<String>>>(thumb_owned_id())
-            .is_some_and(|set| set.contains(url))
-    })
-}
-
-/// Whether one of our workers already owns this URL: uploaded, downloading or queued.
-///
-/// A page that paints a picture directly (a profile header) uses this to keep egui's loader
-/// from downloading the same URL a second time while ours is on the way.
-pub fn thumb_is_owned(ctx: &egui::Context, url: &str) -> bool {
-    thumb_owned(ctx, url)
-}
+// The published cache lives in its own module; these names are re-exported because every page
+// already reaches them through `use crate::ui::widgets::*`.
+pub use crate::thumbnail_cache::{
+    is_owned as thumb_is_owned, publish_owned as publish_thumb_owned,
+    publish_textures as publish_thumb_textures, texture as thumb_texture,
+};
 
 /// A quiet placeholder for a value that has not arrived yet.
 ///
@@ -112,6 +67,7 @@ pub fn thumb_styled_with_video(
     size: Vec2,
     radius: u8,
     bordered: bool,
+    loader_fallback: bool,
 ) -> egui::Response {
     let p = pal(ui);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -154,9 +110,9 @@ pub fn thumb_styled_with_video(
             );
         } else {
             if let Some(u) = url.filter(|u| !u.is_empty()) {
-                match thumb_texture(ui.ctx(), u) {
+                match crate::thumbnail_cache::state(ui.ctx(), u) {
                     // Downloaded, decoded and uploaded by our own worker pool.
-                    Some(tex) => {
+                    crate::thumbnail_cache::ThumbState::Loaded(tex) => {
                         painted = true;
                         egui::Image::new(&tex)
                             .corner_radius(radius)
@@ -164,9 +120,11 @@ pub fn thumb_styled_with_video(
                     }
                     // Ours, on its way: keep the placeholder. Falling through to egui's
                     // loader here would download the same image a second time.
-                    None if thumb_owned(ui.ctx(), u) => {}
-                    // Not ours (a page that still uses the URL path): let egui load it.
-                    None => {
+                    crate::thumbnail_cache::ThumbState::Pending => {}
+                    crate::thumbnail_cache::ThumbState::Failed if !loader_fallback => {}
+                    // Not ours, and the caller allows it (a page that still uses the URL
+                    // path): let egui load it.
+                    crate::thumbnail_cache::ThumbState::Failed => {
                         painted = true;
                         egui::Image::new(u.as_str())
                             .corner_radius(radius)
@@ -218,7 +176,7 @@ pub fn thumb_styled(
     radius: u8,
     bordered: bool,
 ) -> egui::Response {
-    thumb_styled_with_video(ui, url, None, false, size, radius, bordered)
+    thumb_styled_with_video(ui, url, None, false, size, radius, bordered, true)
 }
 
 pub fn thumb(ui: &mut egui::Ui, url: Option<&String>, size: Vec2, radius: u8) -> egui::Response {
@@ -474,8 +432,19 @@ pub fn game_card(
                 None => (None, false),
             };
 
-            let a =
-                thumb_styled_with_video(ui, thumb_url, video_tex, is_loading, thumb_size, 8, false);
+            // A game cover always belongs to the launcher's own pipeline. Never hand it back
+            // to egui's loader: that would fetch the same image twice and swap one texture
+            // for the other as the two arrive, which reads as a one-frame flicker.
+            let a = thumb_styled_with_video(
+                ui,
+                thumb_url,
+                video_tex,
+                is_loading,
+                thumb_size,
+                8,
+                false,
+                false,
+            );
             let gp = pal(ui);
             let prev_hover = ui
                 .ctx()
@@ -675,13 +644,20 @@ pub fn wide_grid_with_width(
     let visible =
         crate::chart_feed::visible_rows(clip.top(), clip.bottom(), top_row, row_h, gap, row_count);
     let mut measured = cached_h;
-    for (idx, row) in games.chunks(cols).enumerate() {
-        if idx > 0 {
+    // Only the window is built. The rows above and below it are reserved as two single
+    // blocks, so a 10,000-row feed costs the same layout work per frame as a one-screen
+    // feed. This is `ScrollArea::show_rows` in substance, kept inside the page's one
+    // vertical scroll area so the Home carousels above it keep their own scroll state.
+    let step = row_h + gap;
+    if visible.start > 0 {
+        ui.add_space(visible.start as f32 * step);
+    }
+    let start = (visible.start * cols).min(games.len());
+    let end = (visible.end * cols).min(games.len());
+    for (offset, row) in games[start..end].chunks(cols).enumerate() {
+        let idx = visible.start + offset;
+        if idx > visible.start {
             ui.add_space(gap);
-        }
-        if !visible.contains(&idx) {
-            ui.add_space(row_h);
-            continue;
         }
         // A row inside the viewport is what the user is looking at; the rows either side
         // are the lookahead band. Both are reported, and the queue serves the first lane
@@ -702,6 +678,9 @@ pub fn wide_grid_with_width(
         if h > 0.0 {
             measured = Some(h);
         }
+    }
+    if visible.end < row_count {
+        ui.add_space((row_count - visible.end) as f32 * step);
     }
     if measured != cached_h {
         if let Some(h) = measured {

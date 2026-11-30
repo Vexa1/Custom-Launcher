@@ -162,7 +162,10 @@ fn a_few_textures_are_uploaded_per_frame() {
         (6..=8).contains(&UPLOADS_PER_FRAME),
         "the spec asks for 6-8 uploads per frame"
     );
-    assert!(WORKERS >= 8 && WORKERS <= 12, "8-12 download connections");
+    assert!(
+        (4..=6).contains(&WORKERS),
+        "four download connections leave the UI and old Wi-Fi headroom"
+    );
     assert_eq!(
         CARD_TEXTURE_BYTES,
         64 * 1024 * 1024,

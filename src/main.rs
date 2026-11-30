@@ -50,6 +50,7 @@ mod server_hop;
 #[allow(dead_code)]
 mod telemetry;
 mod theme;
+mod thumbnail_cache;
 mod thumb_alias;
 mod thumb_pipeline;
 mod tray;

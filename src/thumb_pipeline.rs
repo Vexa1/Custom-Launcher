@@ -27,10 +27,10 @@ pub const MAX_BATCH: usize = 100;
 /// handful per frame is not, and the queue is drained in a few frames either way.
 pub const UPLOADS_PER_FRAME: usize = 6;
 
-/// Concurrent CDN downloads. Eight keeps the shared agent's connection pool busy without
-/// opening a socket per image, and is what a mid-2012 MacBook Pro's Wi-Fi can feed while the
-/// UI thread keeps drawing.
-pub const WORKERS: usize = 8;
+/// Concurrent CDN downloads. Four keeps the shared agent's connection pool busy without
+/// opening a socket per image, and leaves the UI thread - and the old Wi-Fi of a mid-2012
+/// MacBook Pro - breathing room while a row of cards arrives.
+pub const WORKERS: usize = 4;
 
 /// Rows built above and below the viewport, so a flick scroll finds its thumbnails already
 /// on their way.
