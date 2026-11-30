@@ -195,6 +195,16 @@ fn the_row_parser_skips_junk_and_keeps_order() {
 }
 
 #[test]
+fn a_display_only_friend_survives_the_cache() {
+    // The old filter required `name`, so a display-only row vanished from the cache and the
+    // strip fell back to "Player" until the next network answer. Either field is usable.
+    assert!(friend_names::cache_row_usable("", "Builder Man"));
+    assert!(friend_names::cache_row_usable("builderman", ""));
+    assert!(!friend_names::cache_row_usable("", ""));
+    assert!(!friend_names::cache_row_usable("   ", "  "));
+}
+
+#[test]
 fn the_label_rule_is_display_then_username_then_placeholder() {
     assert_eq!(friend_names::label("Builder Man", "builderman"), "Builder Man");
     assert_eq!(friend_names::label("", "builderman"), "builderman");

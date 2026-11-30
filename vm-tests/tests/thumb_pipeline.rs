@@ -5,8 +5,9 @@ use std::collections::HashSet;
 
 use creblox_vm_tests::chart_feed::visible_rows;
 use creblox_vm_tests::thumb_pipeline::{
-    chunks, ThumbQueue, CARD_TEXTURE_BYTES, ICON_REQUEST, ICON_TARGET, LOOKAHEAD_ROWS,
-    MAX_BATCH, UPLOADS_PER_FRAME, WIDE_REQUEST, WIDE_TARGET, WORKERS,
+    chunks, failed_retry_ready, ThumbQueue, CARD_TEXTURE_BYTES, FAILED_RETRY, ICON_REQUEST,
+    ICON_TARGET, LOOKAHEAD_ROWS, MAX_BATCH, UPLOADS_PER_FRAME, WIDE_REQUEST, WIDE_TARGET,
+    WORKERS,
 };
 
 // ---------------------------------------------------------------------------
@@ -194,6 +195,54 @@ fn a_png_thumbnail_becomes_an_opaque_color_image() {
         "the pixel is opaque, not a transparent placeholder: {:?}",
         decoded.pixels[0]
     );
+}
+
+#[test]
+fn a_failed_download_is_not_owned_forever_and_retries_after_the_window() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    assert!(
+        failed_retry_ready(None, now, FAILED_RETRY),
+        "a URL that never failed is always requestable"
+    );
+    assert!(
+        !failed_retry_ready(Some(now), now, FAILED_RETRY),
+        "a URL that just failed must not spin the queue"
+    );
+    assert!(
+        failed_retry_ready(
+            Some(now - Duration::from_secs(11)),
+            now,
+            FAILED_RETRY
+        ),
+        "after the window the same URL is requested again"
+    );
+}
+
+#[test]
+fn a_published_texture_is_loaded_by_url_with_the_picture_size() {
+    // A raw-bytes ColorImage would have as many pixels as the PNG has bytes. Publishing a
+    // decoded 1x1 picture and reading it back proves the widget's lookup sees [1, 1].
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let image = creblox_vm_tests::thumbnail_cache::decode(&png).unwrap();
+    let ctx = creblox_vm_tests::egui::Context::default();
+    let tex = ctx.load_texture("thumb-test", image, creblox_vm_tests::egui::TextureOptions::LINEAR);
+    let mut map = std::collections::HashMap::new();
+    map.insert("https://example.invalid/a.png".to_string(), tex);
+    creblox_vm_tests::thumbnail_cache::publish_textures(&ctx, std::sync::Arc::new(map));
+    match creblox_vm_tests::thumbnail_cache::state(&ctx, "https://example.invalid/a.png") {
+        creblox_vm_tests::thumbnail_cache::ThumbState::Loaded(texture) => {
+            assert_eq!(texture.size(), [1, 1]);
+        }
+        _ => panic!("an uploaded URL must resolve to Loaded"),
+    }
 }
 
 #[test]

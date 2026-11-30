@@ -83,6 +83,19 @@ pub const HEADSHOT_ATTEMPTS: usize = 4;
 /// dropped (and its URLs forgotten) so it is re-requested instead of decoded into RAM.
 pub const MAX_PENDING_IMAGES: usize = 48;
 
+/// A download that failed stops owning its URL. The card falls back for that frame, and the
+/// same URL is retried only after this window, so a broken CDN reply cannot spin the queue.
+pub const FAILED_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a failed URL may be requested again. `None` means it never failed.
+pub fn failed_retry_ready(
+    failed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    window: std::time::Duration,
+) -> bool {
+    failed_at.is_none_or(|at| now.saturating_duration_since(at) >= window)
+}
+
 /// Decoded pixels that may wait for an upload slot, in bytes: the space the RAM budget
 /// reserves for this queue. The count cap alone lets 48 gallery-size pictures (96 MB) pile up,
 /// which is more than the whole low-memory image budget.

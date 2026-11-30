@@ -34,6 +34,12 @@ impl FriendName {
     }
 }
 
+/// Whether a cached friend row can still render a real label. A row with either field is
+/// usable; only rows with both empty would fall back to "Player" and must be dropped.
+pub fn cache_row_usable(name: &str, display: &str) -> bool {
+    !name.trim().is_empty() || !display.trim().is_empty()
+}
+
 /// The label rule, shared by the bubble and the tooltip.
 pub fn label<'a>(display: &'a str, name: &'a str) -> &'a str {
     if !display.trim().is_empty() {

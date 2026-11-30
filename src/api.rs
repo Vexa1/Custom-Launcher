@@ -4218,7 +4218,7 @@ pub fn save_friends_cache(friends: &[User]) {
     }
     let rows: Vec<Value> = friends
         .iter()
-        .filter(|f| !f.name.is_empty() || !f.display.is_empty())
+        .filter(|f| crate::friend_names::cache_row_usable(&f.name, &f.display))
         .map(|f| {
             serde_json::json!({
                 "id": f.id,
@@ -4258,7 +4258,7 @@ pub fn load_friends_cache() -> Vec<User> {
         })
         // Skip rows with neither name field: they can only render as "Player". A display
         // name alone is still a usable label, so it must survive the cache.
-        .filter(|u: &User| !u.name.is_empty() || !u.display.is_empty())
+        .filter(|u: &User| crate::friend_names::cache_row_usable(&u.name, &u.display))
         .collect()
 }
 

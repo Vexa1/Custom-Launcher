@@ -148,6 +148,9 @@ pub struct Creblox {
     /// Image URLs in the current download batch, so a failure can be forgotten (and asked
     /// for again) instead of leaving a card on its placeholder forever.
     pub thumb_downloading: HashSet<String>,
+    /// URLs whose download/decode failed, and when. They stop being owned immediately (the
+    /// card may fall back), and are requested again after `FAILED_RETRY`.
+    pub thumb_failed_at: HashMap<String, Instant>,
     /// The Friends strip's faces for this frame: user id plus the resolved headshot URL.
     /// Set by `page_home`; they are not grid rows, so the vertical viewport never prunes them.
     pub friend_thumbs: Vec<(u64, String)>,
@@ -576,6 +579,7 @@ impl Creblox {
             thumb_tex_dirty: false,
             thumb_in_flight: false,
             thumb_downloading: HashSet::new(),
+            thumb_failed_at: HashMap::new(),
             friend_thumbs: Vec::new(),
             friend_thumbs_live: false,
             friend_thumbs_keep: HashSet::new(),
@@ -2497,6 +2501,11 @@ impl Creblox {
         }
         // After the uploads, so a frame that decoded a burst can never end above the cap.
         self.enforce_image_ram_budget();
+        // A failed URL is retried after its window. This is also what ends the permanent
+        // `Pending` state that a dropped batch used to leave on a card.
+        if !self.thumb_failed_at.is_empty() {
+            self.enqueue_thumb_downloads();
+        }
         // A slow tick while a batch is on the wire: the worker wakes the UI when it finishes,
         // but this keeps a missed wake-up from freezing the pending placeholders.
         if self.thumb_in_flight {
@@ -2512,8 +2521,15 @@ impl Creblox {
         // A texture that is already uploaded is never downloaded again, even if its "owned"
         // bookkeeping was dropped somewhere: the picture on screen is what matters. A URL
         // already being fetched is not started twice either.
+        let now = Instant::now();
         let wanted = |url: &String, app: &Self| {
-            !url.trim().is_empty() && !app.thumb_busy(url)
+            !url.trim().is_empty()
+                && !app.thumb_busy(url)
+                && crate::thumb_pipeline::failed_retry_ready(
+                    app.thumb_failed_at.get(url).copied(),
+                    now,
+                    crate::thumb_pipeline::FAILED_RETRY,
+                )
         };
         // Walk the visible ids, not every resolved URL ever seen: this runs whenever a
         // download slot frees up, so a 20 000-game map must not be scanned per frame.
@@ -2528,6 +2544,7 @@ impl Creblox {
                 if wanted(url, self) {
                     // Ownership survives an eviction so the widget keeps our placeholder
                     // while this URL is fetched again; it must not gate the fetch itself.
+                    self.thumb_failed_at.remove(url);
                     self.thumb_owned.insert(url.clone());
                     jobs.push((*uid, url.clone(), target));
                 }
@@ -2884,6 +2901,7 @@ impl Creblox {
         self.thumb_pixels.clear();
         self.thumb_owned.clear();
         self.thumb_owned_dirty = true;
+        self.thumb_failed_at.clear();
         self.thumb_queue.clear();
         self.thumb_visible_ids.clear();
         if let Ok(mut alive) = self.thumb_viewport.lock() {
@@ -3549,8 +3567,13 @@ impl Creblox {
                         batch.iter().map(|(_, url, _)| url.as_str()).collect();
                     // A failed URL stays owned: the card keeps our placeholder instead of
                     // falling into egui's loader, and the retry gate asks for it again.
+                    let now = Instant::now();
                     for url in std::mem::take(&mut self.thumb_downloading) {
                         if !got.contains(url.as_str()) {
+                            // It is not ours any more: `ThumbState` must be `Failed`, not a
+                            // `Pending` that never uploads. The timestamp is the retry gate.
+                            self.thumb_failed_at.insert(url.clone(), now);
+                            self.thumb_owned.remove(&url);
                             self.thumb_owned_dirty = true;
                         }
                     }
