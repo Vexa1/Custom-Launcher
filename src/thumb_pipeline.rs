@@ -72,6 +72,15 @@ pub const PASS_TEXTURE_CAP: usize = 12;
 pub const HEADSHOT_TARGET: [u32; 2] = [150, 150];
 pub const HEADSHOT_TEXTURE_CAP: usize = 64;
 
+/// Friend bubbles kept ready to the right of the Home strip's clip. Horizontal scrolling then
+/// finds its faces already uploaded, exactly like the grid's lookahead rows.
+pub const FRIEND_LOOKAHEAD: usize = 12;
+
+/// How many times an `avatar-headshot` slot is asked for again while Roblox reports it
+/// `Pending`. Roblox renders a 150x150 face on demand, so the first answer for a friend whose
+/// avatar just changed is routinely empty - and asking once is what left the strip grey.
+pub const HEADSHOT_ATTEMPTS: usize = 4;
+
 /// Decoded `ColorImage`s that may wait for an upload slot. Past this the newest batch is
 /// dropped (and its URLs forgotten) so it is re-requested instead of decoded into RAM.
 pub const MAX_PENDING_IMAGES: usize = 48;
@@ -124,6 +133,26 @@ pub fn still_wanted(id: u64, viewport: &Viewport) -> bool {
         .lock()
         .map(|alive| alive.contains(&id))
         .unwrap_or(true)
+}
+
+/// Whether one `avatar-headshot` row is still waiting on Roblox's renderer.
+///
+/// A pending slot answers with `state: "Pending"` and an empty `imageUrl`. Treating that as
+/// "this user has no picture" is what let a whole Friends strip settle on grey circles; the
+/// slot has to be asked for again instead.
+pub fn headshot_pending(state: &str, url: &str) -> bool {
+    url.trim().is_empty() || state.trim().eq_ignore_ascii_case("pending")
+}
+
+/// The ids in one `avatar-headshot` answer that must be re-requested.
+///
+/// `rows` is `(user id, state, imageUrl)` exactly as Roblox reports it. Order follows the
+/// answer, so a retry asks for faces in the same order the strip draws them.
+pub fn headshots_to_retry(rows: &[(u64, String, String)]) -> Vec<u64> {
+    rows.iter()
+        .filter(|(id, state, url)| *id != 0 && headshot_pending(state, url))
+        .map(|(id, _, _)| *id)
+        .collect()
 }
 
 /// Whether two image URLs point at the same picture, ignoring the CDN's signed query.
@@ -306,7 +335,18 @@ impl TextureBudget {
     /// through a long feed drops the rows behind the user and never blanks a card in front of
     /// them. The byte cap is still hard: when the protected set alone is over it, the oldest
     /// on-screen picture goes too rather than letting the cache grow.
-    pub fn evictions_keeping(&mut self, keep: &HashSet<String>) -> Vec<String> {
+    /// Also protecting the friend headshots the Home strip is drawing.
+    ///
+    /// Friends are not grid rows: their faces are never re-queued by a card walk, so an
+    /// evicted one would stay a grey circle until the next friends refresh. `keep_headshots`
+    /// holds every face the strip is showing (and its horizontal lookahead), and the lane
+    /// walks past those while it is over its cap. The cap is still hard: when every face in
+    /// the lane is on screen the oldest one goes too, rather than letting the lane grow.
+    pub fn evictions_keeping_with(
+        &mut self,
+        keep: &HashSet<String>,
+        keep_headshots: &HashSet<String>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let mut protected = false;
         while self.card_bytes > CARD_TEXTURE_BYTES {
@@ -339,8 +379,15 @@ impl TextureBudget {
             }
         }
         while self.headshots.len() > HEADSHOT_TEXTURE_CAP {
-            if let Some(old) = self.headshots.pop_front() {
+            let pos = self
+                .headshots
+                .iter()
+                .position(|url| !keep_headshots.contains(url))
+                .unwrap_or(0);
+            if let Some(old) = self.headshots.remove(pos) {
                 out.push(old);
+            } else {
+                break;
             }
         }
         out

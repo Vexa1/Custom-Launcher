@@ -29,6 +29,15 @@ impl Creblox {
         });
         ui.add_space(crate::theme::SPACE_3);
 
+        // Every face the strip is showing (and a screen of them to the right) is reported to
+        // the app. Friends are not rows in the vertical game grid, so this is what keeps
+        // their headshots out of the grid's viewport pruning and eviction.
+        let mut faces: Vec<(u64, String)> = Vec::new();
+        if let Some(party) = &self.party_state {
+            for m in &party.members {
+                faces.push((m.user.id, m.user.headshot_url.clone()));
+            }
+        }
         egui::ScrollArea::horizontal()
             .id_salt("friends")
             .auto_shrink([false, true])
@@ -36,6 +45,11 @@ impl Creblox {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = crate::theme::SPACE_3;
                     let clip = ui.clip_rect();
+                    // A little further right than the clip: horizontal scrolling should find
+                    // the next handful of faces already loaded.
+                    let wanted_to = clip.right()
+                        + crate::thumb_pipeline::FRIEND_LOOKAHEAD as f32
+                            * (BUBBLE_W + crate::theme::SPACE_3);
                     let add_bubble = bubble(ui, None, "Add Friend", "", 0, true, false)
                         .on_hover_text("Search and add friends on Roblox");
                     if add_bubble.clicked() {
@@ -46,6 +60,9 @@ impl Creblox {
                         // and an avatar texture request every frame. Reserve its cell and
                         // skip it, the same way the game rows cull their cards.
                         let left = ui.cursor().min.x;
+                        if left < wanted_to {
+                            faces.push((f.id, f.headshot.clone()));
+                        }
                         if left >= clip.right() || left + BUBBLE_W <= clip.left() {
                             ui.allocate_exact_size(egui::vec2(BUBBLE_W, BUBBLE_H), Sense::hover());
                             continue;
@@ -139,6 +156,7 @@ impl Creblox {
                     }
                 });
             });
+        self.set_friend_thumbs(faces);
         if let Some(e) = &self.friends_err {
             ui.colored_label(crate::theme::text_ink(ui, RED), format!("Could not load friends: {e}"));
         }

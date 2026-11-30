@@ -757,6 +757,9 @@ pub enum Msg {
     /// Decoded, card-sized thumbnails from the download pool: `(imageUrl, pixels)`. Pixels
     /// are uploaded a few per frame, never all at once.
     ThumbPixels(Vec<(u64, String, egui::ColorImage)>),
+    /// Headshots resolved by user id for the Friends strip: `(user id, image URL)`. A
+    /// freshly rendered avatar answers `Pending` on the first call and is retried there.
+    Headshots(Vec<(u64, String)>),
     BioSaved(Result<String, String>),
     FriendProfile(u64, Result<FriendProfile, String>),
     FriendSearchResult(bool, Result<UserSearchPage, String>),

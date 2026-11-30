@@ -32,7 +32,7 @@ fn fifteen_hundred_thumbnails_never_take_the_cache_past_64_mb() {
         budget.insert_card(&card(i), THUMB_BYTES);
         // The grid is showing the last 24 cards it built; everything before scrolled away.
         let keep: HashSet<String> = (i.saturating_sub(23)..=i).map(card).collect();
-        let evicted = budget.evictions_keeping(&keep);
+        let evicted = budget.evictions_keeping_with(&keep, &HashSet::new());
         assert!(
             evicted.iter().all(|url| !keep.contains(url)),
             "evicted a card that is still on screen at card {i}"
@@ -55,7 +55,7 @@ fn the_row_on_screen_survives_a_scroll_the_rows_behind_it_do_not() {
     let mut budget = TextureBudget::default();
     for i in 0..400 {
         budget.insert_card(&card(i), THUMB_BYTES);
-        budget.evictions_keeping(&HashSet::new());
+        budget.evictions_keeping_with(&HashSet::new(), &HashSet::new());
     }
     assert!(budget.card_bytes() <= CARD_TEXTURE_BYTES);
 
@@ -64,7 +64,7 @@ fn the_row_on_screen_survives_a_scroll_the_rows_behind_it_do_not() {
     let mut evicted_all: HashSet<String> = HashSet::new();
     for i in 400..520 {
         budget.insert_card(&card(i), THUMB_BYTES);
-        let evicted = budget.evictions_keeping(&keep);
+        let evicted = budget.evictions_keeping_with(&keep, &HashSet::new());
         assert!(
             evicted.iter().all(|url| !keep.contains(url)),
             "an on-screen card was evicted at card {i}"
@@ -88,7 +88,7 @@ fn the_cap_is_hard_even_when_every_cached_card_is_on_screen() {
         budget.insert_card(&card(i), THUMB_BYTES);
     }
     let keep: HashSet<String> = (0..300).map(card).collect();
-    let evicted = budget.evictions_keeping(&keep);
+    let evicted = budget.evictions_keeping_with(&keep, &HashSet::new());
     assert!(!evicted.is_empty(), "75 MB of visible cards is over the cap");
     assert!(
         budget.card_bytes() <= CARD_TEXTURE_BYTES,

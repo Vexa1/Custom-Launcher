@@ -19,7 +19,7 @@ use creblox_vm_tests::thumb_pipeline::{
 const RETRY: Duration = Duration::from_secs(10);
 
 fn evictions(budget: &mut TextureBudget) -> Vec<String> {
-    budget.evictions_keeping(&HashSet::new())
+    budget.evictions_keeping_with(&HashSet::new(), &HashSet::new())
 }
 
 fn old_url(id: u64) -> String {

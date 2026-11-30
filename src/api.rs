@@ -1932,7 +1932,22 @@ pub fn download_thumbnails(
     decode_images(items, true, Some(viewport))
 }
 
-/// Downloads and decodes pictures that are not tied to a grid row (store passes, headshots).
+/// Downloads friend and party headshots.
+///
+/// A headshot is not a grid row, so it is handed to the decode workers as id `0`: the vertical
+/// viewport gate never drops a face because the game grid below the Friends strip scrolled.
+pub fn download_headshots(items: Vec<(String, [u32; 2])>) -> Vec<(u64, String, egui::ColorImage)> {
+    decode_images(
+        items
+            .into_iter()
+            .map(|(url, target)| (0, url, target))
+            .collect(),
+        true,
+        None,
+    )
+}
+
+/// Downloads and decodes pictures that are not tied to a grid row (store passes).
 pub fn download_pictures(items: Vec<(String, [u32; 2])>) -> Vec<(u64, String, egui::ColorImage)> {
     decode_images(
         items
@@ -2193,6 +2208,59 @@ pub fn fill_names(users: &mut [User], cookie: Option<&str>) {
     for (i, row) in rows {
         apply_name(&mut users[i], &row);
     }
+}
+
+/// Resolves friend headshots, one `avatar-headshot` call per 100 user ids.
+///
+/// A friend's face is not always in the friends payload: freshly requested avatars answer
+/// `state: "Pending"` with no `imageUrl`, and the Friends strip used to inherit that blank
+/// until the next refresh. Every slot is asked for again here, with a short backoff, and each
+/// ready face is returned so the strip can download it straight away.
+pub fn resolve_headshots(ids: Vec<u64>) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut pending = ids;
+    for attempt in 0..crate::thumb_pipeline::HEADSHOT_ATTEMPTS {
+        if pending.is_empty() {
+            break;
+        }
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(250 * attempt as u64));
+        }
+        let mut again = Vec::new();
+        for batch in crate::thumb_pipeline::chunks(&pending, crate::thumb_pipeline::MAX_BATCH) {
+            let mut answered: HashSet<u64> = HashSet::new();
+            let mut rows: Vec<(u64, String, String)> = Vec::new();
+            if let Ok(v) = get_json(&format!(
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={}&size=150x150&format=Png&isCircular=false",
+                join(&batch)
+            )) {
+                for d in v["data"].as_array().into_iter().flatten() {
+                    let Some(id) = d["targetId"].as_u64() else {
+                        continue;
+                    };
+                    answered.insert(id);
+                    rows.push((id, str_of(&d["state"]), str_of(&d["imageUrl"])));
+                }
+            }
+            for (id, state, url) in &rows {
+                if !crate::thumb_pipeline::headshot_pending(state, url) && !url.trim().is_empty()
+                {
+                    out.push((*id, url.clone()));
+                }
+            }
+            // A chunk that failed outright, or an answer that skipped an id, is retried
+            // exactly like a pending slot instead of being remembered as "no face".
+            let mut unresolved = crate::thumb_pipeline::headshots_to_retry(&rows);
+            for id in batch {
+                if !answered.contains(&id) && !unresolved.contains(&id) {
+                    unresolved.push(id);
+                }
+            }
+            again.extend(unresolved);
+        }
+        pending = again;
+    }
+    out
 }
 
 pub fn enrich_users(users: &mut [User], cookie: Option<&str>) {

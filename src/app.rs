@@ -128,6 +128,22 @@ pub struct Creblox {
     /// Image URLs in the current download batch, so a failure can be forgotten (and asked
     /// for again) instead of leaving a card on its placeholder forever.
     pub thumb_downloading: HashSet<String>,
+    /// The Friends strip's faces for this frame: user id plus the resolved headshot URL.
+    /// Set by `page_home`; they are not grid rows, so the vertical viewport never prunes them.
+    pub friend_thumbs: Vec<(u64, String)>,
+    /// True on a frame that drew the Friends strip, so the list above is dropped the moment
+    /// Home is left instead of requesting faces from another page.
+    pub friend_thumbs_live: bool,
+    /// Faces the Home strip is drawing right now, protected from headshot-lane eviction.
+    pub friend_thumbs_keep: HashSet<String>,
+    /// When each friend headshot was last handed to the download pool, so a face that really
+    /// cannot be fetched is retried on a clock instead of on every frame.
+    pub friend_thumb_tries: HashMap<String, Instant>,
+    /// User ids already in an `avatar-headshot` batch, so a pending slot is not asked twice.
+    pub friend_thumb_ids_in_flight: HashSet<u64>,
+    /// When each friend id was last sent to a headshot batch, so an avatar Roblox never
+    /// finishes rendering is retried on a clock instead of in a loop.
+    pub friend_thumb_id_tries: HashMap<u64, Instant>,
     /// New image URL -> the URL it replaced. A card keeps painting its old texture until the
     /// replacement is decoded and uploaded, so a refreshed thumbnail never flashes a grey box.
     pub thumb_aliases: crate::thumb_alias::Aliases,
@@ -539,6 +555,12 @@ impl Creblox {
             thumb_tex_dirty: false,
             thumb_in_flight: false,
             thumb_downloading: HashSet::new(),
+            friend_thumbs: Vec::new(),
+            friend_thumbs_live: false,
+            friend_thumbs_keep: HashSet::new(),
+            friend_thumb_tries: HashMap::new(),
+            friend_thumb_ids_in_flight: HashSet::new(),
+            friend_thumb_id_tries: HashMap::new(),
             thumb_aliases: crate::thumb_alias::Aliases::new(),
             scroll_to_top: false,
             chart_feed: crate::chart_feed::ChartFeed::default(),
@@ -2338,6 +2360,9 @@ impl Creblox {
             self.thumb_tex_dirty = true;
             uploaded += 1;
         }
+        // Faces on the Friends strip are not grid rows: they are re-checked and protected
+        // every frame, whatever the game grid below them is doing.
+        self.pump_friend_thumbs();
         // The cards the grid is drawing this frame keep their textures: over the byte cap,
         // eviction takes a row the user scrolled past, and only falls back to an on-screen
         // one if those alone exceed 64 MB.
@@ -2355,7 +2380,10 @@ impl Creblox {
         };
         let mut evicted_shown = false;
         let mut evicted_pass = false;
-        for old in self.thumb_budget.evictions_keeping(&keep) {
+        for old in self
+            .thumb_budget
+            .evictions_keeping_with(&keep, &self.friend_thumbs_keep)
+        {
             if self.thumb_gallery.remove(&old)
                 && self.shown_gallery_url().as_deref() == Some(old.as_str())
             {
@@ -2725,7 +2753,77 @@ impl Creblox {
             &self.ctx,
             std::sync::Arc::new(self.thumb_owned.clone()),
         );
-        self.spawn(move || Msg::ThumbPixels(crate::api::download_pictures(jobs)));
+        self.spawn(move || Msg::ThumbPixels(crate::api::download_headshots(jobs)));
+    }
+
+    /// Records the Friends strip's faces for this frame: `(user id, headshot URL)` for the
+    /// bubbles inside the strip's clip plus [`crate::thumb_pipeline::FRIEND_LOOKAHEAD`] to its
+    /// right.
+    ///
+    /// They are not grid rows, so nothing else re-queues them: `pump_friend_thumbs` is what
+    /// keeps a face warm after a dropped upload or a `Pending` answer.
+    pub fn set_friend_thumbs(&mut self, faces: Vec<(u64, String)>) {
+        self.friend_thumbs = faces;
+        self.friend_thumbs_live = true;
+    }
+
+    /// Keeps the Friends strip's faces warm, independent of the game grid's viewport.
+    ///
+    /// A card is re-queued by `queue_thumbs` on every frame it is drawn; a friend bubble is
+    /// not, so one dropped upload, eviction or `Pending` CDN answer used to leave a grey
+    /// circle until the next friends refresh. Every face the strip reports is re-checked here,
+    /// a missing URL is resolved by user id in one batched call, and a failed download is
+    /// retried on a clock.
+    fn pump_friend_thumbs(&mut self) {
+        if !std::mem::take(&mut self.friend_thumbs_live) {
+            // Home is not drawing the strip: stop protecting or asking for faces.
+            self.friend_thumbs.clear();
+            self.friend_thumbs_keep.clear();
+            self.friend_thumb_ids_in_flight.clear();
+            return;
+        }
+        let now = Instant::now();
+        let mut keep: HashSet<String> = HashSet::new();
+        let mut shots: Vec<String> = Vec::new();
+        let mut missing: Vec<u64> = Vec::new();
+        for (id, url) in &self.friend_thumbs {
+            let url = url.trim();
+            if url.is_empty() {
+                // Roblox has not rendered this face yet (or the last answer was pending):
+                // ask for it by id, one batch for the whole strip.
+                let due = self
+                    .friend_thumb_id_tries
+                    .get(id)
+                    .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(30));
+                if *id != 0 && !self.friend_thumb_ids_in_flight.contains(id) && due {
+                    missing.push(*id);
+                }
+                continue;
+            }
+            keep.insert(url.to_string());
+            if self.thumb_busy(url) {
+                continue;
+            }
+            let due = self
+                .friend_thumb_tries
+                .get(url)
+                .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(5));
+            if due {
+                self.friend_thumb_tries.insert(url.to_string(), now);
+                shots.push(url.to_string());
+            }
+        }
+        self.friend_thumbs_keep = keep;
+        if !shots.is_empty() {
+            self.request_user_thumbs(shots);
+        }
+        if !missing.is_empty() {
+            for id in &missing {
+                self.friend_thumb_ids_in_flight.insert(*id);
+                self.friend_thumb_id_tries.insert(*id, now);
+            }
+            self.spawn(move || Msg::Headshots(crate::api::resolve_headshots(missing)));
+        }
     }
 
     /// Republishes the texture map straight away instead of waiting for the frame's upload
@@ -2758,6 +2856,11 @@ impl Creblox {
         }
         self.thumb_in_flight = false;
         self.thumb_downloading.clear();
+        self.friend_thumbs.clear();
+        self.friend_thumbs_keep.clear();
+        self.friend_thumb_tries.clear();
+        self.friend_thumb_ids_in_flight.clear();
+        self.friend_thumb_id_tries.clear();
         crate::ui::widgets::publish_thumb_owned(&self.ctx, std::sync::Arc::new(HashSet::new()));
     }
 
@@ -3431,15 +3534,57 @@ impl Creblox {
                             self.requested.remove(&id);
                             continue;
                         }
+                        // A face the Friends strip is waiting on goes to the front of the
+                        // upload queue: it is tiny, and dropping it behind a screenful of
+                        // game art is what left most of the strip on grey circles.
+                        let face = self.thumb_headshots.contains(&url);
                         if self.thumb_pixels.len() >= crate::thumb_pipeline::MAX_PENDING_IMAGES
+                            && !face
                         {
                             // Not queued for upload: keep ownership, drop nothing else, and
                             // let the next fetch pass ask for the picture again.
                             self.thumb_owned_dirty = true;
                             continue;
                         }
-                        self.thumb_pixels.push_back((url, image));
+                        if face {
+                            self.thumb_pixels.push_front((url, image));
+                        } else {
+                            self.thumb_pixels.push_back((url, image));
+                        }
                     }
+                    self.ctx.request_repaint();
+                }
+                Msg::Headshots(rows) => {
+                    self.friend_thumb_ids_in_flight.clear();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let mut shots: Vec<String> = Vec::new();
+                    let mut aliased = false;
+                    for (id, url) in rows {
+                        let old = self
+                            .friends
+                            .iter()
+                            .find(|f| f.id == id)
+                            .map(|f| f.headshot.clone())
+                            .unwrap_or_default();
+                        if old != url
+                            && !old.is_empty()
+                            && !crate::thumb_pipeline::same_image(&old, &url)
+                        {
+                            // Keep painting the old face until the new one is uploaded.
+                            crate::thumb_alias::record(&mut self.thumb_aliases, &url, &old);
+                            aliased = true;
+                        }
+                        if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+                            f.headshot = url.clone();
+                        }
+                        shots.push(url);
+                    }
+                    if aliased {
+                        self.republish_thumbs_now();
+                    }
+                    self.request_user_thumbs(shots);
                     self.ctx.request_repaint();
                 }
                 Msg::MyProfile(uid, r) => {

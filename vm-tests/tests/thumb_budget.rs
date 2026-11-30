@@ -27,7 +27,7 @@ fn cards_at_cap() -> usize {
 
 /// Evict with nothing protected: the plain LRU rule the byte cap is built on.
 fn evictions(budget: &mut TextureBudget) -> Vec<String> {
-    budget.evictions_keeping(&HashSet::new())
+    budget.evictions_keeping_with(&HashSet::new(), &HashSet::new())
 }
 
 fn fill_cards(budget: &mut TextureBudget, count: usize) {
