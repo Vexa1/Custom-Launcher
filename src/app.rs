@@ -29,11 +29,31 @@ use crate::ui::widgets::*;
 use crate::updater::*;
 use crate::video_preview;
 
+/// One frame's "something changed on screen" bit.
+///
+/// `mark` is idempotent and `take` clears it, so a burst of changes inside one frame still
+/// asks for a single repaint, and a frame that changed nothing asks for none.
+#[derive(Default)]
+struct RepaintFlag(bool);
+
+impl RepaintFlag {
+    fn mark(&mut self) {
+        self.0 = true;
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.0)
+    }
+}
+
 pub struct Creblox {
     pub ctx: egui::Context,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub sid: String,
+    /// Set by `mark_dirty` when this frame changed something, consumed by `flush_repaint` at
+    /// the end of the frame. A frame with no changes does not request another one.
+    repaint_dirty: RepaintFlag,
 
     pub page: Page,
     pub back: Page,
@@ -489,6 +509,7 @@ impl Creblox {
             tx,
             rx,
             sid,
+            repaint_dirty: RepaintFlag::default(),
             page: if logged_in { Page::Home } else { Page::Login },
             back: Page::Login,
             status: if logged_in {
@@ -958,7 +979,7 @@ impl Creblox {
                 dismissed_at: None,
             });
         }
-        self.ctx.request_repaint();
+        self.mark_dirty();
     }
 
     /// A short, non-blocking confirmation for something the user just did.
@@ -2366,8 +2387,7 @@ impl Creblox {
         // The cards the grid is drawing this frame keep their textures: over the byte cap,
         // eviction takes a row the user scrolled past, and only falls back to an on-screen
         // one if those alone exceed 64 MB.
-        let keep: HashSet<String> = if self.thumb_budget.card_bytes()
-            > crate::thumb_pipeline::CARD_TEXTURE_BYTES
+        let keep: HashSet<String> = if self.thumb_budget.card_bytes() > self.thumb_budget.card_cap()
         {
             self.thumb_visible_ids
                 .iter()
@@ -2404,7 +2424,7 @@ impl Creblox {
             self.thumb_tex_dirty = true;
         }
         debug_assert!(
-            self.thumb_budget.card_bytes() <= crate::thumb_pipeline::CARD_TEXTURE_BYTES,
+            self.thumb_budget.card_bytes() <= self.thumb_budget.card_cap(),
             "the card texture lane stayed above its byte cap"
         );
         if evicted_shown {
@@ -2431,6 +2451,7 @@ impl Creblox {
         // per batch rather than one per frame.
         if self.thumb_downloading.is_empty()
             && self.thumb_pixels.len() < crate::thumb_pipeline::MAX_PENDING_IMAGES
+            && self.pending_image_bytes() < crate::thumb_pipeline::MAX_PENDING_BYTES
         {
             self.enqueue_thumb_downloads();
         }
@@ -2542,6 +2563,14 @@ impl Creblox {
         });
     }
 
+    /// Decoded pixels waiting for an upload slot, in bytes.
+    fn pending_image_bytes(&self) -> usize {
+        self.thumb_pixels
+            .iter()
+            .map(|(_, image)| image.width() * image.height() * 4)
+            .sum()
+    }
+
     /// Every rebuildable image cache, in bytes.
     pub fn ram_usage(&self) -> crate::ram_budget::Usage {
         let thumbnail_textures = self
@@ -2550,11 +2579,7 @@ impl Creblox {
             .copied()
             .sum::<usize>()
             .saturating_add(self.inventory.as_ref().map_or(0, |inv| inv.texture_bytes()));
-        let pending_images = self
-            .thumb_pixels
-            .iter()
-            .map(|(_, image)| image.width() * image.height() * 4)
-            .sum();
+        let pending_images = self.pending_image_bytes();
         let video_frames = self
             .decoded_videos
             .values()
@@ -2586,7 +2611,7 @@ impl Creblox {
     /// cache dropped here is fetched or decoded again on demand.
     pub fn enforce_image_ram_budget(&mut self) {
         let Some(plan) =
-            crate::ram_budget::plan(self.ram_usage(), crate::ram_budget::TOTAL_CAP_BYTES)
+            crate::ram_budget::plan(self.ram_usage(), crate::ram_budget::total_cap_bytes())
         else {
             return;
         };
@@ -3542,9 +3567,11 @@ impl Creblox {
                         // upload queue: it is tiny, and dropping it behind a screenful of
                         // game art is what left most of the strip on grey circles.
                         let face = self.thumb_headshots.contains(&url);
-                        if self.thumb_pixels.len() >= crate::thumb_pipeline::MAX_PENDING_IMAGES
-                            && !face
-                        {
+                        let pending_full = self.thumb_pixels.len()
+                            >= crate::thumb_pipeline::MAX_PENDING_IMAGES
+                            || self.pending_image_bytes()
+                                >= crate::thumb_pipeline::MAX_PENDING_BYTES;
+                        if pending_full && !face {
                             // Not queued for upload: keep ownership, drop nothing else, and
                             // let the next fetch pass ask for the picture again.
                             self.thumb_owned_dirty = true;
@@ -6819,6 +6846,23 @@ impl Creblox {
         self.ctx.request_repaint();
     }
 
+    /// Marks this frame as having changed something the user can see.
+    ///
+    /// Repaint requests used to be written at each mutation site, which made a real state
+    /// change hard to tell apart from a frame that merely ran. The flag collects them:
+    /// `flush_repaint` at the end of the frame turns any number of changes into one request,
+    /// and a frame that changed nothing asks for nothing.
+    fn mark_dirty(&mut self) {
+        self.repaint_dirty.mark();
+    }
+
+    /// Requests exactly one repaint if anything changed while this frame was drawn.
+    fn flush_repaint(&mut self) {
+        if self.repaint_dirty.take() {
+            self.ctx.request_repaint();
+        }
+    }
+
     pub fn paint_app_background(&self, ctx: &egui::Context) {
         if self.settings.bg_mode == BgMode::ThemeDefault {
             return;
@@ -6924,7 +6968,7 @@ impl eframe::App for Creblox {
         // the zero-frame idle state for the rest of the game session.
         let tucked = crate::window_lifecycle::hidden_to_tray();
         if polled && (!tucked || self.window_visible) {
-            ui.ctx().request_repaint();
+            self.mark_dirty();
         }
         self.maybe_auto_update(ui.ctx());
         // How hard is the page being flung? Measured before anything is drawn, then
@@ -8420,6 +8464,9 @@ impl eframe::App for Creblox {
             self.scroll_pace.reset();
             self.sync_discord_presence();
         }
+        // The single repaint point for the frame: everything that changed above lands here,
+        // and an idle frame (no input, no messages, no animation) requests nothing.
+        self.flush_repaint();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -8433,5 +8480,20 @@ impl eframe::App for Creblox {
         if let Some(staged) = self.app_staged_patch.take() {
             launch_quiet_apply_on_exit(&staged);
         }
+    }
+}
+
+#[cfg(test)]
+mod repaint_flag_tests {
+    use super::RepaintFlag;
+
+    #[test]
+    fn a_frame_asks_for_one_repaint_only_when_it_changed() {
+        let mut flag = RepaintFlag::default();
+        assert!(!flag.take(), "a clean frame must not ask for another frame");
+        flag.mark();
+        flag.mark();
+        assert!(flag.take(), "a changed frame asks for exactly one frame");
+        assert!(!flag.take(), "the request is consumed, not repeated");
     }
 }

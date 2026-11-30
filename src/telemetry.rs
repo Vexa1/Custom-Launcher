@@ -60,12 +60,21 @@ pub fn current_process_ram_mb() -> Option<f32> {
 }
 
 pub fn max_video_cache_for_ram_limit(ram_limit_mb: Option<u32>) -> usize {
-    match ram_limit_mb {
+    let videos = match ram_limit_mb {
         None => 2,
         Some(mb) if mb <= 320 => 1,
         Some(mb) if mb <= 640 => 2,
         Some(_) => 3,
-    }
+    };
+    // One 320x180, 96-frame preview is ~21 MB decoded, and the card lane's cap reserves room
+    // for exactly `video_cache_slots()` of them. Going past that would put every frame over
+    // budget and evict the preview that was just decoded.
+    let slots = if crate::ram_budget::low_memory() {
+        1
+    } else {
+        crate::ram_budget::video_cache_slots()
+    };
+    videos.min(slots)
 }
 
 /// Windows CPU-rate control takes hundredths of a percent.

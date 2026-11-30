@@ -110,7 +110,19 @@ impl Creblox {
             return;
         }
 
-        ctx.request_repaint();
+        // A settled toast only moves its countdown bar: 33 ms is smooth enough for that.
+        // The slide in and out is the only part that needs every frame, so the launcher
+        // stops asking for display-rate frames for the whole time a toast is on screen.
+        let sliding = crate::theme::motion_enabled(ctx)
+            && self
+                .toasts
+                .iter()
+                .any(|t| (now - t.created_at) < ENTER_SECS || t.dismissed_at.is_some());
+        ctx.request_repaint_after(std::time::Duration::from_millis(if sliding {
+            16
+        } else {
+            33
+        }));
         let accent = theme_accent(&self.settings);
 
         let center_x = screen.center().x - TOAST_WIDTH * 0.5;

@@ -152,6 +152,14 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        // A launcher is event-driven: it only needs a frame when something changed. Vsync
+        // stays on so a burst of repaints cannot tear, and the event loop blocks instead of
+        // returning: `run_native` runs until the last window closes, then `main` exits.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: true,
+            ..Default::default()
+        },
+        run_and_return: false,
         ..Default::default()
     };
     let result = eframe::run_native(

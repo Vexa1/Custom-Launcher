@@ -36,16 +36,14 @@ pub const WORKERS: usize = 8;
 /// on their way.
 pub const LOOKAHEAD_ROWS: usize = 2;
 
-/// Decoded card texture budget, in bytes: 64 MB of uploaded card art, the hard ceiling for the
-/// grid's thumbnails.
-///
-/// A byte cap is the honest unit for a GPU cache: a 256x144 RGBA card is ~147 KB, so 64 MB
-/// holds roughly 450 cards - ten-plus screens of Home or Charts, and every row on screen -
-/// while staying far inside the launcher's 192 MB total. Eviction is byte-accurate and skips
-/// the cards the grid is currently drawing ([`TextureBudget::evictions_keeping`]), so a scroll
-/// drops the rows behind the user, never the row in front of them. Gallery, pass and inventory
-/// pictures have their own lanes and never count against it.
-pub const CARD_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Decoded card texture budget, in bytes, on a machine with plenty of RAM. A 256x144 RGBA card
+/// is ~147 KB, so 64 MB holds roughly 450 cards - ten-plus screens of Home or Charts, and
+/// every row on screen. [`TextureBudget`] scales this down to 24 MB on a 4-8 GB Mac. Eviction
+/// is byte-accurate and skips the cards the grid is currently drawing
+/// ([`TextureBudget::evictions_keeping`]), so a scroll drops the rows behind the user, never
+/// the row in front of them. Gallery, pass and inventory pictures have their own lanes and
+/// never count against it.
+pub const CARD_TEXTURE_BYTES: usize = crate::ram_budget::CARD_CAP_BYTES;
 
 /// The size a card's wide thumbnail is decoded to. The grid card is ~220 px wide, so this
 /// covers a 2x display without holding the 384x216 download in memory.
@@ -84,6 +82,11 @@ pub const HEADSHOT_ATTEMPTS: usize = 4;
 /// Decoded `ColorImage`s that may wait for an upload slot. Past this the newest batch is
 /// dropped (and its URLs forgotten) so it is re-requested instead of decoded into RAM.
 pub const MAX_PENDING_IMAGES: usize = 48;
+
+/// Decoded pixels that may wait for an upload slot, in bytes: the space the RAM budget
+/// reserves for this queue. The count cap alone lets 48 gallery-size pictures (96 MB) pile up,
+/// which is more than the whole low-memory image budget.
+pub const MAX_PENDING_BYTES: usize = crate::ram_budget::PENDING_RESERVE_BYTES;
 
 /// Player Inventory thumbnails, in bytes. An inventory card draws a 108 px square, so a
 /// 150x150 RGBA texture (~90 KB) is already oversampled; 16 MB holds ~180 of them. The lane is
@@ -300,17 +303,38 @@ pub fn should_request(
 /// `Creblox::thumb_tex`. They used to share one insertion queue, so opening a few game pages
 /// pushed card thumbnails out of the cache and every row then re-downloaded. Gallery pictures
 /// are an order of magnitude bigger, so they get their own queue and their own, smaller budget.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TextureBudget {
     /// Card thumbnails, oldest use first, with their real uploaded byte size.
     cards: VecDeque<(String, usize)>,
     card_bytes: usize,
+    /// The card lane's ceiling for this machine, fixed when the budget is created.
+    card_cap: usize,
     passes: VecDeque<String>,
     gallery: VecDeque<String>,
     headshots: VecDeque<String>,
 }
 
+impl Default for TextureBudget {
+    fn default() -> Self {
+        Self {
+            cards: VecDeque::new(),
+            card_bytes: 0,
+            // Never above the desktop lane, however a future cap is reported.
+            card_cap: crate::ram_budget::card_cap_bytes().min(CARD_TEXTURE_BYTES),
+            passes: VecDeque::new(),
+            gallery: VecDeque::new(),
+            headshots: VecDeque::new(),
+        }
+    }
+}
+
 impl TextureBudget {
+    /// The card lane's ceiling in bytes: smaller on a 4-8 GB Mac.
+    pub fn card_cap(&self) -> usize {
+        self.card_cap
+    }
+
     /// Records an uploaded card thumbnail and its uploaded size in bytes.
     pub fn insert_card(&mut self, url: &str, bytes: usize) {
         if let Some(pos) = self.cards.iter().position(|(seen, _)| seen == url) {
@@ -378,8 +402,8 @@ impl TextureBudget {
     /// pictures, then gallery pictures. A lane is only ever asked to give up its own entries,
     /// so opening game pages and stores cannot push card thumbnails out of the cache.
     ///
-    /// Cards are evicted only while their lane is strictly over [`CARD_TEXTURE_BYTES`], so a
-    /// cache that fits is never trimmed at all.
+    /// Cards are evicted only while their lane is strictly over the lane's cap (see
+    /// [`TextureBudget::card_cap`]), so a cache that fits is never trimmed at all.
     /// The URLs to drop now, oldest use first, protecting the cards the grid is drawing.
     ///
     /// `keep` holds the image URLs of this frame's visible rows and lookahead band. Eviction
@@ -401,7 +425,7 @@ impl TextureBudget {
     ) -> Vec<String> {
         let mut out = Vec::new();
         let mut protected = false;
-        while self.card_bytes > CARD_TEXTURE_BYTES {
+        while self.card_bytes > self.card_cap {
             let pick = self
                 .cards
                 .iter()

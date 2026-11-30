@@ -823,7 +823,7 @@ impl Creblox {
                         RichText::new(format!(
                             "{} / {} MB",
                             cache_size(usage.total()),
-                            crate::ram_budget::TOTAL_CAP_BYTES / (1024 * 1024)
+                            crate::ram_budget::total_cap_bytes() / (1024 * 1024)
                         ))
                         .strong()
                         .color(crate::theme::text_ink(ui, accent)),

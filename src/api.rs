@@ -2036,7 +2036,7 @@ fn decode_images(
         drop(bytes);
         // Downscale once, on the worker: the texture the UI uploads is never bigger than the
         // size it is drawn at. A card thumbnail fills its tile; a gallery picture is fitted.
-        let image = if crop {
+        let resized = if crop {
             image.resize_to_fill(
                 target[0].max(1),
                 target[1].max(1),
@@ -2049,7 +2049,12 @@ fn decode_images(
                 image::imageops::FilterType::Triangle,
             )
         };
-        let rgba = image.to_rgba8();
+        // `image` is the full-size decode (up to 2560x2560, ~26 MB). Drop it now instead of
+        // at the end of the closure: the target image, its RGBA copy and the ColorImage copy
+        // would otherwise all be resident at the same time.
+        drop(image);
+        let rgba = resized.to_rgba8();
+        drop(resized);
         Some(egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             rgba.as_flat_samples().as_slice(),
