@@ -90,6 +90,9 @@ pub mod watchdog;
 #[path = "../../src/settings.rs"]
 pub mod settings;
 
+#[path = "../../src/startup_log.rs"]
+pub mod startup_log;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 

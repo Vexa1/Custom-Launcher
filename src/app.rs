@@ -1303,7 +1303,10 @@ impl Creblox {
                     self.app_staged_patch = None;
                     self.allow_close_exit = true;
                     self.tray.shutdown();
-                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    crate::startup_log::close_with_reason(
+                        &self.ctx,
+                        "app_update_full_install",
+                    );
                 }
                 Err(e) => {
                     self.app_update_error = Some(e.clone());
@@ -5169,7 +5172,10 @@ impl Creblox {
                         self.status = "Update installed - restarting CREBLOX...".to_string();
                         self.allow_close_exit = true;
                         self.tray.shutdown();
-                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        crate::startup_log::close_with_reason(
+                            &self.ctx,
+                            "app_update_restart",
+                        );
                     }
                     Err(e) => {
                         // The automatic loop must not rebuild the same tag every 30 seconds.
@@ -6825,7 +6831,7 @@ impl Creblox {
             .apply(crate::window_lifecycle::Event::CloseClicked);
         self.allow_close_exit = true;
         self.tray.shutdown();
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        crate::startup_log::close_with_reason(&self.ctx, "user_quit");
         self.ctx.request_repaint();
     }
 
@@ -6906,6 +6912,7 @@ impl Creblox {
 
 impl eframe::App for Creblox {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::startup_log::milestone("first_frame");
         // macOS users expect Cmd+Q to really quit, even when the window is set
         // to hide into the menu bar on close.
         #[cfg(target_os = "macos")]

@@ -1030,7 +1030,7 @@ pub fn quit_now() -> ! {
     if let Some(cleanup) = QUIT_CLEANUP.get() {
         cleanup();
     }
-    std::process::exit(0)
+    crate::startup_log::exit_with_reason(0, "tray_quit")
 }
 
 /// Wakes egui without restoring or focusing the window.
@@ -1215,7 +1215,7 @@ pub fn start_reopen_watcher(tx: Sender<Msg>, ctx: egui::Context) {
                         );
                         dispatch_main(relaunch_app_bundle);
                         thread::sleep(Duration::from_millis(800));
-                        std::process::exit(0);
+                        crate::startup_log::exit_with_reason(0, "tray_relaunch");
                     }
                     crate::auth::log("dock: reopen requested while the app had no visible window");
                     // AppKit does the real work, on the main thread, right now. Sending the

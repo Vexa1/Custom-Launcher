@@ -1795,7 +1795,7 @@ impl CREBLOXUpdaterApp {
                 return;
             }
 
-            ctx_bg.send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::startup_log::close_with_reason(&ctx_bg, "updater_finished");
         });
     }
 }
@@ -1882,7 +1882,7 @@ impl eframe::App for CREBLOXUpdaterApp {
                             .clicked()
                         {
                             self.cancelled.store(true, Ordering::Relaxed);
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            crate::startup_log::close_with_reason(ui.ctx(), "updater_cancel");
                         }
                     });
                 });
@@ -1943,7 +1943,10 @@ impl eframe::App for CREBLOXUpdaterApp {
                                     self.start_worker(ui.ctx());
                                 }
                                 if ui.button("Close").clicked() {
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                    crate::startup_log::close_with_reason(
+                                        ui.ctx(),
+                                        "updater_close",
+                                    );
                                 }
                             });
                         }

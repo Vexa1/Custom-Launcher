@@ -1064,13 +1064,13 @@ impl OverlayWindowApp {
             // failed reads (the launcher really is gone then).
             self.missing_specs += 1;
             if self.missing_specs > 20 {
-                std::process::exit(0);
+                crate::startup_log::exit_with_reason(0, "overlay_missing_spec");
             }
             return;
         };
         self.missing_specs = 0;
         if spec["quit"].as_bool().unwrap_or(false) {
-            std::process::exit(0);
+            crate::startup_log::exit_with_reason(0, "overlay_spec_quit");
         }
         self.opacity = spec["opacity"].as_f64().unwrap_or(0.9).clamp(0.2, 1.0) as f32;
         self.game_active = spec["game_active"].as_bool().unwrap_or(true);

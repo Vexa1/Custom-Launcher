@@ -31,6 +31,7 @@ mod net_probe;
 mod overlay_spec;
 mod settings;
 mod settings_json;
+mod startup_log;
 mod overlay_window;
 mod party_hud;
 mod party;
@@ -78,6 +79,19 @@ use roblox_process::launch_from_uri;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> eframe::Result<()> {
+    // Before any argument, settings or window work: a GUI build has no console, so a panic
+    // or an unexplained close must leave a file behind.
+    #[cfg(windows)]
+    {
+        crate::startup_log::install();
+        crate::startup_log::milestone("start");
+    }
+    let result = app_main();
+    crate::startup_log::exit_milestone(if result.is_ok() { 0 } else { 1 });
+    result
+}
+
+fn app_main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     // In-game overlay window (transparent, click-through, follows the Roblox window).
     if args
@@ -91,17 +105,21 @@ fn main() -> eframe::Result<()> {
                 log(&format!("overlay: window failed to start: {e}"));
             }
         }
+        crate::startup_log::set_exit_reason("overlay_child");
         return Ok(());
     }
     // Headless helper that outlives the launcher window while a game is running.
     if args.get(1).is_some_and(|a| a == companion::COMPANION_FLAG) {
         companion::run();
+        crate::startup_log::set_exit_reason("companion");
         return Ok(());
     }
     if updater::try_run_quiet_apply_cli(&args) {
+        crate::startup_log::set_exit_reason("quiet_apply");
         return Ok(());
     }
     if let Some(u_args) = updater::try_parse_updater_cli(&args) {
+        crate::startup_log::set_exit_reason("updater_window");
         return updater::run_updater_window(u_args);
     }
     updater::cleanup_old_binary();
@@ -111,6 +129,7 @@ fn main() -> eframe::Result<()> {
             if let Err(e) = launch_from_uri(uri, false) {
                 log(&format!("Launch failed: {e}"));
             }
+            crate::startup_log::set_exit_reason("uri_launch");
             return Ok(());
         }
         // A party invite link opens the launcher with the code already in the join box.
@@ -130,6 +149,7 @@ fn main() -> eframe::Result<()> {
         env!("CARGO_PKG_VERSION")
     ));
     let boot_settings = auth::load_settings();
+    crate::startup_log::milestone("config_loaded");
     let start_in_tray = tray::should_start_in_tray(&args, boot_settings.tray_enabled);
     // A restarted-after-update instance must not defer to the copy that is still closing.
     let relaunched = args.iter().any(|a| a == "--updated");
@@ -138,6 +158,7 @@ fn main() -> eframe::Result<()> {
         && boot_settings.tray_enabled
         && tray::try_focus_existing_instance()
     {
+        crate::startup_log::set_exit_reason("existing_instance");
         return Ok(());
     }
 
@@ -168,11 +189,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            crate::startup_log::milestone("window_created");
             let mut app = Creblox::new(cc, start_in_tray);
             app.apply_startup_invite();
             Ok(Box::new(app))
         }),
     );
+    crate::startup_log::set_exit_reason(if result.is_ok() {
+        "run_native_ok"
+    } else {
+        "run_native_err"
+    });
     if let Err(e) = &result {
         // A bundled app has no terminal: log it and tell the user, instead of the icon
         // bouncing and the app closing with no explanation.
