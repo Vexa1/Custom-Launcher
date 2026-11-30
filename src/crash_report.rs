@@ -199,10 +199,14 @@ mod tests {
 
     #[test]
     fn redacts_credentials_and_home() {
-        let text = "curl -H 'Cookie: abc' https://x\nAuthorization: Bearer t\npath=/Users/alice/x";
-        let out = redact(text);
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp/example-home".to_string());
+        let text = format!(
+            "curl -H 'Cookie: abc' https://x\nAuthorization: Bearer t\npath={home}/x"
+        );
+        let out = redact(&text);
         assert!(!out.contains("Cookie: abc"));
         assert!(!out.contains("Bearer t"));
+        assert!(!out.contains(&home));
         assert!(out.contains("[redacted credential line]"));
     }
 
