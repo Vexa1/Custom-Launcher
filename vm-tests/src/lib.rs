@@ -99,6 +99,9 @@ pub mod uri_handoff;
 #[path = "../../src/fastflag_profiles.rs"]
 pub mod fastflag_profiles;
 
+#[path = "../../src/theme_packs.rs"]
+pub mod theme_packs;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 

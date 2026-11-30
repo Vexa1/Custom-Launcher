@@ -4115,6 +4115,80 @@ impl Creblox {
                 status = format!("Removed {key}.");
             }
 
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Theme packs").size(14.0).strong());
+            small_text(
+                ui,
+                "Save the current colours, background, glass and corners as a reusable theme. Accounts, performance and flags are never included."
+                    .to_string(),
+            );
+            ui.add_space(4.0);
+            let themes = crate::theme_packs::load_packs();
+            let mut chosen_theme = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.extras.theme_name)
+                        .desired_width(190.0)
+                        .hint_text("Theme name"),
+                );
+                if ui.button("Save current theme").clicked() {
+                    match crate::theme_packs::save_current(
+                        &self.extras.theme_name,
+                        &self.settings,
+                    ) {
+                        Ok(name) => status = format!("Saved theme {name}."),
+                        Err(e) => status = e,
+                    }
+                }
+                if ui.button("Apply theme").clicked() {
+                    match themes
+                        .iter()
+                        .find(|(name, _)| name == self.extras.theme_name.trim())
+                    {
+                        Some((_, pack)) => {
+                            pack.apply_to(&mut self.settings);
+                            save_settings(&self.settings);
+                            apply_theme(ui.ctx(), &self.settings);
+                            crate::theme::reset_palette_cache();
+                            status = "Theme applied.".to_string();
+                        }
+                        None => status = "No theme with that name.".to_string(),
+                    }
+                }
+                if ui.button("Delete theme").clicked() {
+                    match crate::theme_packs::delete_pack(&self.extras.theme_name) {
+                        Ok(()) => status = "Theme deleted.".to_string(),
+                        Err(e) => status = e,
+                    }
+                }
+            });
+            if !themes.is_empty() {
+                egui::ComboBox::from_id_salt("creblox_theme_packs")
+                    .selected_text(if self.extras.theme_name.trim().is_empty() {
+                        "Choose a saved theme".to_string()
+                    } else {
+                        self.extras.theme_name.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for (name, pack) in &themes {
+                            if ui
+                                .selectable_label(
+                                    self.extras.theme_name == *name,
+                                    format!("{name} ({})", if pack.dark { "dark" } else { "light" }),
+                                )
+                                .clicked()
+                            {
+                                chosen_theme = Some(name.clone());
+                            }
+                        }
+                    });
+            }
+            if let Some(name) = chosen_theme {
+                self.extras.theme_name = name;
+            }
+
             if !status.is_empty() {
                 ui.add_space(6.0);
                 small_text(ui, status.clone());

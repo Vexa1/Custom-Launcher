@@ -53,6 +53,7 @@ mod startup_log;
 #[allow(dead_code)]
 mod telemetry;
 mod theme;
+mod theme_packs;
 mod thumb_alias;
 mod thumb_pipeline;
 mod thumbnail_cache;

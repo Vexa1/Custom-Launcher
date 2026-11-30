@@ -7,5 +7,6 @@
 pub struct ExtrasState {
     pub profile_name: String,
     pub flag_query: String,
+    pub theme_name: String,
     pub status: String,
 }
