@@ -35,6 +35,8 @@ mod live_refresh;
 mod log_tail;
 mod mcp;
 mod mcp_protocol;
+mod news;
+mod news_feed;
 mod memory_pressure;
 #[cfg(target_os = "macos")]
 mod memory_pressure_macos;

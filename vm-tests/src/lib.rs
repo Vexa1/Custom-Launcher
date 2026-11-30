@@ -117,6 +117,9 @@ pub mod i18n;
 #[path = "../../src/shortcuts.rs"]
 pub mod shortcuts;
 
+#[path = "../../src/news.rs"]
+pub mod news;
+
 #[path = "../../src/discord_rpc.rs"]
 pub mod discord_rpc;
 

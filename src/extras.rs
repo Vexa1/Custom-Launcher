@@ -10,6 +10,10 @@ pub struct ExtrasState {
     pub flag_query: String,
     pub theme_name: String,
     pub status: String,
+    pub news: Vec<crate::news::NewsItem>,
+    pub news_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::news::NewsItem>, String>>>,
+    pub news_loaded: bool,
+    pub news_error: String,
     keystrokes_child: Option<Child>,
 }
 
@@ -20,6 +24,10 @@ impl Default for ExtrasState {
             flag_query: String::new(),
             theme_name: String::new(),
             status: String::new(),
+            news: Vec::new(),
+            news_rx: None,
+            news_loaded: false,
+            news_error: String::new(),
             keystrokes_child: None,
         }
     }

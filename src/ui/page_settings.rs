@@ -3991,6 +3991,23 @@ impl Creblox {
     /// are a layer above the existing editor, not a second FastFlags page.
     fn settings_extras_card(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
+        if !self.extras.news_loaded && self.extras.news_rx.is_none() {
+            self.extras.news_rx = Some(crate::news_feed::spawn());
+        }
+        let mut incoming = None;
+        if let Some(rx) = self.extras.news_rx.as_ref() {
+            if let Ok(result) = rx.try_recv() {
+                incoming = Some(result);
+            }
+        }
+        if let Some(result) = incoming {
+            self.extras.news_rx = None;
+            self.extras.news_loaded = true;
+            match result {
+                Ok(items) => self.extras.news = items,
+                Err(e) => self.extras.news_error = e,
+            }
+        }
         let mut status = std::mem::take(&mut self.extras.status);
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4334,6 +4351,56 @@ impl Creblox {
                     };
                 }
             });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(crate::i18n::t(&self.settings.locale, "extras.news"))
+                        .size(14.0)
+                        .strong(),
+                );
+                if ui.small_button("Refresh").clicked() {
+                    self.extras.news_loaded = false;
+                    self.extras.news_rx = None;
+                    self.extras.news_error.clear();
+                }
+            });
+            if !self.extras.news_error.is_empty() {
+                small_text(ui, self.extras.news_error.clone());
+            } else if !self.extras.news_loaded {
+                small_text(ui, "Loading releases…".to_string());
+            } else if self.extras.news.is_empty() {
+                small_text(ui, "No published releases yet.".to_string());
+            } else {
+                for item in self.extras.news.iter().take(4) {
+                    ui.add_space(5.0);
+                    ui.label(RichText::new(&item.title).size(12.5).strong().color(p.text));
+                    small_text(
+                        ui,
+                        format!(
+                            "{} · {}",
+                            if item.published.is_empty() {
+                                "undated"
+                            } else {
+                                &item.published
+                            },
+                            item.tag
+                        ),
+                    );
+                    if !item.body.is_empty() {
+                        let excerpt: String = item.body.chars().take(220).collect();
+                        small_text(ui, excerpt);
+                    }
+                    if ui.small_button("Open release").clicked() {
+                        status = match open::that(&item.url) {
+                            Ok(()) => "Opened the release in your browser.".to_string(),
+                            Err(e) => format!("Could not open the release: {e}"),
+                        };
+                    }
+                }
+            }
 
             if !status.is_empty() {
                 ui.add_space(6.0);

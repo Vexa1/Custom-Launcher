@@ -122,6 +122,7 @@ fn english(key: &str) -> &'static str {
         "extras.profiles" => "FastFlag profiles",
         "extras.themes" => "Theme packs",
         "extras.crashes" => "Crash reports",
+        "extras.news" => "News",
         _ => "Unknown text",
     }
 }
