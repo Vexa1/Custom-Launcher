@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.101
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.102
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -34,9 +34,10 @@ application layer:
 
 * one process, no bundled Chromium, no DOM;
 * immediate-mode UI (`egui`) that redraws at the display's refresh rate;
-* the Roblox client is never modified, re-signed or re-downloaded — CREBLOX speaks the same
+* the Roblox client is never downloaded or replaced — CREBLOX speaks the same
   `roblox-player:` deep link the website uses and hands it to the **installed** Roblox app
-  through LaunchServices;
+  through LaunchServices, and a bundle write is opt-in, backed up and re-signed through
+  *Settings → Assets*;
 * aggressive resource discipline (RAM-budgeted texture cache, background threads for every
   network call, an idle animation pacer when the window is hidden).
 
@@ -559,6 +560,26 @@ LaunchServices (`open -a` for the installed CREBLOX or Roblox bundle) or the
 be inside any `.app` bundle, so `Roblox.app` and `CREBLOX.app` are never modified and their
 signatures stay valid. macOS only in this release; Windows remains paused.
 
+### 2.8d Roblox bundle safety (Settings → Assets)
+
+**Settings → Assets → Roblox bundle safety** is the new home for anything that can touch
+`Roblox.app`. Assets is the last row of the Settings rail, after Extras. This release ships the
+backup/restore/re-sign service, not a content edit.
+
+| Piece | Behaviour |
+|---|---|
+| **Backup** | Before a content override changes a file, its original is copied to `~/Library/Application Support/CREBLOX/roblox-backup/<roblox-version>/files/…` and recorded in `manifest.json` with its SHA-256 and size. An existing backup is never overwritten, so the saved copy stays pristine after a second edit. |
+| **Verify** | The card re-hashes every saved copy and the matching file in the bundle: unchanged, modified (an override is applied) or damaged. A damaged saved copy is reported and never written over Roblox. |
+| **Restore** | One click restores only the paths listed in the manifest, verifies each restored hash, then re-signs. Files CREBLOX did not back up are untouched. Restore is refused while Roblox is running. |
+| **Re-sign** | `xattr -dr com.apple.quarantine` plus `codesign --force --deep -s -` on the bundle; both failures are surfaced. |
+| **Roblox updates** | The installed version comes from `Contents/Info.plist`. Backup sets for versions that are no longer installed are dropped on the next check, and only folders with a matching manifest are ever removed. |
+| **Scope** | Only relative paths inside the bundle are accepted: no absolute paths, no `..`, no symlinks. Account data and cookies are never read or written. Every action runs on a worker thread. |
+
+No content override ships in 0.5.102. The card shows the detected bundle, its signature, the
+backups for the current Roblox version and the integrity report, and offers **Restore backups**
+and **Re-sign Roblox.app** when there is something to do. The opt-in local content browser with
+preview follows in the next release and calls this service before writing.
+
 ### 2.9 Shell, menu bar and integrations
 
 | Feature | How it works |
@@ -633,10 +654,11 @@ src/
     page_add_friend.rs  Friend search, requests, followers/following
     page_login.rs       Quick Login card, QR rendering, Rec Room-style backdrop
     page_notifications.rs Notification feed + status cards
-    page_settings.rs    Every setting (~3.4k lines): theme and appearance,
+    page_settings.rs    Every setting (~5k lines): theme and appearance,
                         FastFlags editor, performance and RAM, servers, the
                         overlay HUD (panels, party strip, picture, crosshair),
-                        Discord, tray, updates, Roblox install, data folder
+                        Discord, tray, updates, Roblox install, data folder,
+                        Extras and the Assets / Roblox bundle safety card
     page_inventory.rs   The inventory viewer modal: tabs, culled grid, batched
                         thumbnails, private / rate-limited states
     party.rs            Home's party bar and the invite window
@@ -652,6 +674,11 @@ src/
                      toolhelp/NtQueryInformationProcess, macOS `ps`), Roblox log
                      parsing (session state machine), FPS flag application,
                      roblox-player handler status/registration.
+  roblox_bundle.rs   Roblox.app safety service: per-file backup + manifest under
+                     `~/Library/Application Support/CREBLOX/roblox-backup/<version>/`,
+                     integrity verify, manifest-only restore, stale-version pruning,
+                     `codesign --force --deep -s -` and quarantine clearing. Backs
+                     the Settings → Assets card; no content edit of its own.
   fastflags.rs       FastFlags model, presets, JSON import/export, ClientAppSettings
                      generation, per-OS sync, `build_client_app_settings`.
   game_overlay.rs    Overlay manager: spec generation, overlay process lifecycle,

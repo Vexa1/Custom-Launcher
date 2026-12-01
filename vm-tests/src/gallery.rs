@@ -1546,7 +1546,7 @@ pub fn notifications(ui: &mut egui::Ui, probe: &mut Probe) {
 // Settings
 // ---------------------------------------------------------------------------
 
-const SETTINGS_TABS: [(&str, Icon); 9] = [
+const SETTINGS_TABS: [(&str, Icon); 11] = [
     ("Accounts", Icon::Users),
     ("Appearance", Icon::Star),
     ("Performance", Icon::Charts),
@@ -1556,6 +1556,8 @@ const SETTINGS_TABS: [(&str, Icon); 9] = [
     ("Discord", Icon::Party),
     ("Updates", Icon::Download),
     ("Logs", Icon::Terminal),
+    ("Extras", Icon::Check),
+    ("Assets", Icon::Download),
 ];
 
 fn settings_shell(
@@ -1573,7 +1575,7 @@ fn settings_shell(
     // and the content column keeps its 360 px minimum at the 900 px window floor.
     let content_width = (ui.available_width() - 170.0 - 16.0).max(300.0);
     ui.horizontal_top(|ui| {
-        let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 370.0), Sense::hover());
+        let (tabs_rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 430.0), Sense::hover());
         ui.painter().rect(
             tabs_rect,
             CornerRadius::same(12),
@@ -2901,6 +2903,72 @@ pub fn settings_logs(ui: &mut egui::Ui, probe: &mut Probe) {
     });
 }
 
+pub fn settings_assets(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 10, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.assets.bundle",
+            "Roblox bundle safety",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.assets.about",
+                    "Backups, one-click restore and re-signing for Roblox.app. No content override ships in this release.",
+                    card(),
+                );
+                ui.add_space(4.0);
+                probe.label(
+                    ui,
+                    "settings.assets.version",
+                    "Roblox 0.660.0.6600672 · Signature valid",
+                    bold(13.0),
+                    text(),
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.assets.path",
+                    "/Applications/Roblox.app",
+                    card(),
+                );
+                ui.add_space(6.0);
+                probe.label(
+                    ui,
+                    "settings.assets.count",
+                    "12 backed-up file(s) - 4.2 MB",
+                    font(12.5),
+                    text(),
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.assets.folder",
+                    "Backup folder (4.2 MB total): ~/Library/Application Support/CREBLOX/roblox-backup/0.660.0.6600672",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.assets.verify",
+                    "Verified 12 backup(s): 11 unchanged, 1 modified in the bundle.",
+                    card(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    pill_button(ui, probe, "settings.assets.check", "Check again", false);
+                    pill_button(ui, probe, "settings.assets.restore", "Restore backups", false);
+                    pill_button(ui, probe, "settings.assets.resign", "Re-sign Roblox.app", false);
+                    pill_button(ui, probe, "settings.assets.folder.open", "Open backup folder", false);
+                });
+            },
+        );
+    });
+}
+
 fn seg_label(ui: &mut egui::Ui, probe: &mut Probe, label: &str, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(62.0, 26.0), Sense::hover());
     ui.painter().rect_filled(
@@ -2943,6 +3011,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-discord", settings_discord),
         ("settings-updates", settings_updates),
         ("settings-logs", settings_logs),
+        ("settings-assets", settings_assets),
     ]
 }
 

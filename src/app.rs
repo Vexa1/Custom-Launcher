@@ -436,6 +436,7 @@ pub struct Creblox {
     pub saved_accounts: Vec<StoredAccount>,
     pub fastflags: FastFlagsConfig,
     pub extras: crate::extras::ExtrasState,
+    pub assets: crate::assets::AssetsState,
     pub ff_new_key: String,
     pub ff_new_val: String,
     pub ff_json_buf: String,
@@ -790,6 +791,7 @@ impl Creblox {
             saved_accounts,
             fastflags,
             extras: crate::extras::ExtrasState::default(),
+            assets: crate::assets::AssetsState::default(),
             ff_new_key: String::new(),
             ff_new_val: String::new(),
             ff_json_buf: String::new(),
@@ -4647,6 +4649,68 @@ impl Creblox {
                         }
                     }
                 }
+                Msg::BundleSnapshot(result) => {
+                    self.assets.busy = false;
+                    match result {
+                        Ok(snapshot) => {
+                            self.assets.snapshot = Some(snapshot);
+                            self.assets.error = None;
+                        }
+                        Err(error) => self.assets.error = Some(error),
+                    }
+                }
+                Msg::BundleActionDone(action, result) => {
+                    self.assets.busy = false;
+                    match result {
+                        Ok(outcome) => {
+                            if let Some(snapshot) = outcome.snapshot {
+                                self.assets.snapshot = Some(snapshot);
+                            }
+                            self.status = outcome.message.clone();
+                            if outcome.success {
+                                self.assets.error = None;
+                                self.push_toast(
+                                    NotificationSource::Creblox,
+                                    ToastKind::Success,
+                                    action.label(),
+                                    outcome.message,
+                                    None,
+                                    None,
+                                    None,
+                                    5.0,
+                                    true,
+                                );
+                            } else {
+                                self.assets.error = Some(outcome.message.clone());
+                                self.push_toast(
+                                    NotificationSource::Creblox,
+                                    ToastKind::Error,
+                                    action.label(),
+                                    outcome.message,
+                                    None,
+                                    None,
+                                    None,
+                                    7.0,
+                                    true,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            self.assets.error = Some(error.clone());
+                            self.push_toast(
+                                NotificationSource::Creblox,
+                                ToastKind::Error,
+                                action.label(),
+                                error,
+                                None,
+                                None,
+                                None,
+                                7.0,
+                                true,
+                            );
+                        }
+                    }
+                }
                 Msg::RobloxProcesses(running) => {
                     if self.roblox_running != running {
                         self.roblox_running = running;
@@ -5693,6 +5757,36 @@ impl Creblox {
         self.roblox_priority_flag
             .store(priority.index(), Ordering::Relaxed);
         crate::auth::save_settings(&self.settings);
+    }
+
+    /// Reads Roblox.app, its version, signature and backups on a worker thread. Safe to call
+    /// while a game runs: it only reads, and the profile is never touched.
+    pub fn refresh_bundle_state(&mut self) {
+        if self.assets.busy {
+            return;
+        }
+        self.assets.busy = true;
+        self.assets.loaded = true;
+        self.assets.error = None;
+        self.spawn(|| Msg::BundleSnapshot(crate::roblox_bundle::snapshot()));
+    }
+
+    /// Restores or re-signs the bundle on a worker thread. The caller never waits; the card
+    /// shows the result when `Msg::BundleActionDone` arrives.
+    pub fn run_bundle_action(&mut self, action: crate::roblox_bundle::BundleAction) {
+        if self.assets.busy {
+            return;
+        }
+        self.assets.busy = true;
+        self.assets.confirm_restore = false;
+        self.assets.error = None;
+        let roblox_running = self.roblox_running;
+        self.spawn(move || {
+            Msg::BundleActionDone(
+                action,
+                crate::roblox_bundle::perform(action, roblox_running),
+            )
+        });
     }
 
     pub fn launch_place_id(&self, place_id: u64) {

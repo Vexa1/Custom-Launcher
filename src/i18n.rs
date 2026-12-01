@@ -13,7 +13,7 @@ pub const LOCALES: [(&str, &str); 5] = [
     ("pt-BR", "Português (Brasil)"),
 ];
 
-const SECTION_KEYS: [&str; 10] = [
+const SECTION_KEYS: [&str; 11] = [
     "nav.accounts",
     "nav.appearance",
     "nav.performance",
@@ -24,6 +24,7 @@ const SECTION_KEYS: [&str; 10] = [
     "nav.updates",
     "nav.logs",
     "nav.extras",
+    "nav.assets",
 ];
 
 /// Canonical tag for a stored value. `es-MX` and `es` both select Spanish, for example.
@@ -57,6 +58,7 @@ pub fn t(locale: &str, key: &str) -> &'static str {
         ("es", "nav.accounts") => "Cuentas",
         ("es", "nav.appearance") => "Apariencia",
         ("es", "nav.performance") => "Rendimiento",
+        ("es", "nav.assets") => "Recursos",
         ("es", "nav.overlay") => "Superposición",
         ("es", "nav.tray") => "Bandeja",
         ("es", "nav.updates") => "Actualizaciones",
@@ -118,6 +120,7 @@ fn english(key: &str) -> &'static str {
         "nav.updates" => "Updates",
         "nav.logs" => "Logs",
         "nav.extras" => "Extras",
+        "nav.assets" => "Assets",
         "extras.keystrokes" => "Keystroke overlay",
         "extras.profiles" => "FastFlag profiles",
         "extras.themes" => "Theme packs",

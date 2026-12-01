@@ -177,6 +177,9 @@ pub mod release_links;
 #[path = "../../src/sha256.rs"]
 pub mod sha256;
 
+#[path = "../../src/roblox_bundle.rs"]
+pub mod roblox_bundle;
+
 #[path = "../../src/window_lifecycle.rs"]
 pub mod window_lifecycle;
 

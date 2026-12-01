@@ -3,6 +3,7 @@
 
 mod api;
 mod app;
+mod assets;
 mod auth;
 mod auto_update;
 mod autorelease;
@@ -55,6 +56,10 @@ mod profile_cache;
 mod ram_budget;
 mod refresh_policy;
 mod release_links;
+// The content-override release calls `backup` and `BundleStore` directly; this release ships
+// the service and its inspection UI, so a few of its API items have no in-crate caller yet.
+#[allow(dead_code)]
+mod roblox_bundle;
 mod roblox_process;
 mod scroll;
 mod server_hop;

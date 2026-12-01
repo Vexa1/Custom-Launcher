@@ -844,6 +844,13 @@ pub enum Msg {
     StrapPicked(Option<String>),
     /// The picked Bloxstrap/Fishstrap source was read and mapped, or why it was not.
     StrapScanned(Result<crate::strap_import::StrapPlan, String>),
+    /// The Roblox bundle safety service was read: location, backups, signature and integrity.
+    BundleSnapshot(Result<crate::roblox_bundle::BundleSnapshot, String>),
+    /// A bundle action (restore or re-sign) finished on the worker thread.
+    BundleActionDone(
+        crate::roblox_bundle::BundleAction,
+        Result<crate::roblox_bundle::BundleOutcome, String>,
+    ),
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),

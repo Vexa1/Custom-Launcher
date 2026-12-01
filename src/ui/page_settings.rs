@@ -26,7 +26,7 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 use std::sync::atomic::Ordering;
 
 /// Left-to-right order of the settings rail.
-pub const SETTINGS_SECTIONS: [&str; 10] = [
+pub const SETTINGS_SECTIONS: [&str; 11] = [
     "Accounts",
     "Appearance",
     "Performance",
@@ -37,10 +37,11 @@ pub const SETTINGS_SECTIONS: [&str; 10] = [
     "Updates",
     "Logs",
     "Extras",
+    "Assets",
 ];
 
 /// One 1.5 px painter icon per rail row, in `SETTINGS_SECTIONS` order.
-const SETTINGS_ICONS: [Icon; 10] = [
+const SETTINGS_ICONS: [Icon; 11] = [
     Icon::Users,
     Icon::Star,
     Icon::Charts,
@@ -51,6 +52,7 @@ const SETTINGS_ICONS: [Icon; 10] = [
     Icon::Download,
     Icon::Terminal,
     Icon::Check,
+    Icon::Download,
 ];
 
 /// Bytes as a short human string for the cache readout: `912 B`, `41.2 KB`, `17.3 MB`.
@@ -1092,6 +1094,15 @@ impl Creblox {
 
             if section == 9 {
                 self.settings_extras_card(ui);
+            }
+
+            // Assets: the guarded path for content overrides. Reading the bundle starts on
+            // the first frame the section is open, off the UI thread.
+            if section == 10 {
+                if !self.assets.loaded && !self.assets.busy {
+                    self.refresh_bundle_state();
+                }
+                self.settings_assets_card(ui);
             }
             });
         });
@@ -2163,6 +2174,262 @@ impl Creblox {
         });
         if changed {
             save_settings(&self.settings);
+        }
+    }
+
+    /// Settings -> Assets -> Roblox bundle safety. This is the inspection and repair surface
+    /// for the backup service: it shows the detected bundle, its signature and the backups
+    /// for the installed version, and can restore or re-sign. It never edits the bundle.
+    fn settings_assets_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut refresh = false;
+        let mut restore = false;
+        let mut resign = false;
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open_backup = false;
+
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Roblox bundle safety").size(17.0).strong());
+            small_text(
+                ui,
+                "Backups, one-click restore and re-signing for Roblox.app. Every content \
+                 override is written only after each file it touches is copied to the backup \
+                 folder below, and restoring puts those originals back and re-signs the app. \
+                 No content override ships in this release: this card checks and repairs the \
+                 service the next release will use."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+
+            if self.assets.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    small_text(ui, "Checking Roblox.app...".to_string());
+                });
+            }
+            if let Some(error) = self.assets.error.as_ref() {
+                ui.label(
+                    RichText::new(error)
+                        .size(12.0)
+                        .color(crate::theme::text_ink(ui, RED)),
+                );
+                ui.add_space(4.0);
+            }
+
+            match self.assets.snapshot.as_ref() {
+                Some(snapshot) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Roblox {}", snapshot.location.version))
+                                .size(13.0)
+                                .strong(),
+                        );
+                        let (text, color) = match snapshot.signature {
+                            crate::roblox_bundle::SignatureState::Valid => {
+                                ("Signature valid", GREEN)
+                            }
+                            crate::roblox_bundle::SignatureState::Invalid => {
+                                ("Signature invalid", RED)
+                            }
+                            crate::roblox_bundle::SignatureState::Unknown => {
+                                ("Signature not checked", p.muted)
+                            }
+                        };
+                        ui.label(
+                            RichText::new(text)
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, color)),
+                        );
+                    });
+                    small_text(ui, snapshot.location.app.display().to_string());
+
+                    ui.add_space(6.0);
+                    match snapshot.backup.current.as_ref() {
+                        Some(current) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} backed-up file(s) - {}",
+                                    current.files,
+                                    cache_size(current.bytes as usize)
+                                ))
+                                .size(12.5)
+                                .strong(),
+                            );
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("No files are backed up for this Roblox version.")
+                                    .size(12.5)
+                                    .strong(),
+                            );
+                            small_text(
+                                ui,
+                                "The first content override you enable will save each file \
+                                 it changes here before writing. Nothing in this release \
+                                 writes into Roblox.app."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    small_text(
+                        ui,
+                        format!(
+                            "Backup folder ({} total): {}",
+                            cache_size(snapshot.backup.total_bytes as usize),
+                            snapshot.backup_root.display()
+                        ),
+                    );
+                    if !snapshot.stale_removed.is_empty() {
+                        small_text(
+                            ui,
+                            format!(
+                                "Removed stale backups for Roblox {}.",
+                                snapshot.stale_removed.join(", ")
+                            ),
+                        );
+                    }
+                    if let Some(error) = snapshot.prune_error.as_ref() {
+                        ui.label(
+                            RichText::new(format!("Stale backups were not removed: {error}"))
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                        );
+                    }
+                    if let Some(verify) = snapshot.verify.as_ref() {
+                        let mut line = format!(
+                            "Verified {} backup(s): {} unchanged, {} modified in the bundle",
+                            verify.checked, verify.unchanged, verify.modified
+                        );
+                        if !verify.damaged.is_empty() {
+                            line.push_str(&format!(", {} damaged", verify.damaged.len()));
+                        }
+                        if !verify.missing.is_empty() {
+                            line.push_str(&format!(", {} missing", verify.missing.len()));
+                        }
+                        line.push('.');
+                        small_text(ui, line);
+                        for failed in verify.damaged.iter().take(2) {
+                            ui.label(
+                                RichText::new(format!("{}: {}", failed.path, failed.error))
+                                    .size(11.5)
+                                    .color(crate::theme::text_ink(ui, RED)),
+                            );
+                        }
+                    }
+                    if self.roblox_running {
+                        ui.label(
+                            RichText::new("Quit Roblox before restoring or re-signing.")
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!self.assets.busy, egui::Button::new("Check again"))
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                        let has_backups = snapshot.backup.current.is_some();
+                        if ui
+                            .add_enabled(
+                                !self.assets.busy && has_backups && !self.roblox_running,
+                                egui::Button::new("Restore backups"),
+                            )
+                            .clicked()
+                        {
+                            restore = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.assets.busy && !self.roblox_running,
+                                egui::Button::new("Re-sign Roblox.app"),
+                            )
+                            .clicked()
+                        {
+                            resign = true;
+                        }
+                        if snapshot.backup_root.is_dir()
+                            && ui.button("Open backup folder").clicked()
+                        {
+                            open_backup = true;
+                        }
+                    });
+
+                    if self.assets.confirm_restore {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(p.surface_bg)
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                crate::theme::text_ink(ui, RED).gamma_multiply(0.55),
+                            ))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(
+                                        "Restore the backed-up files and re-sign Roblox.app?",
+                                    )
+                                    .size(12.5)
+                                    .strong(),
+                                );
+                                small_text(
+                                    ui,
+                                    "Only the files listed in the backup manifest are written, \
+                                     then codesign runs. Close Roblox first."
+                                        .to_string(),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Restore and re-sign").clicked() {
+                                        confirm = true;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        cancel = true;
+                                    }
+                                });
+                            });
+                    }
+                }
+                None => {
+                    if !self.assets.busy {
+                        small_text(
+                            ui,
+                            "Check Roblox.app to read its version, signature and backup state."
+                                .to_string(),
+                        );
+                        if ui.button("Check Roblox.app").clicked() {
+                            refresh = true;
+                        }
+                    }
+                }
+            }
+        });
+
+        if refresh {
+            self.refresh_bundle_state();
+        }
+        if restore {
+            self.assets.confirm_restore = true;
+        }
+        if cancel {
+            self.assets.confirm_restore = false;
+        }
+        if confirm {
+            self.run_bundle_action(crate::roblox_bundle::BundleAction::Restore);
+        }
+        if resign {
+            self.run_bundle_action(crate::roblox_bundle::BundleAction::Resign);
+        }
+        if open_backup {
+            if let Some(snapshot) = self.assets.snapshot.as_ref() {
+                let _ = open::that(&snapshot.backup_root);
+            }
         }
     }
 

@@ -563,5 +563,17 @@ when all of these hold:
 8. Release notes list every edit that could not be verified on a real Mac.
 
 Phase 4 (local certificate + system proxy) is **not approved**: do not add certificate-generation
-or system-proxy code until the user says so. A bundle-level alternative must be proposed and
-approved first.
+or system-proxy code until the user says so. The bundle-level alternative **is** approved
+(local content cache with preview, opt-in content overrides, telemetry blocking through the
+existing FastFlags), and **0.5.102** ships its first piece:
+
+- `src/roblox_bundle.rs` is the only writer: per-file backup + manifest under
+  `~/Library/Application Support/CREBLOX/roblox-backup/<roblox-version>/`, integrity verify,
+  manifest-only restore, stale-version pruning, `codesign --force --deep -s -` and quarantine
+  clearing. It refuses absolute paths, `..` and symlinks, and never reads account data.
+- **Settings → Assets → Roblox bundle safety** is its surface, the last row of the Settings rail.
+  Keep the Assets section as the home for the content browser and every override toggle.
+- 0.5.102 contains **no bundle edit**. The local content browser and the first opt-in overrides
+  land in later releases and must call `BackupStore::backup` before writing and `resign` after,
+  and restore automatically when a toggle is switched off. The user's go-ahead for the first
+  real edit is still required.
