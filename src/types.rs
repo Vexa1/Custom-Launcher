@@ -827,6 +827,13 @@ pub enum Msg {
     /// overlay window can stay alive while Roblox runs even when the log has not told us
     /// which place is being played yet.
     RobloxProcesses(bool),
+    /// The OS refused the exact scheduling priority requested for a Roblox process. The
+    /// process keeps whatever priority it had; the user is told instead of a quieter value
+    /// being applied without a word.
+    RobloxPriorityFailed {
+        priority: crate::process_priority::ProcessPriority,
+        error: String,
+    },
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),

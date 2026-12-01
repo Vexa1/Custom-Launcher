@@ -2900,6 +2900,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-appearance", settings_appearance),
         ("settings-performance", settings_performance),
         ("settings-matchmaker", settings_matchmaker),
+        ("settings-priority", settings_priority),
         ("settings-overlay", settings_overlay),
         ("settings-fastflags", settings_fastflags),
         ("settings-tray", settings_tray),
@@ -2955,4 +2956,41 @@ fn matchmaker_card(ui: &mut egui::Ui, probe: &mut Probe) {
                 card(),
             );
         });
+}
+
+/// The Process priority card on its own: the three exact choices and the macOS refusal note,
+/// at the top of the real Performance tab.
+pub fn settings_priority(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 2, |ui, probe| {
+        priority_card(ui, probe);
+    });
+}
+
+fn priority_card(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_card(ui, probe, "settings.priority", "Process priority", |ui, probe| {
+        helper(
+            ui,
+            probe,
+            "settings.priority.about",
+            "Roblox runs above normal work; the exact nice value is applied, never a stand-in.",
+            card(),
+        );
+        setting_row(
+            ui,
+            probe,
+            "settings.priority.choice",
+            "Priority",
+            "Default / Above normal / High",
+            |ui, _probe| {
+                segmented_visual(ui, &["Default", "Above normal", "High"], 1, 340.0)
+            },
+        );
+        helper(
+            ui,
+            probe,
+            "settings.priority.note",
+            "macOS needs an administrator to lower nice; a refusal is shown, not hidden.",
+            card(),
+        );
+    });
 }

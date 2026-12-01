@@ -9,20 +9,20 @@ re-deriving any of it. Read this before touching `Cargo.toml`, `release/`, or a 
 
 - Project: native Rust + eframe/egui macOS launcher (GPL-3.0-only), crate and binary `creblox`.
 - Branch that ships: `main`. Releases are tagged `v<version>` directly on `main`.
-- Current version at the time of writing: **0.4.29** (`Cargo.toml:3`, `README.md:3`).
+- Current version: read it from `Cargo.toml:3` and `README.md:3` (0.5.98 when this runbook was reconciled against the published release).
 
 ---
 
 ## 1. The shape of a CREBLOX release (read this first)
 
-While Windows is paused a release attaches **no GitHub release assets** (`"assets": []`, as every pre-0.5.5 release and every release from now on has); the macOS-era-through-0.5.14 releases do carry the two zips the old workflow uploaded. What actually ships is:
+While Windows is paused a release attaches **exactly one GitHub release asset**, `CREBLOX-<ver>-macos-x64.zip` (the prebuilt Intel app); the two source zips are raw links on `main`, not assets, and no Windows asset exists. What actually ships is:
 
 | Piece | Where it lives | Who reads it |
 |---|---|---|
 | `release/CREBLOX-<ver>-update.zip` | committed to this repo, served over raw | The **in-app updater** (`src/updater.rs`) and the "quick update" path |
 | `release/CREBLOX-<ver>-full.zip` | committed to this repo, served over raw | People doing a fresh install |
 | Release body | GitHub release for tag `v<ver>` | The updater **parses it**; users read it |
-| `CREBLOX-<ver>-macos-x64.zip` | GitHub release asset, built by `.github/workflows/release-macos-prebuilt.yml` | The macOS updater's **fast path**: a finished app, installed in seconds |
+| `CREBLOX-<ver>-macos-x64.zip` | GitHub release asset, built by `.github/workflows/release-macos-prebuilt.yml` | The macOS updater's **fast path**: a finished app, installed in seconds. The **only** asset while Windows is paused. |
 
 Download URLs therefore look like this and must be used verbatim:
 
@@ -42,9 +42,9 @@ version instead.
 
 The prebuilt macOS app is the one download that is a release **asset**, not a tracked file: it
 cannot be built on a host without Apple's toolchain, so CI builds it on `macos-latest` and
-attaches it after the release exists. A release without that asset is still complete and
-updatable - macOS falls back to compiling the source overlay - so never wait on that job before
-publishing.
+attaches it to the draft. It is required, not optional: the workflow attaches the zip, appends
+its size + SHA-256 line, and only then publishes. A published release always has both; a release
+without them is a failed draft gate, not the old "macOS can compile the overlay instead" path.
 
 ---
 
@@ -90,8 +90,8 @@ into both archives, and `Update CREBLOX.command` rebuilds from it.
 
 ### 3.2 Write the release notes
 
-Follow the format contract in §5. Keep the `### Downloads` block last, update archive first, each
-line carrying its size and SHA-256.
+Follow the format contract in §5. The quick update line is the **first zip in the body**, the
+full build second, each line carrying its size and SHA-256; the change sections follow them.
 
 ### 3.3 Package the archives
 
@@ -118,12 +118,13 @@ Archives made this way are **source-only and unverified** — they must be rebui
 before being published, or the release must state plainly that it was not link-verified. Never
 remove the warning, never make the gate silent, and never present a skipped gate as verified.
 
-What the script produces (`scripts/package-release.sh`):
+What the script produces (`scripts/package-release.sh`). The names it writes in the repo root
+are **not** the published names; the next step renames them into `release/`:
 
-| Archive | Contents | Must **not** contain |
-|---|---|---|
-| `creblox-<ver>-macos-full.zip` → folder `CREBLOX <ver>` | `assets/ scripts/ src/ Cargo.toml Cargo.lock build.rs README.md LICENSE .gitignore`, both `.command` files, `creblox-update-remove.txt` | build output, `dist/`, `.DS_Store` |
-| `creblox-update-<ver>-macos.zip` → folder `CREBLOX <ver> update` | `scripts/ src/ Cargo.toml Cargo.lock`, `Update CREBLOX.command`, `creblox-update-remove.txt` | `build.rs`, `assets/` |
+| Published file | Script output (repo root) | Contents | Must **not** contain |
+|---|---|---|---|
+| `release/CREBLOX-<ver>-full.zip` | `creblox-<ver>-macos-full.zip`, folder `CREBLOX <ver>` | `assets/ scripts/ src/ Cargo.toml Cargo.lock build.rs README.md LICENSE .gitignore`, both `.command` files, `creblox-update-remove.txt` | build output, `dist/`, `.DS_Store` |
+| `release/CREBLOX-<ver>-update.zip` | `creblox-update-<ver>-macos.zip`, folder `CREBLOX <ver> update` | `scripts/ src/ Cargo.toml Cargo.lock`, `assets/icons/` (the SVGs `src/ui/icons.rs` embeds), `Update CREBLOX.command`, `creblox-update-remove.txt` | `build.rs`, the rest of `assets/`, build output, `dist/`, `.DS_Store` |
 
 `build.rs` is the marker `Update CREBLOX.command` uses to tell a complete project from an overlay,
 so an update must never carry it — the script hard-fails if it does.
@@ -143,7 +144,10 @@ exactly; the updater verifies the downloaded archive against the hash on the sam
 ### 3.4 Commit and push (this is the actual "upload")
 
 ```bash
-git add Cargo.toml Cargo.lock README.md release/CREBLOX-<ver>-update.zip release/CREBLOX-<ver>-full.zip
+git add Cargo.toml Cargo.lock README.md \
+    release/CREBLOX-<ver>-update.zip release/CREBLOX-<ver>-full.zip \
+    release/CREBLOX-<ver>-notes.md
+# release/CREBLOX-<ver>-changes.md too, when you wrote one
 git commit -m "release: <ver> archives"
 ```
 
@@ -247,8 +251,8 @@ u=re.search(r'https://\S+?\.zip', b).group(0)
 print('first zip:', u)
 print('hash on that line:', re.search(r'[0-9a-f]{64}', b.split(u)[1].split(chr(10))[0]).group(0))"
 
-# 4. the release's assets: none expected while Windows is paused (the macOS archives are
-#    raw links on main, not assets)
+# 4. the release's assets: exactly one, the prebuilt macOS app (the two source archives are
+#    raw links on main, not assets; there is no Windows asset while Windows is paused)
 curl -s https://api.github.com/repos/Vexa1/Custom-Launcher/releases/latest \
   | python3 -c "
 import json,sys
@@ -257,8 +261,8 @@ for a in d['assets']:
     print(a['size'], a['name'], a['browser_download_url'])
 print('assets:', len(d['assets']))"
 
-# 5. the asset list: the macOS prebuilt may be here, Windows must not be. The source fallback
-#    is the update overlay even though GitHub lists -full.zip first.
+# 5. the asset list: the macOS prebuilt must be here, Windows must not be. The source
+#    fallback is a raw main link, so it is not an asset and prints None.
 curl -s https://api.github.com/repos/Vexa1/Custom-Launcher/releases/latest \
   | python3 -c "
 import json,sys
@@ -282,12 +286,14 @@ draft. The Windows pick must stay `None`.
 
 The third check must show `...-update.zip` first and the hash printed for *that* file. Its
 pattern matches a Markdown link as well as a bare URL, exactly as the updater does (`find("https://")`
-inside each whitespace token). The fifth must show the prebuilt app and the update overlay among
-the macOS assets, and `windows: None` while Windows is paused: a Windows build finds no Windows
-zip in the notes either and reports no update instead of installing the macOS one. After the
-prebuilt job runs, its line's size and SHA-256 must equal the attached asset's. A published
-release with no asset or no line is a failed draft gate, not the old fallback path. Do not look
-for, download or verify a Windows asset - there is none to check.
+inside each whitespace token). The fifth must show exactly one asset, the prebuilt
+`CREBLOX-<ver>-macos-x64.zip`, with a non-zero size and a `sha256:` digest; `macOS source
+fallback: None` is expected because the update overlay is a raw `main` link, not an asset, and
+`windows: None` is required while Windows is paused: a Windows build finds no Windows zip in the
+notes either and reports no update instead of installing the macOS one. After the prebuilt job
+runs, its line's size and SHA-256 must equal the attached asset's `size` and `digest`. A
+published release with no asset or no line is a failed draft gate, not the old fallback path. Do
+not look for, download or verify a Windows asset - there is none to check.
 
 Also confirm the release is public: the repository `Vexa1/Custom-Launcher` is **public**
 (flipped during the audit), so anonymous `curl`/raw downloads must return `200` without a token.
@@ -321,7 +327,13 @@ If they 404, the repo went private again and every in-app update silently breaks
 Format, in this order:
 
 ```markdown
-<one sentence: what this release does for the user>
+## Quick update (existing installs)
+
+- **CREBLOX-<ver>-update.zip** — <bytes> bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-<ver>-update.zip — SHA-256 `<hash>`
+
+## Full build (fresh installs)
+
+- **CREBLOX-<ver>-full.zip** — <bytes> bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-<ver>-full.zip — SHA-256 `<hash>`
 
 ### Added        (omit when empty)
 - …
@@ -329,9 +341,6 @@ Format, in this order:
 - …
 ### Improved
 - …
-### Downloads
-- **Update only — used by the in-app updater**: [CREBLOX-<ver>-update.zip](https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-<ver>-update.zip) — 346,994 B, `8514633084a63f5cfe6b315b1fc9cd6e58afeebe985afe2e6500b9d94484b5a8`
-- **Full — fresh install**: [CREBLOX-<ver>-full.zip](https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-<ver>-full.zip) — 677,777 B, `f18200d1d8a2cbbfdfda5c993a1703e5720a44770c896271a1c6c20674494f2c`
 
 <short manual install/update instruction, ending with: user data in ~/Library/Application Support/CREBLOX is never touched>
 ```
@@ -340,7 +349,7 @@ Format, in this order:
 hash for one. The macOS prebuilt job appends one line before it publishes the draft:
 
 ```text
-macOS prebuilt (release asset): https://github.com/Vexa1/Custom-Launcher/releases/download/v<ver>/CREBLOX-<ver>-macos-x64.zip — 3,400,000 B — sha256 <hash>
+macOS prebuilt (release asset): https://github.com/Vexa1/Custom-Launcher/releases/download/v<ver>/CREBLOX-<ver>-macos-x64.zip — <bytes> B — sha256 <hash>
 ```
 
 That line is written by the workflow from the bytes it built, never by hand. It is added to the
@@ -354,8 +363,8 @@ How the parser reads it (`src/updater.rs`, platform rules in `src/release_links.
 
 - **Assets first, notes second.** `release_links::pick_zip_asset` takes this platform's build
   (`is_windows_zip`: ends `.zip` and contains `windows`; `is_macos_zip`: ends `.zip`, contains
-  `creblox`/`macos`, not `windows`). On macOS it prefers the `...-update.zip` overlay over the
-  full project zip even though GitHub lists assets alphabetically and puts `-full.zip` first.
+  `creblox`/`macos`, not `windows`). On macOS it prefers the `...-update.zip` overlay over a
+  full project zip if one is ever attached, whatever order GitHub lists them in.
   Every other zip is ignored, not installed, so the Windows asset cannot break a Mac. The
   prebuilt `-macos-x64.zip` is chosen separately and is never treated as a source archive. No
   usable asset means the notes are scanned instead.
@@ -396,10 +405,11 @@ How the parser reads it (`src/updater.rs`, platform rules in `src/release_links.
 Writing rules:
 
 - User-facing, past tense, no internals: no file:line, no "I/we", no "as requested", no apology,
-  no "verified here / not compiled here", no test-run narration.
+  no test-run narration. The one allowed exception is the §3.3 skipped-gate disclosure: when the
+  link gate was skipped, the notes must say plainly that these exact bytes were not link-verified.
 - Say what changed *for the user*; keep at most one line of root cause where it changes their
   behaviour.
-- Never edit a published hash or URL. Never re-order the downloads above the summary.
+- Never edit a published hash or URL. Keep the quick update line first: pre-0.5.5 installs take the first zip they see.
 - Title shape: `CREBLOX <ver> — <what is different now>`. All 31 releases follow this.
 - Releases older than the newest get `make_latest: false`; their bodies are historical, not
   rewritten on every release.
@@ -511,16 +521,19 @@ The repository was audited end to end; it came back clean and must stay that way
 
 ```
 [ ] Cargo.toml version bumped; Cargo.lock refreshed; README.md:3 bumped
-[ ] notes written: summary + Added/Fixed/Improved + Downloads (update first, size + SHA on its line)
-[ ] archives built; link gate NOT skipped (or explicitly marked unverified)
+[ ] notes written: quick update line first, full build second, change sections after,
+    size + SHA-256 on each download's own line
+[ ] archives built; link gate NOT skipped (or the notes say plainly they are not link-verified)
 [ ] zips moved to release/CREBLOX-<ver>-{update,full}.zip; hashes and sizes recorded
 [ ] committed "release: <ver> archives" and pushed to main via cloud_git
 [ ] GitHub release v<ver> created as a draft on main
-[ ] release-macos-prebuilt dispatched, green, prebuilt zip attached, one SHA-256 line in notes
+[ ] release-macos-prebuilt dispatched and green; CREBLOX-<ver>-macos-x64.zip attached
+[ ] its "macOS prebuilt (release asset):" line's size and SHA-256 equal the asset's size and digest
 [ ] release then published by the workflow and marked latest (not un-drafted by hand)
+[ ] assets[] is exactly that one macOS zip; "macOS source fallback: None", "windows: None"
 [ ] no Windows job dispatched, no Windows zip attached or mentioned (Windows is paused)
 [ ] both raw URLs return 200 with the exact byte sizes
-[ ] /releases/latest returns v<ver>, not draft
+[ ] /releases/latest returns v<ver>, draft false
 [ ] first zip in the body is the update archive, hash on the same line matches
 [ ] older releases untouched except make_latest: false
 [ ] no secret, no IP, no personal path in the tree or the notes

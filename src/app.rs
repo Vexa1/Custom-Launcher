@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -231,6 +231,9 @@ pub struct Creblox {
     pub auto_close_flag: Arc<AtomicBool>,
     pub watcher_stop: Arc<AtomicBool>,
     pub last_roblox_launch_ms: Arc<AtomicU64>,
+    /// The priority choice, in the watcher's compact encoding. Changing Settings stores it
+    /// here so the next scan re-applies the exact value to every live Roblox process.
+    pub roblox_priority_flag: Arc<AtomicU8>,
 
     pub friend_names: Vec<String>,
     pub friends: Vec<User>,
@@ -501,12 +504,14 @@ impl Creblox {
         let auto_close_flag = Arc::new(AtomicBool::new(settings.auto_close_roblox));
         let watcher_stop = Arc::new(AtomicBool::new(false));
         let last_roblox_launch_ms = Arc::new(AtomicU64::new(0));
+        let roblox_priority_flag = Arc::new(AtomicU8::new(settings.roblox_priority.index()));
         start_roblox_watcher(
             tx.clone(),
             cc.egui_ctx.clone(),
             Arc::clone(&auto_close_flag),
             Arc::clone(&watcher_stop),
             Arc::clone(&last_roblox_launch_ms),
+            Arc::clone(&roblox_priority_flag),
         );
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
@@ -632,6 +637,7 @@ impl Creblox {
             auto_close_flag,
             watcher_stop,
             last_roblox_launch_ms,
+            roblox_priority_flag,
             friend_names: Vec::new(),
             friends: crate::api::load_friends_cache(),
             friends_err: None,
@@ -4555,6 +4561,24 @@ impl Creblox {
                         self.sync_auth_session(true);
                     }
                 }
+                Msg::RobloxPriorityFailed { priority, error } => {
+                    let line = format!(
+                        "Roblox priority was not changed to {}: {error}",
+                        priority.label()
+                    );
+                    self.status = line.clone();
+                    self.push_toast(
+                        NotificationSource::Creblox,
+                        ToastKind::Error,
+                        "Roblox priority not changed",
+                        line,
+                        None,
+                        None,
+                        None,
+                        6.0,
+                        true,
+                    );
+                }
                 Msg::RobloxProcesses(running) => {
                     if self.roblox_running != running {
                         self.roblox_running = running;
@@ -5588,6 +5612,19 @@ impl Creblox {
                 fetch_game_servers(place_id, cursor.as_deref(), cookie.as_deref()),
             )
         });
+    }
+
+    /// Saves the scheduling choice and hands it to the watcher, which applies the exact nice
+    /// value to every live Roblox process on its next scan. A refusal is reported, never
+    /// replaced with a different value.
+    pub fn set_roblox_priority(&mut self, priority: crate::process_priority::ProcessPriority) {
+        if self.settings.roblox_priority == priority {
+            return;
+        }
+        self.settings.roblox_priority = priority;
+        self.roblox_priority_flag
+            .store(priority.index(), Ordering::Relaxed);
+        crate::auth::save_settings(&self.settings);
     }
 
     pub fn launch_place_id(&self, place_id: u64) {

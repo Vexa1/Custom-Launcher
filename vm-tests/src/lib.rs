@@ -93,6 +93,9 @@ pub mod watchdog;
 #[path = "../../src/settings.rs"]
 pub mod settings;
 
+#[path = "../../src/process_priority.rs"]
+pub mod process_priority;
+
 #[path = "../../src/startup_log.rs"]
 pub mod startup_log;
 

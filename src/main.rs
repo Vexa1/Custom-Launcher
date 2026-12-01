@@ -49,6 +49,7 @@ mod party_hud;
 mod party_server;
 mod platform;
 mod playtime;
+mod process_priority;
 mod profile_cache;
 mod ram_budget;
 mod refresh_policy;

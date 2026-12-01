@@ -1251,6 +1251,45 @@ pub fn settings(ui: &mut egui::Ui, probe: &mut Probe) {
                 });
             });
         });
+        ui.add_space(14.0);
+        card_min(ui, probe, "settings.priority", 940.0, 0.0, |ui, probe| {
+            heading(ui, probe, "settings.priority.title", "Process priority", 15.0);
+            ui.add_space(6.0);
+            body(
+                ui,
+                probe,
+                "settings.priority.about",
+                "Roblox runs at the exact nice value you pick; a refusal is shown, never hidden.",
+                MUTED(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                probe.button(
+                    ui,
+                    "settings.priority.default",
+                    "Default",
+                    Vec2::new(90.0, 26.0),
+                    SURFACE(),
+                    TEXT(),
+                );
+                probe.button(
+                    ui,
+                    "settings.priority.above",
+                    "Above normal",
+                    Vec2::new(124.0, 26.0),
+                    GREEN,
+                    ON_ACCENT,
+                );
+                probe.button(
+                    ui,
+                    "settings.priority.high",
+                    "High",
+                    Vec2::new(76.0, 26.0),
+                    CARD(),
+                    MUTED(),
+                );
+            });
+        });
     });
 }
 

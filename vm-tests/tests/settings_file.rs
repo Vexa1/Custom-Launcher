@@ -5,6 +5,7 @@
 //! stops writing the picture's box - or stops reading it - fails here instead of at a user's
 //! next launch.
 
+use creblox_vm_tests::process_priority::ProcessPriority;
 use creblox_vm_tests::settings::Settings;
 use creblox_vm_tests::settings_json::{
     SETTINGS_VERSION, SaveOutcome, load_settings_from, save_settings_to, settings_version,
@@ -91,6 +92,7 @@ fn every_shape() -> Settings {
 
     // Enums and the plain values around them.
     s.dark = true;
+    s.roblox_priority = ProcessPriority::AboveNormal;
     s.bg_mode = BgMode::SolidColor;
     s.bg_color = [7, 8, 9];
     s.bg_overlay = 0.55;

@@ -174,6 +174,9 @@ pub struct Settings {
     pub matchmaker_max_ping: Option<u32>,
     /// Servers the player asked to never be sent to again by the Matchmaker.
     pub matchmaker_skip: Vec<String>,
+    /// Scheduling priority requested for the Roblox game process. The exact nice value in
+    /// `process_priority` is applied; a refusal is shown, never replaced with another value.
+    pub roblox_priority: crate::process_priority::ProcessPriority,
 }
 
 impl Settings {
@@ -312,6 +315,7 @@ impl Default for Settings {
             matchmaker_enabled: false,
             matchmaker_max_ping: None,
             matchmaker_skip: Vec::new(),
+            roblox_priority: crate::process_priority::ProcessPriority::Default,
         }
     }
 }

@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.98
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.99
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -524,6 +524,24 @@ server qualifies the launch falls back to the normal one and the status line say
 example `No server qualified of 12 listed (9 full, 3 over 60 ms) - launching normally`). A party
 host with members still coordinates one server for the whole party, as before.
 
+### 2.8b Process priority
+
+Settings → Performance → **Process priority** asks the OS to schedule the Roblox game process
+above normal work. The choice is applied to every Roblox process the launcher sees, including a
+second copy started by multi-instance, and can be changed while a game is running.
+
+| Choice | Exact request |
+|---|---|
+| **Default** | Normal scheduling (nice `0`; normal priority class on Windows). |
+| **Above normal** | nice `-5` (above-normal priority class on Windows). |
+| **High** | nice `-10` (high priority class on Windows). |
+
+The launcher never substitutes a different value. macOS only lets an administrator lower a
+process's nice value, so **Above normal** and **High** are normally refused for a user-owned game
+process; the status line and a notification then say which value was refused and why, and the
+game keeps the priority it had. Windows uses the matching priority class instead. This tunes
+scheduling only: no affinity and no efficiency mode.
+
 ### 2.9 Shell, menu bar and integrations
 
 | Feature | How it works |
@@ -922,7 +940,7 @@ Source of truth: `src/settings.rs::Settings`; the file mapping and migrations li
 | Group | Keys |
 |---|---|
 | Appearance | `dark`, `bg_mode` (`theme_default`/`solid_color`/`wallpaper`), `bg_color: [r,g,b]`, `bg_wallpaper`, `bg_overlay`, `text_mode` (`auto`/`white`/`green`/`dark`), `borders_color`, `profile_color`, `friends_color`, `games_border_color`, `text_border_color`, `glass_edition`, `glass_opacity`, `glass_highlight`, `corner_roundness`, `animations_enabled`, `hover_animations`, `animated_backgrounds`, `video_previews` |
-| Performance | `target_fps`, `ram_limit_mb`, `cpu_limit_pct` |
+| Performance | `target_fps`, `ram_limit_mb`, `cpu_limit_pct`, `roblox_priority` (`default`/`above_normal`/`high`) |
 | Behaviour | `tray_enabled`, `tray_minimize_on_close`, `start_with_windows` (launch at login), `start_minimized_to_tray`, `auto_close_roblox`, `multi_instance`, `notifications_silent`, `auto_check_updates` / `auto_download_updates` (dormant update UI), `auto_refresh`, `minimize_on_game_launch`, `close_launcher_during_game`, `return_to_launcher_on_leave`, `show_server_badge` |
 | Overlay HUD | `overlay_enabled`, `overlay_corner`, `overlay_duration_secs`, `overlay_opacity`, `overlay_show_ip`, `overlay_show_job_id`, `overlay_panels` (one `{id,x,y}` per card), `overlay_stats_enabled`, `overlay_stats_corner`, `overlay_stats_cpu/ram/ping/session/clock/fps_cap`, `party_overlay`, `party_overlay_corner`, `overlay_flags_enabled`, `overlay_flags_corner`, `overlay_flags_max_lines`, `overlay_game_enabled`, `overlay_game_corner` |
 | Overlay picture & crosshair | `overlay_image_enabled`, `overlay_image_path`, `overlay_image_corner`, `overlay_image_size`, `overlay_image_opacity`, `overlay_image_offset_x/y`, `overlay_image_x/y/w/h` (the box the HUD editor saved; `w`/`h` at 0 fall back to the slider), `crosshair_enabled`, `crosshair_style`, `crosshair_size`, `crosshair_thickness`, `crosshair_gap`, `crosshair_color`, `crosshair_opacity`, `crosshair_offset_x/y`, `crosshair_image` |

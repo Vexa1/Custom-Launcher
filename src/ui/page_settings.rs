@@ -1,4 +1,5 @@
 use crate::app::Creblox;
+use crate::process_priority::ProcessPriority;
 use crate::auth::{data_dir, save_settings, write_ids};
 use crate::discord_rpc::{PresenceContext, PresenceOptions, render_game_activity};
 use crate::fastflags::{
@@ -688,6 +689,8 @@ impl Creblox {
             if section == 2 {
                 self.settings_matchmaker_card(ui);
                 ui.add_space(12.0);
+                self.settings_priority_card(ui);
+                ui.add_space(12.0);
             }
 
             // Roblox Client & Performance card
@@ -1198,6 +1201,59 @@ impl Creblox {
         });
         if save_changed {
             save_settings(&self.settings);
+        }
+    }
+
+    /// Scheduling priority for the Roblox game process: three exact nice values, applied by
+    /// the watcher as soon as it sees the process. macOS refuses a negative nice value for a
+    /// user-owned process; that refusal is shown rather than quietly downgraded.
+    fn settings_priority_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut pick = None;
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Process priority").size(17.0).strong());
+            small_text(
+                ui,
+                "Asks the system to schedule the Roblox game process above normal work. \
+                 The chosen nice value is applied to every Roblox process, including a second \
+                 copy from multi-instance, and is never quietly replaced with a different one."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for choice in ProcessPriority::ALL {
+                    let selected = self.settings.roblox_priority == choice;
+                    let pill = egui::Button::new(
+                        RichText::new(choice.label())
+                            .size(12.0)
+                            .color(if selected { Color32::WHITE } else { p.text }),
+                    )
+                    .fill(if selected { GREEN } else { p.card_bg })
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 26.0));
+                    let resp = ui
+                        .add(pill)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() && !selected {
+                        pick = Some(choice);
+                    }
+                    resp.on_hover_text(choice.detail());
+                }
+            });
+            ui.add_space(6.0);
+            small_text(
+                ui,
+                "Above normal and High lower the process's nice value. macOS only allows an \
+                 administrator to do that, so a normal user sees the refusal in the status \
+                 line and a notification; the game is not silently left on another priority."
+                    .to_string(),
+            );
+        });
+        if let Some(choice) = pick {
+            self.set_roblox_priority(choice);
         }
     }
 

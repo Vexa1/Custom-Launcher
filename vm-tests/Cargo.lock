@@ -202,6 +202,7 @@ dependencies = [
  "egui",
  "igd-next",
  "image",
+ "libc",
  "quote",
  "resvg",
  "serde",

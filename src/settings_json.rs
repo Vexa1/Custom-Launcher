@@ -440,6 +440,9 @@ pub fn load_settings_from(dir: &Path) -> Settings {
         server_show_players: v["server_show_players"]
             .as_bool()
             .unwrap_or(def.server_show_players),
+        roblox_priority: crate::process_priority::ProcessPriority::from_key(
+            v["roblox_priority"].as_str(),
+        ),
         matchmaker_enabled: v["matchmaker_enabled"]
             .as_bool()
             .unwrap_or(def.matchmaker_enabled),
@@ -610,6 +613,7 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "server_max_players": s.server_max_players,
         "server_max_ping": s.server_max_ping,
         "server_show_players": s.server_show_players,
+        "roblox_priority": s.roblox_priority.key(),
         "matchmaker_enabled": s.matchmaker_enabled,
         "matchmaker_max_ping": s.matchmaker_max_ping,
         "matchmaker_skip": s.matchmaker_skip,

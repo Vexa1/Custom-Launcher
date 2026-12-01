@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -938,6 +938,7 @@ pub fn start_roblox_watcher(
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     last_launch_ms: Arc<AtomicU64>,
+    priority: Arc<AtomicU8>,
 ) {
     thread::spawn(move || {
         // Multi-instance mode never terminates Roblox processes: a second account's copy
@@ -958,6 +959,12 @@ pub fn start_roblox_watcher(
         // stay alive (and keep receiving tray/settings changes) even before the player log
         // tells us which place was joined.
         let mut last_sent_procs: Option<bool> = None;
+        // The priority the user picked, and which processes already have it (or refused it).
+        // Both are keyed by pid and pruned when the copy exits, so a relaunch is asked again.
+        let mut priority_set: HashMap<u32, crate::process_priority::ProcessPriority> =
+            HashMap::new();
+        let mut priority_refused: HashMap<u32, crate::process_priority::ProcessPriority> =
+            HashMap::new();
         while !stop.load(Ordering::Relaxed) {
             let auto_close = enabled.load(Ordering::Relaxed) && !multi_instance;
             if !auto_close {
@@ -970,6 +977,8 @@ pub fn start_roblox_watcher(
                 ever_playing.clear();
                 reported_pids.clear();
                 notified_kill_pids.clear();
+                priority_set.clear();
+                priority_refused.clear();
                 recently_closed.retain(|_, t| t.elapsed() < Duration::from_secs(10));
                 if last_sent_session != Some(None) {
                     last_sent_session = Some(None);
@@ -997,8 +1006,49 @@ pub fn start_roblox_watcher(
             }
 
             let now_ms = now_unix_ms();
-            let launch_age_ms = now_ms.saturating_sub(last_launch_ms.load(Ordering::Relaxed));
             let active_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+            // Ask for the user's exact priority on every Roblox process. This runs once per
+            // pid per chosen value, and again if the choice changes while a game is running.
+            // A refusal is reported once and the process keeps its previous priority; it is
+            // never replaced with a quieter setting.
+            let desired_priority = crate::process_priority::ProcessPriority::from_index(
+                priority.load(Ordering::Relaxed),
+            );
+            priority_set.retain(|pid, _| active_pids.contains(pid));
+            priority_refused.retain(|pid, _| active_pids.contains(pid));
+            for p in &procs {
+                if priority_set.get(&p.pid) == Some(&desired_priority)
+                    || priority_refused.get(&p.pid) == Some(&desired_priority)
+                {
+                    continue;
+                }
+                match crate::process_priority::apply(p.pid, desired_priority) {
+                    Ok(()) => {
+                        priority_set.insert(p.pid, desired_priority);
+                        priority_refused.remove(&p.pid);
+                        crate::auth::log(&format!(
+                            "priority: Roblox pid {} -> {} (nice {})",
+                            p.pid,
+                            desired_priority.label(),
+                            desired_priority.nice()
+                        ));
+                    }
+                    Err(error) => {
+                        priority_refused.insert(p.pid, desired_priority);
+                        crate::auth::log(&format!(
+                            "priority: Roblox pid {} -> {} failed: {error}",
+                            p.pid,
+                            desired_priority.label()
+                        ));
+                        let _ = tx.send(Msg::RobloxPriorityFailed {
+                            priority: desired_priority,
+                            error,
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            let launch_age_ms = now_ms.saturating_sub(last_launch_ms.load(Ordering::Relaxed));
             seen_app_since.retain(|pid, _| active_pids.contains(pid));
             first_seen.retain(|pid, _| active_pids.contains(pid));
             ever_playing.retain(|pid| active_pids.contains(pid));
