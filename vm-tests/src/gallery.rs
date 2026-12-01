@@ -2936,6 +2936,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-matchmaker", settings_matchmaker),
         ("settings-priority", settings_priority),
         ("settings-shortcuts", settings_shortcuts),
+        ("settings-strap-import", settings_strap_import),
         ("settings-overlay", settings_overlay),
         ("settings-fastflags", settings_fastflags),
         ("settings-tray", settings_tray),
@@ -3062,6 +3063,54 @@ pub fn settings_shortcuts(ui: &mut egui::Ui, probe: &mut Probe) {
                 );
                 ui.add_space(8.0);
                 primary_button_visual(ui, "Create shortcut", 150.0);
+            },
+        );
+    });
+}
+
+/// The Bloxstrap/Fishstrap import card on its own, at the top of the FastFlags tab.
+pub fn settings_strap_import(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 4, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.strap",
+            "Import from Bloxstrap or Fishstrap",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.strap.about",
+                    "Reads a copied Bloxstrap/Fishstrap folder; nothing inside Roblox.app is written.",
+                    card(),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.strap.source",
+                    "Source",
+                    "Bloxstrap \u{00B7} 412 FastFlags \u{00B7} 37 new, 2 changed, 373 unchanged",
+                    |ui, _probe| {
+                        segmented_visual(ui, &["Folder", "Settings.json"], 0, 240.0)
+                    },
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.strap.mapped",
+                    "Mapped settings",
+                    "FPS cap, FPS counter, MSAA, quality and Discord Rich Presence.",
+                    |ui, _probe| text_field_visual(ui, "FPS cap 240 \u{00B7} Discord off", 200.0),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.strap.skipped",
+                    "Not transferable: Theme, Locale, Channel",
+                    card(),
+                );
+                ui.add_space(8.0);
+                primary_button_visual(ui, "Import 417", 140.0);
             },
         );
     });

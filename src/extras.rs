@@ -15,6 +15,9 @@ pub struct ExtrasState {
     pub shortcut_place: String,
     pub shortcut_icon: String,
     pub shortcut_folder: String,
+    pub strap_plan: Option<crate::strap_import::StrapPlan>,
+    pub strap_error: Option<String>,
+    pub strap_busy: bool,
     pub status: String,
     pub news: Vec<crate::news::NewsItem>,
     pub news_rx: Option<std::sync::mpsc::Receiver<Result<Vec<crate::news::NewsItem>, String>>>,
@@ -37,6 +40,9 @@ impl Default for ExtrasState {
             shortcut_folder: crate::launcher_shortcuts::default_folder()
                 .to_string_lossy()
                 .to_string(),
+            strap_plan: None,
+            strap_error: None,
+            strap_busy: false,
             status: String::new(),
             news: Vec::new(),
             news_rx: None,

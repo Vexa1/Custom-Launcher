@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.100
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.101
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -102,8 +102,8 @@ Everything listed here exists in the code today. File references point at the im
 | **Presets** (`fastflags.rs:146-176`) | *Competitive* (Metal on macOS / D3D11 on Windows, Voxel lighting, no shadows, low-quality textures, no post-FX, no grass, telemetry off) and *Quality* (automatic renderer, Future lighting, telemetry off). |
 | **Toggles** | Renderer (Auto / Metal / OpenGL on macOS), lighting mode (Default / Voxel / ShadowMap / Future), shadows, texture quality, post-FX, grass, telemetry, in-game FPS counter, MSAA (1/2/4/8), quality level override (1–21), FPS cap (`DFIntTaskSchedulerTargetFps`). |
 | **Custom flags** | A free-form `key → JSON value` map with typed parsing (`true`, `false`, `null`, integers, floats, strings) in the FastFlags editor. |
-| **Import / export** (`fastflags.rs`) | Export the effective flags as JSON; import a JSON blob back into the custom map. |
-| **Where flags are written** (`fastflags.rs:489-533`) | macOS: `~/Library/Preferences/com.roblox.Roblox/ClientAppSettings.json`, and additionally `RobloxPlayer.app/Contents/MacOS/ClientSettings/ClientAppSettings.json` for older clients. Windows: `ClientSettings/ClientAppSettings.json` in the active version folder. A write that fails on one target is tolerated as long as one succeeds. |
+| **Import / export** (`fastflags.rs`) | Export the effective flags as JSON; import a JSON blob back into the custom map. **Settings → FastFlags → Import from Bloxstrap or Fishstrap** reads a copied Bloxstrap/Fishstrap folder (or `Settings.json`): their FastFlags merge into the custom map, and the FPS cap, FPS counter, MSAA, quality and Discord Rich Presence map to the native controls. A preview shows new/changed/unchanged flags and what will not transfer; nothing is uploaded. |
+| **Where flags are written** (`fastflags.rs`) | macOS: `~/Library/Preferences/com.roblox.Roblox/ClientAppSettings.json` only. The legacy in-bundle `ClientSettings` copy is no longer written, so `Roblox.app` stays signed. Windows: `ClientSettings/ClientAppSettings.json` in the active version folder. |
 | **Managed keys** (`BUILTIN_MANAGED_KEYS`) | Turning a toggle off *removes* its keys instead of writing `false`, so Roblox's own defaults return. |
 | **Apply on launch** (`sync_saved_fastflags_before_launch`) | Flags are re-synced immediately before every launch so editing them in Settings takes effect on the next join without restarting CREBLOX. |
 

@@ -840,6 +840,10 @@ pub enum Msg {
     ShortcutFolderPicked(Option<String>),
     /// A launcher shortcut was written to the chosen folder, or why it was not.
     ShortcutCreated(Result<std::path::PathBuf, String>),
+    /// A Bloxstrap/Fishstrap folder or JSON file was picked in the native dialog.
+    StrapPicked(Option<String>),
+    /// The picked Bloxstrap/Fishstrap source was read and mapped, or why it was not.
+    StrapScanned(Result<crate::strap_import::StrapPlan, String>),
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),

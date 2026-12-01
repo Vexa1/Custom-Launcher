@@ -4621,6 +4621,32 @@ impl Creblox {
                         );
                     }
                 },
+                Msg::StrapPicked(path) => match path {
+                    Some(path) => {
+                        self.extras.strap_busy = true;
+                        self.extras.strap_error = None;
+                        self.extras.strap_plan = None;
+                        self.spawn(move || {
+                            Msg::StrapScanned(crate::strap_import::scan(
+                                std::path::Path::new(&path),
+                            ))
+                        });
+                    }
+                    None => self.extras.strap_busy = false,
+                },
+                Msg::StrapScanned(result) => {
+                    self.extras.strap_busy = false;
+                    match result {
+                        Ok(plan) => {
+                            self.extras.strap_plan = Some(plan);
+                            self.extras.strap_error = None;
+                        }
+                        Err(error) => {
+                            self.extras.strap_plan = None;
+                            self.extras.strap_error = Some(error);
+                        }
+                    }
+                }
                 Msg::RobloxProcesses(running) => {
                     if self.roblox_running != running {
                         self.roblox_running = running;

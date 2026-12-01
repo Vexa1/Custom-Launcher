@@ -63,6 +63,7 @@ mod settings_json;
 mod sha256;
 mod shortcuts;
 mod startup_log;
+mod strap_import;
 #[allow(dead_code)]
 mod telemetry;
 mod theme;

@@ -341,6 +341,8 @@ Format, in this order:
 - …
 ### Improved
 - …
+### Needs testing on a real Mac
+- … (say explicitly when there is nothing to test)
 
 <short manual install/update instruction, ending with: user data in ~/Library/Application Support/CREBLOX is never touched>
 ```
@@ -535,6 +537,31 @@ The repository was audited end to end; it came back clean and must stay that way
 [ ] both raw URLs return 200 with the exact byte sizes
 [ ] /releases/latest returns v<ver>, draft false
 [ ] first zip in the body is the update archive, hash on the same line matches
+[ ] notes include a "Needs testing on a real Mac" list
 [ ] older releases untouched except make_latest: false
 [ ] no secret, no IP, no personal path in the tree or the notes
 ```
+
+## 11. Roblox bundle edits (policy from 0.5.101)
+
+The old "never modify files inside Roblox.app" rule is replaced. A bundle edit is allowed only
+when all of these hold:
+
+1. **Opt-in.** Every feature that writes into `Roblox.app` is off by default, and Settings says
+   plainly that it can break Roblox's signature and that a Roblox update undoes the edit.
+2. **Back up first.** Copy each changed file to
+   `~/Library/Application Support/CREBLOX/roblox-backup/<roblox-version>/` and keep a manifest.
+3. **One-click restore.** Restore the backups from Settings and automatically when the feature
+   is switched off. A failed restore is reported, never reported as success.
+4. **Re-sign.** `codesign --force --deep -s -` the bundle and clear quarantine, as the macOS
+   updater does; surface every failure.
+5. **Roblox updates.** Detect the version from `Info.plist`/`Versions`, drop stale backups, and
+   re-apply only if the feature is still on.
+6. **Scope.** Touch only the Roblox bundle and its `Versions` folders; never account data or
+   cookies.
+7. **No UI blocking.** All of it runs in a worker.
+8. Release notes list every edit that could not be verified on a real Mac.
+
+Phase 4 (local certificate + system proxy) is **not approved**: do not add certificate-generation
+or system-proxy code until the user says so. A bundle-level alternative must be proposed and
+approved first.

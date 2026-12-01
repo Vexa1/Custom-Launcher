@@ -5,6 +5,7 @@ use crate::discord_rpc::{PresenceContext, PresenceOptions, render_game_activity}
 use crate::fastflags::{
     LightingMode, RendererMode, export_effective_flags_json, format_flag_value,
     import_custom_flags_json, parse_flag_value, save_fastflags, sync_client_fastflags,
+    sync_client_fastflags_user_only,
 };
 use crate::roblox_process::{
     apply_fps_setting, close_tray_roblox_processes, find_player, handler_status, register, restore,
@@ -1071,6 +1072,7 @@ impl Creblox {
 
             // Built-in FastFlags card
             if section == 4 {
+                self.strap_import_card(ui);
                 self.settings_fastflags_card(ui);
             }
 
@@ -2161,6 +2163,196 @@ impl Creblox {
         });
         if changed {
             save_settings(&self.settings);
+        }
+    }
+
+    /// Bloxstrap/Fishstrap import: reads their JSON, previews the merge, and writes only
+    /// CREBLOX config plus the user-level Roblox preferences file.
+    fn strap_import_card(&mut self, ui: &mut egui::Ui) {
+        let mut pick_folder = false;
+        let mut pick_file = false;
+        let mut import = false;
+        let mut cancel = false;
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Import from Bloxstrap or Fishstrap")
+                    .size(15.0)
+                    .strong(),
+            );
+            small_text(
+                ui,
+                "Reads Settings.json and Modifications/ClientSettings/ClientAppSettings.json from a folder you choose. FastFlags merge into your custom flags; the FPS cap, FPS counter, MSAA, quality and Discord Rich Presence become CREBLOX settings. Nothing is uploaded and nothing inside Roblox.app is written."
+                    .to_string(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose folder…").clicked() {
+                    pick_folder = true;
+                }
+                if ui.button("Choose Settings.json…").clicked() {
+                    pick_file = true;
+                }
+            });
+            if self.extras.strap_busy {
+                small_text(ui, "Reading…".to_string());
+            }
+            if let Some(error) = self.extras.strap_error.as_ref() {
+                ui.label(
+                    RichText::new(error)
+                        .size(12.0)
+                        .color(crate::theme::text_ink(ui, RED)),
+                );
+            }
+            if let Some(plan) = self.extras.strap_plan.as_ref() {
+                let counts = plan.merge_counts(&self.fastflags.custom_flags);
+                ui.add_space(6.0);
+                let mut files = Vec::new();
+                if plan.settings_path.is_some() {
+                    files.push("Settings.json");
+                }
+                if plan.flags_path.is_some() {
+                    files.push("ClientAppSettings.json");
+                }
+                if !files.is_empty() {
+                    small_text(ui, format!("Read {}", files.join(" + ")));
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} FastFlags · {} new, {} changed, {} unchanged",
+                        plan.source,
+                        plan.flags.len(),
+                        counts.added,
+                        counts.updated,
+                        counts.unchanged
+                    ))
+                    .size(12.5)
+                    .strong(),
+                );
+                let mut mapped = Vec::new();
+                if let Some(fps) = plan.target_fps {
+                    mapped.push(format!("FPS cap {fps}"));
+                }
+                if let Some(on) = plan.show_fps {
+                    mapped.push(format!("FPS counter {}", if on { "on" } else { "off" }));
+                }
+                if let Some(samples) = plan.msaa {
+                    mapped.push(format!("MSAA {samples}x"));
+                }
+                if let Some(level) = plan.quality_level {
+                    mapped.push(format!("quality {level}"));
+                }
+                if let Some(on) = plan.discord_rpc {
+                    mapped.push(format!(
+                        "Discord Rich Presence {}",
+                        if on { "on" } else { "off" }
+                    ));
+                }
+                if !mapped.is_empty() {
+                    small_text(ui, mapped.join(" · "));
+                }
+                if !plan.skipped_settings.is_empty() {
+                    small_text(
+                        ui,
+                        format!("Not transferable: {}", plan.skipped_settings.join(", ")),
+                    );
+                }
+                if plan.skipped_values > 0 {
+                    small_text(
+                        ui,
+                        format!(
+                            "{} nested value(s) skipped; FastFlags must be booleans, numbers or strings.",
+                            plan.skipped_values
+                        ),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    let total = plan.flags.len() + plan.settings_count();
+                    if ui.button(format!("Import {total}")).clicked() {
+                        import = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            }
+        });
+        if pick_folder {
+            self.extras.strap_busy = true;
+            self.extras.strap_error = None;
+            self.spawn(|| crate::types::Msg::StrapPicked(crate::strap_import::pick_folder()));
+        }
+        if pick_file {
+            self.extras.strap_busy = true;
+            self.extras.strap_error = None;
+            self.spawn(|| crate::types::Msg::StrapPicked(crate::strap_import::pick_file()));
+        }
+        if cancel {
+            self.extras.strap_plan = None;
+            self.extras.strap_error = None;
+        }
+        if import {
+            if let Some(plan) = self.extras.strap_plan.take() {
+                let counts = plan.merge_counts(&self.fastflags.custom_flags);
+                for key in plan.mapped_keys() {
+                    self.fastflags.custom_flags.remove(key);
+                }
+                for (key, value) in &plan.flags {
+                    self.fastflags.custom_flags.insert(key.clone(), value.clone());
+                }
+                if let Some(fps) = plan.target_fps {
+                    self.settings.target_fps = Some(fps);
+                }
+                if let Some(show) = plan.show_fps {
+                    self.fastflags.show_fps = show;
+                }
+                if let Some(samples) = plan.msaa {
+                    self.fastflags.msaa = Some(samples);
+                }
+                if let Some(level) = plan.quality_level {
+                    self.fastflags.quality_level = Some(level);
+                }
+                if let Some(enabled) = plan.discord_rpc {
+                    self.settings.discord_rpc_enabled = enabled;
+                }
+                let _ = save_fastflags(&self.fastflags);
+                save_settings(&self.settings);
+                let removed = plan.mapped_keys();
+                let sync = sync_client_fastflags_user_only(
+                    &self.fastflags,
+                    self.settings.target_fps,
+                    &removed,
+                );
+                let summary = format!(
+                    "Imported {} FastFlags ({} new, {} changed) and {} settings from {}.",
+                    plan.flags.len(),
+                    counts.added,
+                    counts.updated,
+                    plan.settings_count(),
+                    plan.source
+                );
+                self.extras.strap_error = None;
+                match sync {
+                    Ok(()) => {
+                        self.status = summary.clone();
+                        self.push_toast(
+                            crate::types::NotificationSource::Creblox,
+                            crate::types::ToastKind::Success,
+                            "Settings imported",
+                            summary,
+                            None,
+                            None,
+                            None,
+                            5.0,
+                            true,
+                        );
+                    }
+                    Err(error) => {
+                        self.extras.strap_error = Some(error.clone());
+                        self.status =
+                            format!("{summary} But applying them to Roblox failed: {error}");
+                    }
+                }
+            }
         }
     }
 

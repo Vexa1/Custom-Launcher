@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use crate::auth::{data_dir, load_settings};
+#[cfg(not(target_os = "macos"))]
 use crate::roblox_process::find_player;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -530,53 +531,45 @@ pub fn sync_client_fastflags(
     sync_to_version_dir(&version_dir, cfg, target_fps, removed_keys)
 }
 
-/// macOS reads FastFlags from the user preferences folder; older builds also
-/// honour a ClientSettings folder next to the player inside Roblox.app. Write
-/// both so flags apply regardless of the client version.
+/// macOS reads FastFlags from the user preferences folder, which is outside the app bundle.
+/// Writing only that file keeps `Roblox.app` signed; the legacy in-bundle copy is not written
+/// until an opt-in backup-and-re-sign path exists.
 #[cfg(target_os = "macos")]
 pub fn sync_client_fastflags(
     cfg: &FastFlagsConfig,
     target_fps: Option<u32>,
     removed_keys: &[&str],
 ) -> Result<(), String> {
-    let mut targets: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        targets.push(
-            PathBuf::from(home)
-                .join("Library")
-                .join("Preferences")
-                .join("com.roblox.Roblox")
-                .join("ClientAppSettings.json"),
-        );
-    }
-    if let Some(player) = find_player() {
-        if let Some(mac_os_dir) = player.parent() {
-            targets.push(
-                mac_os_dir
-                    .join("ClientSettings")
-                    .join("ClientAppSettings.json"),
-            );
-        }
-    }
-    if targets.is_empty() {
-        return Err("Roblox is not installed. Install it once from roblox.com first.".to_string());
-    }
+    sync_client_fastflags_user_only(cfg, target_fps, removed_keys)
+}
 
-    let mut wrote_any = false;
-    let mut last_err = String::new();
-    for target in targets {
-        match write_client_settings_file(&target, cfg, target_fps, removed_keys) {
-            Ok(()) => wrote_any = true,
-            Err(e) => last_err = e,
-        }
-    }
-    if wrote_any {
-        Ok(())
-    } else if last_err.is_empty() {
-        Err("Could not write Roblox FastFlags".to_string())
-    } else {
-        Err(last_err)
-    }
+/// Applies flags to the current user's Roblox preferences file only, never inside
+/// `Roblox.app`. The Bloxstrap/Fishstrap import uses this so it cannot invalidate the
+/// bundle's signature or need a backup/re-sign cycle.
+#[cfg(target_os = "macos")]
+pub fn sync_client_fastflags_user_only(
+    cfg: &FastFlagsConfig,
+    target_fps: Option<u32>,
+    removed_keys: &[&str],
+) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "Could not find your home folder.".to_string())?;
+    let file = PathBuf::from(home)
+        .join("Library")
+        .join("Preferences")
+        .join("com.roblox.Roblox")
+        .join("ClientAppSettings.json");
+    write_client_settings_file(&file, cfg, target_fps, removed_keys)
+}
+
+/// Windows has no app bundle; the version directory is the normal FastFlags target.
+#[cfg(not(target_os = "macos"))]
+pub fn sync_client_fastflags_user_only(
+    cfg: &FastFlagsConfig,
+    target_fps: Option<u32>,
+    removed_keys: &[&str],
+) -> Result<(), String> {
+    sync_client_fastflags(cfg, target_fps, removed_keys)
 }
 
 pub fn sync_saved_fastflags_before_launch() -> Result<(), String> {
