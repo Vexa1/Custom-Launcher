@@ -4132,6 +4132,17 @@ impl Creblox {
     }
 }
 
+/// The enclosing `.app` of the running launcher, when it was started from one.
+fn creblox_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    crate::launcher_shortcuts::enclosing_app(&exe)
+}
+
+/// The installed Roblox app bundle, when a player exists.
+fn roblox_bundle_path() -> Option<std::path::PathBuf> {
+    find_player().and_then(|player| crate::launcher_shortcuts::enclosing_app(&player))
+}
+
 /// Opens the native file picker and returns the chosen image path.
 fn choose_image_file() -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -4178,6 +4189,9 @@ impl Creblox {
             }
         }
         let mut status = std::mem::take(&mut self.extras.status);
+        let mut pick_shortcut_icon = false;
+        let mut pick_shortcut_folder = false;
+        let mut create_shortcut = false;
         card_frame(ui, 18).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -4278,6 +4292,103 @@ impl Creblox {
                     "Cmd+Shift+L shows the launcher; Cmd+Shift+O toggles the server HUD."
                 } else {
                     "Ctrl+Shift+L shows the launcher; Ctrl+Shift+O toggles the server HUD."
+                }
+                .to_string(),
+            );
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Launcher shortcuts").size(14.0).strong());
+            small_text(
+                ui,
+                "Create a normal .app or .command that opens CREBLOX, Roblox or one game. Pick any name and, for .app, any image as the icon. It is saved where you choose; nothing inside Roblox.app or CREBLOX.app is ever changed."
+                    .to_string(),
+            );
+            let shortcut_target = self.extras.shortcut_target;
+            let shortcut_format = self.extras.shortcut_format;
+            let place_id = self
+                .extras
+                .shortcut_place
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Opens:");
+                for target in crate::launcher_shortcuts::ShortcutTarget::ALL {
+                    if ui
+                        .selectable_label(shortcut_target == target, target.label())
+                        .clicked()
+                    {
+                        self.extras.shortcut_target = target;
+                    }
+                }
+            });
+            if shortcut_target == crate::launcher_shortcuts::ShortcutTarget::Game {
+                ui.horizontal(|ui| {
+                    ui.label("Place ID:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.extras.shortcut_place)
+                            .desired_width(120.0)
+                            .hint_text("e.g. 1818"),
+                    );
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Format:");
+                for format in crate::launcher_shortcuts::ShortcutFormat::ALL {
+                    if ui
+                        .selectable_label(shortcut_format == format, format.label())
+                        .clicked()
+                    {
+                        self.extras.shortcut_format = format;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.extras.shortcut_name)
+                        .desired_width(220.0)
+                        .hint_text(crate::launcher_shortcuts::default_name(
+                            shortcut_target,
+                            place_id,
+                        )),
+                );
+            });
+            if shortcut_format == crate::launcher_shortcuts::ShortcutFormat::App {
+                ui.horizontal(|ui| {
+                    ui.label("Icon:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.extras.shortcut_icon)
+                            .desired_width(220.0)
+                            .hint_text("PNG, JPEG or ICNS"),
+                    );
+                    if ui.button("Choose…").clicked() {
+                        pick_shortcut_icon = true;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Save to:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.extras.shortcut_folder)
+                        .desired_width(260.0)
+                        .hint_text("Folder"),
+                );
+                if ui.button("Choose…").clicked() {
+                    pick_shortcut_folder = true;
+                }
+            });
+            if ui.button("Create shortcut").clicked() {
+                create_shortcut = true;
+            }
+            small_text(
+                ui,
+                if shortcut_format == crate::launcher_shortcuts::ShortcutFormat::App {
+                    "The .app opens like any other app and can be renamed or deleted. The icon is converted locally; no image is uploaded."
+                } else {
+                    "The .command is a plain script. Finder shows the Terminal icon for it, so a custom icon needs .app."
                 }
                 .to_string(),
             );
@@ -4576,6 +4687,39 @@ impl Creblox {
                 small_text(ui, status.clone());
             }
         });
+        if pick_shortcut_icon {
+            self.spawn(|| crate::types::Msg::ShortcutIconPicked(crate::launcher_shortcuts::pick_icon()));
+        }
+        if pick_shortcut_folder {
+            self.spawn(|| {
+                crate::types::Msg::ShortcutFolderPicked(crate::launcher_shortcuts::pick_folder())
+            });
+        }
+        if create_shortcut {
+            let icon = self.extras.shortcut_icon.trim();
+            let request = crate::launcher_shortcuts::ShortcutRequest {
+                target: self.extras.shortcut_target,
+                format: self.extras.shortcut_format,
+                name: self.extras.shortcut_name.clone(),
+                place_id: self
+                    .extras
+                    .shortcut_place
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0),
+                icon: if icon.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(icon))
+                },
+                folder: std::path::PathBuf::from(self.extras.shortcut_folder.trim()),
+                creblox_bundle: creblox_bundle_path(),
+                roblox_bundle: roblox_bundle_path(),
+            };
+            self.spawn(move || {
+                crate::types::Msg::ShortcutCreated(crate::launcher_shortcuts::create(&request))
+            });
+        }
         self.extras.status = status;
     }
 

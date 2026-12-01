@@ -834,6 +834,12 @@ pub enum Msg {
         priority: crate::process_priority::ProcessPriority,
         error: String,
     },
+    /// A shortcut icon was picked in the native dialog (None when it was cancelled).
+    ShortcutIconPicked(Option<String>),
+    /// A shortcut destination folder was picked in the native dialog.
+    ShortcutFolderPicked(Option<String>),
+    /// A launcher shortcut was written to the chosen folder, or why it was not.
+    ShortcutCreated(Result<std::path::PathBuf, String>),
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),

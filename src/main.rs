@@ -25,6 +25,7 @@ mod fastflags;
 mod friend_names;
 mod keystrokes;
 mod keystrokes_window;
+mod launcher_shortcuts;
 mod game_log;
 mod game_overlay;
 mod global_shortcuts;

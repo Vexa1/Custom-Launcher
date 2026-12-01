@@ -4579,6 +4579,48 @@ impl Creblox {
                         true,
                     );
                 }
+                Msg::ShortcutIconPicked(path) => {
+                    if let Some(path) = path {
+                        self.extras.shortcut_icon = path;
+                        self.extras.status = "Shortcut icon selected.".to_string();
+                    }
+                }
+                Msg::ShortcutFolderPicked(path) => {
+                    if let Some(path) = path {
+                        self.extras.shortcut_folder = path;
+                        self.extras.status = "Shortcut folder selected.".to_string();
+                    }
+                }
+                Msg::ShortcutCreated(result) => match result {
+                    Ok(path) => {
+                        self.extras.status = format!("Created {}.", path.display());
+                        self.push_toast(
+                            NotificationSource::Creblox,
+                            ToastKind::Success,
+                            "Shortcut created",
+                            path.display().to_string(),
+                            None,
+                            None,
+                            None,
+                            5.0,
+                            true,
+                        );
+                    }
+                    Err(error) => {
+                        self.extras.status = error.clone();
+                        self.push_toast(
+                            NotificationSource::Creblox,
+                            ToastKind::Error,
+                            "Shortcut not created",
+                            error,
+                            None,
+                            None,
+                            None,
+                            6.0,
+                            true,
+                        );
+                    }
+                },
                 Msg::RobloxProcesses(running) => {
                     if self.roblox_running != running {
                         self.roblox_running = running;

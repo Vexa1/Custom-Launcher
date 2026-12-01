@@ -1737,6 +1737,40 @@ fn toggle_visual(ui: &mut egui::Ui, on: bool) {
         .circle_filled(Pos2::new(x, track.center().y), 8.0, Color32::WHITE);
 }
 
+fn text_field_visual(ui: &mut egui::Ui, hint: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(7),
+        Palette::of(!light()).extreme_bg,
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, border()),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        hint,
+        font(11.0),
+        muted(),
+    );
+}
+
+fn primary_button_visual(ui: &mut egui::Ui, label: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(7), accent());
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font(11.5),
+        text(),
+    );
+}
+
 fn segmented_visual(ui: &mut egui::Ui, options: &[&str], active: usize, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(255), elevated());
@@ -2901,6 +2935,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-performance", settings_performance),
         ("settings-matchmaker", settings_matchmaker),
         ("settings-priority", settings_priority),
+        ("settings-shortcuts", settings_shortcuts),
         ("settings-overlay", settings_overlay),
         ("settings-fastflags", settings_fastflags),
         ("settings-tray", settings_tray),
@@ -2963,6 +2998,72 @@ fn matchmaker_card(ui: &mut egui::Ui, probe: &mut Probe) {
 pub fn settings_priority(ui: &mut egui::Ui, probe: &mut Probe) {
     settings_shell(ui, probe, 2, |ui, probe| {
         priority_card(ui, probe);
+    });
+}
+
+/// The Launcher shortcuts card on its own: the Extras tab's target, format and name fields
+/// are long, so this keeps the layout check on one 900x700 window.
+pub fn settings_shortcuts(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 9, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.shortcuts",
+            "Launcher shortcuts",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.shortcuts.about",
+                    "A normal .app or .command that opens CREBLOX, Roblox or one game. Roblox.app is never changed.",
+                    card(),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.shortcuts.opens",
+                    "Opens",
+                    "CREBLOX, Roblox, or one game by place ID.",
+                    |ui, _probe| {
+                        segmented_visual(ui, &["CREBLOX", "Roblox", "Game"], 0, 280.0)
+                    },
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.shortcuts.format",
+                    "Format",
+                    ".app keeps a custom icon; .command is a plain script.",
+                    |ui, _probe| segmented_visual(ui, &[".app", ".command"], 0, 200.0),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.shortcuts.name",
+                    "Name",
+                    "Used for the file and the app's label.",
+                    |ui, _probe| text_field_visual(ui, "CREBLOX", 200.0),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.shortcuts.icon",
+                    "Icon",
+                    "PNG, JPEG or ICNS; converted on this Mac.",
+                    |ui, _probe| text_field_visual(ui, "Choose an image", 200.0),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.shortcuts.folder",
+                    "Save to",
+                    "The folder the shortcut is written to.",
+                    |ui, _probe| text_field_visual(ui, "~/Desktop", 200.0),
+                );
+                ui.add_space(8.0);
+                primary_button_visual(ui, "Create shortcut", 150.0);
+            },
+        );
     });
 }
 

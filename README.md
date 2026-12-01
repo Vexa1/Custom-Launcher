@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.99
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.100
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -541,6 +541,23 @@ process's nice value, so **Above normal** and **High** are normally refused for 
 process; the status line and a notification then say which value was refused and why, and the
 game keeps the priority it had. Windows uses the matching priority class instead. This tunes
 scheduling only: no affinity and no efficiency mode.
+
+### 2.8c Launcher shortcuts
+
+Settings → Extras → **Launcher shortcuts** writes a normal launcher file to a folder you choose.
+It opens **CREBLOX**, **Roblox**, or one game by place ID, under any name.
+
+| Choice | Result |
+|---|---|
+| **.app** | A small app bundle with the name and, optionally, any PNG, JPEG or ICNS image as its icon. |
+| **.command** | A plain executable shell script. Finder shows the Terminal icon, so use .app when the icon matters. |
+
+The icon is converted locally with `sips`/`iconutil`; the image is never uploaded. A new shortcut
+never overwrites an existing file (`Game.app`, then `Game 2.app`). The target is resolved through
+LaunchServices (`open -a` for the installed CREBLOX or Roblox bundle) or the
+`roblox://experiences/start?placeId=…` URI for a game. The chosen folder must exist and must not
+be inside any `.app` bundle, so `Roblox.app` and `CREBLOX.app` are never modified and their
+signatures stay valid. macOS only in this release; Windows remains paused.
 
 ### 2.9 Shell, menu bar and integrations
 
@@ -1188,9 +1205,9 @@ Read this before editing. These are not preferences; breaking them breaks Catali
 
 ## 8. Credits
 
-The native Extras tools in 0.5.97 — URI handoff, FastFlag profiles/search, theme packs, local
-crash reports, the keystroke overlay, the read-only MCP server, the string catalog, global
-shortcuts and the release news feed — are informed by Voidstrap (KloBraticc/Voidstrap,
+The native Extras tools from 0.5.97 onward — URI handoff, FastFlag profiles/search, theme packs,
+local crash reports, the keystroke overlay, the read-only MCP server, the string catalog, global
+shortcuts, launcher shortcuts and the release news feed — are informed by Voidstrap (KloBraticc/Voidstrap,
 [github.com/KloBraticc/Voidstrap](https://github.com/KloBraticc/Voidstrap)).
 Voidstrap is licensed under [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html); these are a
 native Rust reimplementation, and no Voidstrap binary, C# or .NET code ships in CREBLOX.

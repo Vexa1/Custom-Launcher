@@ -96,6 +96,9 @@ pub mod settings;
 #[path = "../../src/process_priority.rs"]
 pub mod process_priority;
 
+#[path = "../../src/launcher_shortcuts.rs"]
+pub mod launcher_shortcuts;
+
 #[path = "../../src/startup_log.rs"]
 pub mod startup_log;
 
