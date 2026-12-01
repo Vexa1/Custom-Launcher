@@ -166,6 +166,14 @@ pub struct Settings {
     pub server_max_ping: Option<u32>,
     /// Show the people in each server (fetched on demand, never for every server at once).
     pub server_show_players: bool,
+    /// Matchmaker: list public servers and join the best-ranked one instead of the default.
+    /// Off means every Play is a normal launch, exactly as before.
+    pub matchmaker_enabled: bool,
+    /// Ping ceiling for a server to qualify (0 = no limit). Independent of the server
+    /// browser's `server_max_ping` so filtering the list does not change where Play goes.
+    pub matchmaker_max_ping: Option<u32>,
+    /// Servers the player asked to never be sent to again by the Matchmaker.
+    pub matchmaker_skip: Vec<String>,
 }
 
 impl Settings {
@@ -301,6 +309,9 @@ impl Default for Settings {
             server_max_players: None,
             server_max_ping: None,
             server_show_players: true,
+            matchmaker_enabled: false,
+            matchmaker_max_ping: None,
+            matchmaker_skip: Vec::new(),
         }
     }
 }

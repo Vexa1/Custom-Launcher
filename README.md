@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.97
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.98
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -505,6 +505,25 @@ a failed lookup never costs the player the game they are in, and a 45 s window s
 "you left the game" restore while the old client exits and the new one joins. The submenu is
 disabled unless the log watcher has published a live session (place and job id).
 
+### 2.8a Matchmaker (best server at launch)
+
+With **Matchmaker** on (Settings → Performance), Play lists the place's public servers, drops
+the ones that cannot be joined - full, above the preferred region's ping ceiling, or on the skip
+list - and joins the one with the lowest ping, using free seats to break a tie (`matchmaker.rs`).
+Nothing is closed and nothing launches until a target has been chosen, so a failed lookup leaves
+a running game untouched.
+
+| Setting | What it does |
+|---|---|
+| **Use the best server when I press Play** | Off by default: every Play is a normal launch. On: Play goes through the Matchmaker. |
+| **Preferred region** | The same latency bands as the server browser's region filter (Close / Same region / Long distance), stored as a ping ceiling. A server reporting a higher ping, or none, is not chosen. |
+| **Skipped servers** | Job IDs that are never chosen, even when they rank best. Add one with **Skip in Matchmaker** under any server row; **Clear list** empties it. |
+
+**Join best server** on a game page runs the same lookup whatever the Play mode is. When no
+server qualifies the launch falls back to the normal one and the status line says why (for
+example `No server qualified of 12 listed (9 full, 3 over 60 ms) - launching normally`). A party
+host with members still coordinates one server for the whole party, as before.
+
 ### 2.9 Shell, menu bar and integrations
 
 | Feature | How it works |
@@ -908,6 +927,7 @@ Source of truth: `src/settings.rs::Settings`; the file mapping and migrations li
 | Overlay HUD | `overlay_enabled`, `overlay_corner`, `overlay_duration_secs`, `overlay_opacity`, `overlay_show_ip`, `overlay_show_job_id`, `overlay_panels` (one `{id,x,y}` per card), `overlay_stats_enabled`, `overlay_stats_corner`, `overlay_stats_cpu/ram/ping/session/clock/fps_cap`, `party_overlay`, `party_overlay_corner`, `overlay_flags_enabled`, `overlay_flags_corner`, `overlay_flags_max_lines`, `overlay_game_enabled`, `overlay_game_corner` |
 | Overlay picture & crosshair | `overlay_image_enabled`, `overlay_image_path`, `overlay_image_corner`, `overlay_image_size`, `overlay_image_opacity`, `overlay_image_offset_x/y`, `overlay_image_x/y/w/h` (the box the HUD editor saved; `w`/`h` at 0 fall back to the slider), `crosshair_enabled`, `crosshair_style`, `crosshair_size`, `crosshair_thickness`, `crosshair_gap`, `crosshair_color`, `crosshair_opacity`, `crosshair_offset_x/y`, `crosshair_image` |
 | Server browser | `server_filter_low_ping`, `server_filter_few_players`, `server_filter_good_fps`, `server_min_players`, `server_max_players`, `server_max_ping`, `server_show_players` |
+| Matchmaker | `matchmaker_enabled` (off by default), `matchmaker_max_ping` (preferred region as a ping ceiling; `null` = any), `matchmaker_skip` (Job IDs never chosen, at most 64, hex and hyphens only) |
 | Integrations | `discord_rpc_enabled`, `discord_rpc_show_idle`, `discord_rpc_app_id`, `discord_rpc_details`, `discord_rpc_state`, `discord_rpc_idle_text`, `discord_rpc_show_elapsed`, `discord_rpc_show_game_icon`, `discord_rpc_show_badge`, `discord_rpc_badge_text`, `discord_rpc_show_game_button`, `discord_rpc_game_button_label`, `discord_rpc_show_second_button`, `discord_rpc_second_button_label`, `discord_rpc_second_button_url` |
 
 The file also carries a `schema` number (`SETTINGS_VERSION`). A newer build's `settings.json`

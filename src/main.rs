@@ -33,6 +33,7 @@ mod i18n;
 mod inventory;
 mod live_refresh;
 mod log_tail;
+mod matchmaker;
 mod mcp;
 mod mcp_protocol;
 mod news;

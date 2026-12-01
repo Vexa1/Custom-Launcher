@@ -18,6 +18,7 @@ use crate::ui::icons::{Icon, paint as paint_icon};
 use crate::ui::page_login::draw_login_marquee;
 use crate::ui::update_card;
 use crate::ui::widgets::*;
+use crate::types::ServerRegion;
 use crate::updater::{CREBLOX_RELEASES_URL, UpdateKind};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense};
 use std::sync::atomic::Ordering;
@@ -682,6 +683,13 @@ impl Creblox {
 
             ui.add_space(12.0);
 
+            // Matchmaker: where Play goes when "best server" is on. First in the tab, so
+            // the switch that changes what Play does is what you see first.
+            if section == 2 {
+                self.settings_matchmaker_card(ui);
+                ui.add_space(12.0);
+            }
+
             // Roblox Client & Performance card
             if section == 2 {
             card_frame(ui, 18).show(ui, |ui| {
@@ -1086,6 +1094,111 @@ impl Creblox {
             self.settings_section = section as u8;
         }
         ui.add_space(crate::theme::SPACE_8);
+    }
+
+    /// Matchmaker ("best server at launch"): the on/off switch, the preferred region as a
+    /// ping ceiling, and the servers the player has told it to avoid.
+    fn settings_matchmaker_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut save_changed = false;
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Matchmaker").size(17.0).strong());
+            small_text(
+                ui,
+                "Play lists the place's public servers, ranks them by ping and free seats, \
+                 and joins the best one. If no server qualifies it launches normally and says \
+                 why. Best-server launches can be asked for from the game page at any time."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+            // The shipping switch row: one control with its own label and a full-width
+            // click target, the same as every other toggle in Settings.
+            save_changed |= crate::ui::controls::toggle_switch(
+                ui,
+                &mut self.settings.matchmaker_enabled,
+                "Use the best server when I press Play",
+            )
+            .clicked();
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Preferred region").size(13.0).strong());
+            small_text(
+                ui,
+                "Roblox does not publish a server's datacenter, so a region here is a ping \
+                 ceiling: a server that reports a higher ping (or none) is not chosen."
+                    .to_string(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let current = ServerRegion::from_cap(self.settings.matchmaker_max_ping);
+                for region in ServerRegion::ALL {
+                    let selected = current == region;
+                    let pill = egui::Button::new(
+                        RichText::new(region.label())
+                            .size(12.0)
+                            .color(if selected { Color32::WHITE } else { p.text }),
+                    )
+                    .fill(if selected {
+                        crate::theme::GREEN
+                    } else {
+                        p.card_bg
+                    })
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .min_size(egui::vec2(0.0, 26.0));
+                    if ui
+                        .add(pill)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                        && !selected
+                    {
+                        self.settings.matchmaker_max_ping = region.cap_ms();
+                        save_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let skipped = self.settings.matchmaker_skip.len();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Skipped servers").size(13.0).strong());
+                ui.label(
+                    RichText::new(format!("{skipped}"))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                if skipped > 0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.link(RichText::new("Clear list").size(12.0)).clicked() {
+                            self.settings.matchmaker_skip.clear();
+                            save_changed = true;
+                        }
+                    });
+                }
+            });
+            small_text(
+                ui,
+                if skipped == 0 {
+                    "No servers skipped. Add one from the Servers tab of any game page."
+                        .to_string()
+                } else {
+                    "These servers are never chosen by the Matchmaker, even when they rank best."
+                        .to_string()
+                },
+            );
+            // Show a few, never the whole list: it is bounded at 64 and this card must stay
+            // small on the 2012 machine.
+            for id in self.settings.matchmaker_skip.iter().take(4) {
+                small_text(ui, format!("\u{2022} {id}"));
+            }
+            if skipped > 4 {
+                small_text(ui, format!("\u{2026} and {} more", skipped - 4));
+            }
+        });
+        if save_changed {
+            save_settings(&self.settings);
+        }
     }
 
     fn settings_discord_card(&mut self, ui: &mut egui::Ui) {

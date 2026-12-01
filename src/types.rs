@@ -695,6 +695,11 @@ pub enum Action {
     AcceptFriendRequest(u64, String),
     DeclineFriendRequest(u64, String),
     Play(Game),
+    /// "Join best server": run the Matchmaker for this place regardless of the Play mode.
+    JoinBestServer(Game),
+    /// Add this Job ID to the Matchmaker's skip list (used from a server row and the game's
+    /// own session, so the server you are on is never picked as "best").
+    SkipServer(String),
     JoinPlace(u64),
     JoinPrivateServer(u64, String),
     OpenManualGame,
@@ -853,6 +858,10 @@ pub enum Msg {
     ),
     /// The active session context changed, so the tray submenu enablement did too.
     ServerHopAvailability,
+    /// A Matchmaker launch finished: the server it joined, or why it fell back. `Ok` carries
+    /// the status line from the launch; `Err` carries the line explaining the fallback and
+    /// the game that was launched normally.
+    MatchmakerDone(Result<crate::matchmaker::Candidate, String>),
     RobloxBackgroundDetected {
         pid: u32,
         is_playing: bool,

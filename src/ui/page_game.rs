@@ -298,6 +298,30 @@ impl Creblox {
                                     }
                                 },
                             );
+                            // Matchmaker: join the best-ranked public server for this place
+                            // instead of whatever Roblox assigns. Always available, so it
+                            // works whether or not the Play mode already runs it.
+                            ui.add_space(6.0);
+                            let best_btn = egui::Button::new(
+                                RichText::new("Join best server")
+                                    .size(12.5)
+                                    .color(p.text),
+                            )
+                            .fill(p.card_bg)
+                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .corner_radius(8)
+                            .min_size(egui::vec2(card_inner, 30.0));
+                            if ui
+                                .add(best_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "List public servers, rank them by ping and free seats, \
+                                     and join the best one",
+                                )
+                                .clicked()
+                            {
+                                acts.push(Action::JoinBestServer(g.clone()));
+                            }
                             ui.add_space((spare * 0.30).clamp(6.0, 26.0));
                             if let Some((_, ps_pid, ps_code)) = self
                                 .active_private_server
@@ -1372,6 +1396,35 @@ impl Creblox {
                                                     {
                                                         acts.push(Action::JoinServer(
                                                             g.place_id,
+                                                            srv.id.clone(),
+                                                        ));
+                                                    }
+                                                    // Matchmaker skip list: the inverse of
+                                                    // "Join best server" for this one room.
+                                                    let skipped = self
+                                                        .settings
+                                                        .matchmaker_skip
+                                                        .iter()
+                                                        .any(|id| id.eq_ignore_ascii_case(&srv.id));
+                                                    let skip_txt = if skipped {
+                                                        "Skipped by Matchmaker"
+                                                    } else {
+                                                        "Skip in Matchmaker"
+                                                    };
+                                                    if !skipped
+                                                        && ui
+                                                            .link(
+                                                                RichText::new(skip_txt)
+                                                                    .size(11.0)
+                                                                    .color(p.muted),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Never send the Matchmaker \
+                                                                 to this server again",
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        acts.push(Action::SkipServer(
                                                             srv.id.clone(),
                                                         ));
                                                     }

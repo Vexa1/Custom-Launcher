@@ -66,6 +66,9 @@ pub mod game_log;
 #[path = "../../src/log_tail.rs"]
 pub mod log_tail;
 
+#[path = "../../src/matchmaker.rs"]
+pub mod matchmaker;
+
 #[path = "../../src/inventory.rs"]
 pub mod inventory;
 

@@ -355,6 +355,8 @@ pub struct Creblox {
     pub game_passes_loading: bool,
     pub game_passes_err: Option<String>,
     pub game_servers_loading: bool,
+    /// A Matchmaker launch is choosing and joining; a second Play is ignored until it answers.
+    pub matchmaker_running: bool,
     pub game_servers_err: Option<String>,
     pub server_sort: ServerSort,
     pub server_exclude_full: bool,
@@ -731,6 +733,7 @@ impl Creblox {
             game_passes_loading: false,
             game_passes_err: None,
             game_servers_loading: false,
+            matchmaker_running: false,
             game_servers_err: None,
             server_sort: ServerSort::Default,
             server_exclude_full: false,
@@ -4638,6 +4641,46 @@ impl Creblox {
                     self.sync_tray_state();
                 }
                 Msg::ServerHopAvailability => self.sync_tray_state(),
+                Msg::MatchmakerDone(result) => {
+                    self.matchmaker_running = false;
+                    match result {
+                        Ok(picked) => {
+                            // The join launched a client: keep the watcher's brisk cadence so
+                            // the overlay picks the new session up quickly.
+                            self.last_roblox_launch_ms
+                                .store(now_unix_ms(), Ordering::Relaxed);
+                            let line = picked.line();
+                            self.status = line.clone();
+                            self.push_toast(
+                                NotificationSource::Creblox,
+                                ToastKind::Success,
+                                "Matchmaker",
+                                line,
+                                None,
+                                None,
+                                None,
+                                6.0,
+                                true,
+                            );
+                        }
+                        Err(line) => {
+                            // The normal launch was already made, so this is a notice, not an
+                            // error the user has to act on.
+                            self.status = line.clone();
+                            self.push_toast(
+                                NotificationSource::Creblox,
+                                ToastKind::Success,
+                                "Matchmaker",
+                                line,
+                                None,
+                                None,
+                                None,
+                                7.0,
+                                true,
+                            );
+                        }
+                    }
+                }
                 Msg::ServerHopDone(mode, result) => match result {
                     Ok(outcome) => {
                         // A hop launches a fresh client, so the watcher keeps its brisk
@@ -5555,6 +5598,79 @@ impl Creblox {
         }
     }
 
+    /// The Matchmaker decision, performed off the UI thread so the window never waits on the
+    /// room list or the launch. `prefs` and `skip` are snapshots: changing a setting while it
+    /// runs cannot make it join something the new settings forbid.
+    pub fn matchmaker_launch(&mut self, place_id: u64, game_name: String) {
+        let Some(cookie) = self.cookie.clone() else {
+            return;
+        };
+        if self.matchmaker_running {
+            self.status = "Matchmaker: already looking for a server".to_string();
+            return;
+        }
+        self.matchmaker_running = true;
+        self.last_roblox_launch_ms
+            .store(now_unix_ms(), Ordering::Relaxed);
+        self.status = "Matchmaker: looking for the best server...".to_string();
+        let prefs = crate::matchmaker::MatchmakerPrefs {
+            max_ping: self.settings.matchmaker_max_ping,
+        };
+        let skip = self.settings.matchmaker_skip.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            // 1. Pick with no side effects. Nothing is closed and nothing launches until a
+            //    target exists, so a failed lookup leaves a running game untouched.
+            let choice = crate::matchmaker::choose(prefs, &skip, || {
+                crate::api::fetch_public_server_pool(
+                    place_id,
+                    "Desc",
+                    crate::matchmaker::PAGES,
+                    Some(&cookie),
+                )
+            });
+            let result = match choice {
+                Ok(picked) => {
+                    crate::auth::log(&format!(
+                        "matchmaker: place {place_id} -> {} ({} of {} players, {} free, ping {:?})",
+                        picked.job_id, picked.playing, picked.max_players, picked.free_slots, picked.ping
+                    ));
+                    // 2. Join it. This is the first step that touches a running client.
+                    match crate::roblox_process::launch_authenticated_server(
+                        place_id,
+                        Some(&picked.job_id),
+                        &cookie,
+                    ) {
+                        Ok(_) => Ok(picked),
+                        Err(e) => Err(format!(
+                            "Could not join the best server ({e}) - launching {} normally",
+                            game_name
+                        )),
+                    }
+                }
+                Err(fallback) => {
+                    crate::auth::log(&format!("matchmaker: {}", fallback.line()));
+                    Err(fallback.line())
+                }
+            };
+            let result = match result {
+                Ok(picked) => Ok(picked),
+                Err(line) => {
+                    // 3. The normal launch, exactly as before the Matchmaker existed. Its own
+                    //    error (an expired session, say) is the one the user needs to see, so
+                    //    it replaces the fallback line when it fails too.
+                    match crate::roblox_process::launch_authenticated(place_id, &cookie) {
+                        Ok(_) => Err(line),
+                        Err(e) => Err(format!("{line} - but it failed: {e}")),
+                    }
+                }
+            };
+            let _ = tx.send(Msg::MatchmakerDone(result));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn launch_server(&self, place_id: u64, job_id: String) {
         if let Some(cookie) = self.cookie.clone() {
             self.last_roblox_launch_ms
@@ -5888,6 +6004,8 @@ impl Creblox {
                 if let Some(code) = resolved.private_server_code {
                     self.status = format!("Joining private server for {}...", resolved.game.name);
                     self.launch_private_server(resolved.place_id, code);
+                } else if self.settings.matchmaker_enabled {
+                    self.matchmaker_launch(resolved.place_id, resolved.game.name.clone());
                 } else {
                     self.status = format!("Launching {}...", resolved.game.name);
                     self.launch_place_id(resolved.place_id);
@@ -5907,6 +6025,10 @@ impl Creblox {
         // other case launches exactly as before.
         if self.party_coordinates_launch() {
             self.party_launch(g.place_id, g.universe_id, g.name.clone());
+            return;
+        }
+        if self.settings.matchmaker_enabled {
+            self.matchmaker_launch(g.place_id, g.name.clone());
             return;
         }
         self.status = "Getting launch ticket...".to_string();
@@ -8422,6 +8544,26 @@ impl eframe::App for Creblox {
                     self.open_friend_profile(user);
                 }
                 Action::Play(g) => self.play(&g),
+                Action::JoinBestServer(g) => {
+                    if self.cookie.is_none() {
+                        self.status = "Sign in to join the best server".to_string();
+                    } else {
+                        self.note_discord_game_launch(g.place_id, Some(g.clone()));
+                        self.record_recent_game(g.clone());
+                        self.matchmaker_launch(g.place_id, g.name.clone());
+                    }
+                }
+                Action::SkipServer(job_id) => {
+                    if crate::matchmaker::add_skip(&mut self.settings.matchmaker_skip, &job_id) {
+                        save_settings(&self.settings);
+                        self.status = format!(
+                            "Matchmaker will skip this server from now on ({} skipped)",
+                            self.settings.matchmaker_skip.len()
+                        );
+                    } else {
+                        self.status = "That Job ID is already skipped".to_string();
+                    }
+                }
                 Action::InviteToParty(user) => self.party_invite_friend(&user),
                 Action::JoinPlace(pid) => {
                     self.status = "Joining friend...".to_string();

@@ -870,6 +870,15 @@ pub fn game_details(ui: &mut egui::Ui, probe: &mut Probe) {
                         GREEN,
                         ON_ACCENT,
                     );
+                    ui.add_space(6.0);
+                    probe.button(
+                        ui,
+                        "game.best",
+                        "Join best server",
+                        Vec2::new(220.0, 30.0),
+                        CARD(),
+                        TEXT(),
+                    );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         stat_chip(ui, probe, "game.visits", "12.4B", "Visits");
@@ -912,6 +921,16 @@ pub fn game_details(ui: &mut egui::Ui, probe: &mut Probe) {
                         Vec2::new(84.0, 30.0),
                         SURFACE(),
                         TEXT(),
+                    );
+                    ui.add_space(12.0);
+                    // The Matchmaker's per-server skip link, under every joinable row.
+                    probe.label(
+                        ui,
+                        format!("game.server.skip.{i}"),
+                        "Skip in Matchmaker",
+                        egui::FontId::proportional(11.0),
+                        MUTED(),
+                        CARD(),
                     );
                 });
                 ui.add_space(8.0);

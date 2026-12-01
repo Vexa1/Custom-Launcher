@@ -2162,6 +2162,7 @@ pub fn settings_performance(ui: &mut egui::Ui, probe: &mut Probe) {
     });
 }
 
+
 pub fn settings_overlay(ui: &mut egui::Ui, probe: &mut Probe) {
     settings_shell(ui, probe, 3, |ui, probe| {
         ui.horizontal_top(|ui| {
@@ -2898,6 +2899,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-accounts", settings_accounts),
         ("settings-appearance", settings_appearance),
         ("settings-performance", settings_performance),
+        ("settings-matchmaker", settings_matchmaker),
         ("settings-overlay", settings_overlay),
         ("settings-fastflags", settings_fastflags),
         ("settings-tray", settings_tray),
@@ -2905,4 +2907,52 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-updates", settings_updates),
         ("settings-logs", settings_logs),
     ]
+}
+
+/// The Matchmaker card on its own, for the layout check: it lives at the top of the real
+/// Performance tab, where a second long card cannot push it off a 900x700 window.
+pub fn settings_matchmaker(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 2, |ui, probe| {
+        matchmaker_card(ui, probe);
+    });
+}
+
+fn matchmaker_card(ui: &mut egui::Ui, probe: &mut Probe) {
+        // The Matchmaker card: Play's best-server switch, the preferred region as a ping
+        // ceiling, and the servers on the skip list. It opens the Performance tab (the real
+        // card sits at the top of it), which keeps it on screen at 900x700.
+        settings_card(ui, probe, "settings.matchmaker", "Matchmaker", |ui, probe| {
+            helper(
+                ui,
+                probe,
+                "settings.matchmaker.about",
+                "Ranked by ping, then free seats.",
+                card(),
+            );
+            setting_row(
+                ui,
+                probe,
+                "settings.matchmaker.enabled",
+                "Use the best server when I press Play",
+                "Off means every Play is a normal launch, exactly as before.",
+                |ui, _probe| toggle_visual(ui, true),
+            );
+            setting_row(
+                ui,
+                probe,
+                "settings.matchmaker.region",
+                "Preferred region",
+                "A server above this ping is not chosen.",
+                |ui, _probe| segmented_visual(ui, &["Any", "Nearby", "Regional", "Far"], 1, 260.0),
+            );
+            // The skip list is a list, not a switch: it sits under its own heading instead of
+            // beside a control, which also keeps the card short on a 900x700 window.
+            helper(
+                ui,
+                probe,
+                "settings.matchmaker.skipped",
+                "Skipped servers (1) \u{00B7} Clear list",
+                card(),
+            );
+        });
 }

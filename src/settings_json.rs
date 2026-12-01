@@ -440,6 +440,35 @@ pub fn load_settings_from(dir: &Path) -> Settings {
         server_show_players: v["server_show_players"]
             .as_bool()
             .unwrap_or(def.server_show_players),
+        matchmaker_enabled: v["matchmaker_enabled"]
+            .as_bool()
+            .unwrap_or(def.matchmaker_enabled),
+        matchmaker_max_ping: v["matchmaker_max_ping"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(|n| n.clamp(20, 2_000))
+            .filter(|n| *n > 0),
+        matchmaker_skip: v["matchmaker_skip"]
+            .as_array()
+            .map(|a| {
+                // Only plausible job ids, de-duplicated and bounded: the list is scanned on
+                // every Matchmaker launch and never needs more than a screenful.
+                let mut out: Vec<String> = Vec::new();
+                for id in a.iter().filter_map(|x| x.as_str()) {
+                    let id = id.trim();
+                    if !crate::matchmaker::valid_job_id(id) {
+                        continue;
+                    }
+                    if !out.iter().any(|e| e.eq_ignore_ascii_case(id)) {
+                        out.push(id.to_string());
+                    }
+                    if out.len() >= 64 {
+                        break;
+                    }
+                }
+                out
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -581,6 +610,9 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "server_max_players": s.server_max_players,
         "server_max_ping": s.server_max_ping,
         "server_show_players": s.server_show_players,
+        "matchmaker_enabled": s.matchmaker_enabled,
+        "matchmaker_max_ping": s.matchmaker_max_ping,
+        "matchmaker_skip": s.matchmaker_skip,
     });
     if let Some(obj) = v.as_object_mut() {
         crate::overlay_spec::SavedImageBox {

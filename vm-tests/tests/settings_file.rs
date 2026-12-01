@@ -136,6 +136,47 @@ fn every_shape() -> Settings {
 }
 
 #[test]
+fn the_matchmaker_settings_round_trip_and_a_bad_skip_entry_is_dropped() {
+    let dir = temp_dir("matchmaker");
+    let mut saved = Settings::default();
+    assert!(!saved.matchmaker_enabled, "off by default");
+    assert_eq!(saved.matchmaker_max_ping, None);
+    assert!(saved.matchmaker_skip.is_empty());
+    saved.matchmaker_enabled = true;
+    saved.matchmaker_max_ping = Some(60);
+    saved.matchmaker_skip = vec![
+        "abcdef12-3456-7890-abcd-ef1234567890".to_string(),
+        "ABCDEF12-3456-7890-ABCD-EF1234567890".to_string(),
+    ];
+    save_settings_to(&dir, &saved);
+
+    let loaded = load_settings_from(&dir);
+    assert!(loaded.matchmaker_enabled);
+    assert_eq!(loaded.matchmaker_max_ping, Some(60));
+    // The case-insensitive duplicate is dropped on load; the GUID itself survives.
+    assert_eq!(
+        loaded.matchmaker_skip,
+        vec!["abcdef12-3456-7890-abcd-ef1234567890".to_string()]
+    );
+
+    // A hand-edited file cannot smuggle prose or a path into the skip list.
+    let mut file: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).expect("written"))
+            .expect("parses");
+    file["matchmaker_skip"] =
+        serde_json::json!(["../../etc/passwd", "12345678-0000-0000-0000-000000000000"]);
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(&file).expect("serialises"),
+    )
+    .expect("rewritten");
+    assert_eq!(
+        load_settings_from(&dir).matchmaker_skip,
+        vec!["12345678-0000-0000-0000-000000000000".to_string()]
+    );
+}
+
+#[test]
 fn a_settings_value_round_trips_through_the_settings_file() {
     let dir = temp_dir("round-trip");
     let saved = picture_at_412_236();
