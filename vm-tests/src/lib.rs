@@ -187,6 +187,12 @@ pub mod roblox_cache;
 // and on a real unix socket, so the permission check is the same code the daemon uses.
 #[path = "../../src/helper/control.rs"]
 pub mod helper_control;
+#[path = "../../src/helper/hosts.rs"]
+pub mod helper_hosts;
+// The real module, so anything that names `crate::helper` compiles here too. Its macOS-only
+// branches drop out on the test host; `status` then answers `unavailable`.
+#[path = "../../src/helper/mod.rs"]
+pub mod helper;
 
 #[path = "../../src/netproxy/mod.rs"]
 pub mod netproxy;

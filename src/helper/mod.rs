@@ -10,6 +10,7 @@
 //! asks the socket one short question.
 
 pub mod control;
+pub mod hosts;
 
 /// launchd label and the three files an install owns.
 pub const LABEL: &str = "com.creblox.helper";
