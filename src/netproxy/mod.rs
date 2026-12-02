@@ -21,7 +21,7 @@ pub mod route;
 pub mod rules;
 pub mod server;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -110,6 +110,22 @@ pub enum Action {
     DisableAllRules,
 }
 
+/// The CA bundle handed to a launched player through `CURL_CA_BUNDLE` / `SSL_CERT_FILE`.
+///
+/// It is built from Roblox's own `Contents/Resources/ssl/cacert.pem` plus the CREBLOX root, not
+/// from the Mac's system list. Roblox 0.660 resets an intercepted connection even with these
+/// variables set, so they are a compatibility fallback: the mechanism that makes Roblox trust
+/// the proxy is the marked block in its own CA files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustBundleStatus {
+    pub path: String,
+    /// `Roblox <version> — <source path> (N certificates)` once built.
+    pub source: String,
+    pub certs: usize,
+    pub root_present: bool,
+    pub error: Option<String>,
+}
+
 /// Everything the Settings card draws, copied out of the locks once.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
@@ -126,6 +142,10 @@ pub struct Status {
     pub rules_list: Vec<rules::Rule>,
     pub telemetry: Vec<server::TelemetryHit>,
     pub ca_bundle: crate::roblox_bundle::CaBundleStatus,
+    pub trust_bundle: TrustBundleStatus,
+    /// The last add/remove/re-apply and its exact result, kept across restarts.
+    pub last_ca: Option<crate::roblox_bundle::CaStepRecord>,
+    pub roblox_running: bool,
     pub fleasion: bool,
     pub notice: Option<String>,
 }
@@ -166,18 +186,23 @@ pub struct Controller {
     ca_status: Mutex<ca::CaStatus>,
     system: Mutex<route::SystemState>,
     notice: Mutex<Option<String>>,
+    last_ca: Mutex<Option<crate::roblox_bundle::CaStepRecord>>,
+    roblox_running: AtomicBool,
     fleasion: AtomicBool,
     recovering: AtomicBool,
 }
 
 impl Controller {
     pub fn new(data_dir: PathBuf) -> Self {
+        let last_ca = read_ca_state(&data_dir).1;
         Self {
             run: Mutex::new(None),
             data_dir: Mutex::new(data_dir),
             ca_status: Mutex::new(ca::CaStatus::default()),
             system: Mutex::new(route::SystemState::default()),
             notice: Mutex::new(None),
+            last_ca: Mutex::new(last_ca),
+            roblox_running: AtomicBool::new(false),
             fleasion: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
         }
@@ -357,8 +382,14 @@ impl Controller {
         }
         match method {
             RoutingMethod::EnvProxy => {
-                routing.env = launch_env(&self.dir(), config.port);
+                let (env, trust_error) = launch_env(&self.dir(), config.port);
+                routing.env = env;
                 routing.proxied = !routing.env.is_empty();
+                if let Some(error) = trust_error {
+                    self.set_notice(Some(format!(
+                        "The CA bundle for this launch was not built: {error}"
+                    )));
+                }
             }
             RoutingMethod::SystemProxy => {
                 match route::apply(&route::MacBackend, config.port, &self.restore_path()) {
@@ -500,11 +531,15 @@ impl Controller {
                 }
                 Ok(line)
             }
-            Action::TrustRobloxCa => self.install_bundle_ca(),
-            Action::RemoveRobloxCa => match self.remove_bundle_ca()? {
-                Some(line) => Ok(line),
-                None => Ok("No CREBLOX CA was found in Roblox's CA files.".to_string()),
-            },
+            Action::TrustRobloxCa => self.finish_ca_step("add", self.install_bundle_ca()),
+            Action::RemoveRobloxCa => {
+                let result = match self.remove_bundle_ca() {
+                    Ok(Some(line)) => Ok(line),
+                    Ok(None) => Ok("No CREBLOX CA was found in Roblox's CA files.".to_string()),
+                    Err(error) => Err(error),
+                };
+                self.finish_ca_step("remove", result)
+            }
             Action::TrustCertificate => {
                 self.install_certificate()?;
                 Ok("macOS now trusts the CREBLOX certificate.".to_string())
@@ -636,6 +671,8 @@ impl Controller {
     pub fn refresh_checks(&self) {
         let dir = self.dir();
         let keychain = self.keychain();
+        self.roblox_running
+            .store(crate::roblox_process::roblox_running_quick(), Ordering::Relaxed);
         let ca_status = ca::status(&dir, &keychain);
         if let Ok(mut slot) = self.ca_status.lock() {
             *slot = ca_status;
@@ -683,6 +720,13 @@ impl Controller {
             status.rules_list = set.rules;
         }
         status.ca_bundle = self.bundle_ca_status();
+        status.trust_bundle = trust_bundle_status(&self.dir());
+        status.last_ca = self
+            .last_ca
+            .lock()
+            .ok()
+            .and_then(|record| record.clone());
+        status.roblox_running = self.roblox_running.load(Ordering::Relaxed);
         status
     }
 
@@ -755,12 +799,24 @@ impl Controller {
     }
 
     /// Adds the CREBLOX root to both of Roblox's own CA files, then re-signs the app.
+    ///
+    /// The result names every file, why it failed (with errno) when it did, and the fresh
+    /// read-back of the CREBLOX marker. Nothing about this step is allowed to be silent.
     pub fn install_bundle_ca(&self) -> Result<String, String> {
         let location = crate::roblox_bundle::detect()?;
         let dir = self.dir();
         ca::Authority::load_or_create(&dir)?;
-        let pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE))
-            .map_err(|e| format!("could not read the CREBLOX CA: {e}"))?;
+        let ca_path = dir.join(ca::CA_CERT_FILE);
+        let pem = std::fs::read_to_string(&ca_path).map_err(|error| {
+            format!(
+                "could not read the CREBLOX CA {}: {}",
+                ca_path.display(),
+                match error.raw_os_error() {
+                    Some(code) => format!("{error} (errno {code})"),
+                    None => error.to_string(),
+                }
+            )
+        })?;
         let store = crate::roblox_bundle::BackupStore::user();
         let report = crate::roblox_bundle::install_ca_in_bundle(
             &store,
@@ -770,15 +826,74 @@ impl Controller {
             crate::roblox_process::roblox_running_quick(),
             crate::roblox_bundle::resign,
         )?;
-        self.record_bundle_ca(Some(&location.version));
-        let mut line = format!(
-            "Added the CREBLOX CA to {} Roblox CA file(s) for {} and re-signed Roblox.app.",
-            report.added, location.version
+        // Read the files again from disk, independently of the apply report: this is what the
+        // card and the diagnostics show.
+        let status = crate::roblox_bundle::ca_bundle_status(
+            &location.app,
+            Some(&location.version),
+            &store,
+            &pem,
         );
-        if report.already > 0 {
-            line.push_str(&format!(" {} already had it.", report.already));
+        let mut lines = vec![format!(
+            "Roblox {} — {}",
+            location.version,
+            location.app.display()
+        )];
+        for file in &report.files {
+            let label = crate::roblox_bundle::ca_file_label(&file.path);
+            lines.push(match file.result {
+                crate::roblox_bundle::CaFileResult::Added => format!(
+                    "{label}: added, read back verified ({} certificates)",
+                    file.certs
+                ),
+                crate::roblox_bundle::CaFileResult::AlreadyPresent => format!(
+                    "{label}: already had the CREBLOX root ({} certificates)",
+                    file.certs
+                ),
+                crate::roblox_bundle::CaFileResult::Failed => {
+                    format!("{label}: FAILED — {}", file.detail)
+                }
+                crate::roblox_bundle::CaFileResult::NotTried => {
+                    format!("{label}: not tried")
+                }
+            });
         }
-        Ok(line)
+        for file in &status.files {
+            let label = crate::roblox_bundle::ca_file_label(&file.path);
+            match file.read_error.as_ref() {
+                Some(error) => lines.push(format!("Re-check {label}: cannot read — {error}")),
+                None => lines.push(format!(
+                    "Re-check {label}: CREBLOX marker {}, {} certificates",
+                    if file.present { "present" } else { "MISSING" },
+                    file.certs
+                )),
+            }
+        }
+        if let Some(signed) = report.resign.as_ref() {
+            lines.push(format!(
+                "Re-signed Roblox.app; signature is {}.",
+                signed.signature.label().to_lowercase()
+            ));
+        }
+        if let Some(error) = report.resign_error.as_ref() {
+            lines.push(format!("Re-signing FAILED: {error}"));
+        }
+        if report.ok() {
+            self.record_bundle_ca(Some(&location.version));
+            Ok(lines.join("\n"))
+        } else {
+            Err(lines.join("\n"))
+        }
+    }
+
+    /// Records one CA step for Settings and Copy diagnostics, in memory and on disk.
+    fn finish_ca_step(
+        &self,
+        action: &str,
+        result: Result<String, String>,
+    ) -> Result<String, String> {
+        self.record_ca_step(action, &result);
+        result
     }
 
     /// Puts both CA files back from the backup set, verifies them and re-signs.
@@ -828,13 +943,16 @@ impl Controller {
             return None;
         }
         let version = status.version.clone().unwrap_or_default();
-        Some(self.install_bundle_ca().map(|_| {
-            format!("Roblox is now {version}; the CREBLOX CA was added to its new CA files.")
-        }))
+        let result = self.install_bundle_ca().map(|details| {
+            format!("Roblox is now {version}; the CREBLOX CA was added to its new CA files.\n{details}")
+        });
+        self.record_ca_step("re-apply after Roblox update", &result);
+        Some(result)
     }
 
     pub fn bundle_ca_status(&self) -> crate::roblox_bundle::CaBundleStatus {
         let mut status = crate::roblox_bundle::CaBundleStatus::default();
+        let ca_pem = std::fs::read_to_string(self.dir().join(ca::CA_CERT_FILE)).unwrap_or_default();
         match crate::roblox_bundle::detect() {
             Ok(location) => {
                 let store = crate::roblox_bundle::BackupStore::user();
@@ -842,6 +960,7 @@ impl Controller {
                     &location.app,
                     Some(&location.version),
                     &store,
+                    &ca_pem,
                 );
             }
             Err(e) => status.error = Some(e),
@@ -854,24 +973,26 @@ impl Controller {
     }
 
     fn recorded_bundle_ca(&self) -> Option<String> {
-        let text = std::fs::read_to_string(self.bundle_ca_state_path()).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        value["version"].as_str().map(str::to_string)
+        read_ca_state(&self.dir()).0
     }
 
     fn record_bundle_ca(&self, version: Option<&str>) {
-        let path = self.bundle_ca_state_path();
-        match version {
-            Some(version) => {
-                let value = serde_json::json!({ "version": version });
-                if let Ok(text) = serde_json::to_string(&value) {
-                    let _ = std::fs::write(&path, text);
-                }
-            }
-            None => {
-                let _ = std::fs::remove_file(&path);
-            }
+        let last = self
+            .last_ca
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| read_ca_state(&self.dir()).1);
+        write_ca_state(&self.bundle_ca_state_path(), version, last.as_ref());
+    }
+
+    fn record_ca_step(&self, action: &str, result: &Result<String, String>) {
+        let record = crate::roblox_bundle::CaStepRecord::new(action, result);
+        if let Ok(mut slot) = self.last_ca.lock() {
+            *slot = Some(record.clone());
         }
+        let (version, _) = read_ca_state(&self.dir());
+        write_ca_state(&self.bundle_ca_state_path(), version.as_deref(), Some(&record));
     }
 
     /// A redacted report for "Copy diagnostics".
@@ -946,6 +1067,66 @@ impl Controller {
         if let Some(notice) = status.notice.as_ref() {
             out.push_str(&format!("Note: {notice}\n"));
         }
+        // ---- CA and TLS checks ---------------------------------------------------------
+        out.push_str(&format!(
+            "Roblox: {}\n",
+            if status.roblox_running {
+                "running (quit it before changing the CA files)"
+            } else {
+                "not running"
+            }
+        ));
+        out.push_str(&format!(
+            "CA bundle: {} certificate(s), CREBLOX root {}, {}\n",
+            status.trust_bundle.certs,
+            if status.trust_bundle.root_present { "yes" } else { "no" },
+            if status.trust_bundle.path.is_empty() {
+                "not built"
+            } else {
+                status.trust_bundle.path.as_str()
+            }
+        ));
+        out.push_str(&format!(
+            "CA bundle source: {}\n",
+            if status.trust_bundle.source.is_empty() {
+                "none (Roblox not found or its CA file unreadable)"
+            } else {
+                status.trust_bundle.source.as_str()
+            }
+        ));
+        if let Some(error) = status.trust_bundle.error.as_ref() {
+            out.push_str(&format!("CA bundle error: {error}\n"));
+        }
+        for file in &status.ca_bundle.files {
+            let label = crate::roblox_bundle::ca_file_label(&file.path);
+            match file.read_error.as_ref() {
+                Some(error) => out.push_str(&format!("CA in Roblox {label}: unreadable — {error}\n")),
+                None => out.push_str(&format!(
+                    "CA in Roblox {label}: marker {}, CREBLOX root {}, {} certificate(s) — {}\n",
+                    if file.present { "yes" } else { "no" },
+                    if file.root_present { "yes" } else { "no" },
+                    file.certs,
+                    file.path
+                )),
+            }
+        }
+        if status.ca_bundle.files.iter().any(|file| !file.backed_up) {
+            out.push_str("CA backup: missing for at least one Roblox CA file\n");
+        }
+        match status.last_ca.as_ref() {
+            Some(step) => out.push_str(&format!("Last CA step: {}\n", step.line())),
+            None => out.push_str("Last CA step: none since CREBLOX was installed\n"),
+        }
+        if status.stats.tls_failures.is_empty() {
+            out.push_str("TLS resets: none recorded\n");
+        } else {
+            for failure in &status.stats.tls_failures {
+                out.push_str(&format!(
+                    "TLS reset: {} x{} — {}\n",
+                    failure.host, failure.count, failure.last
+                ));
+            }
+        }
         server::redact(&out)
     }
 
@@ -970,10 +1151,12 @@ fn wait_ready(port: u16, timeout: Duration) -> bool {
 
 /// The variables one launched Roblox inherits.
 ///
-/// `CURL_CA_BUNDLE` and `SSL_CERT_FILE` point at a bundle that combines the Mac's own roots
-/// with the CREBLOX root: the game then trusts an intercepted asset host and every other TLS
-/// host exactly as before. Nothing in `Roblox.app` is modified for this.
-fn launch_env(dir: &std::path::Path, port: u16) -> Vec<(String, String)> {
+/// `CURL_CA_BUNDLE` and `SSL_CERT_FILE` point at a bundle built from Roblox's own
+/// `Contents/Resources/ssl/cacert.pem` plus the CREBLOX root, not from the Mac's system list.
+/// They are a compatibility fallback only: Roblox 0.660 resets an intercepted connection even
+/// with both set (the diagnostics show the TLS alert), so the trust that makes interception work
+/// comes from the marked block in Roblox's own CA files, added by "Trust CA in Roblox".
+fn launch_env(dir: &Path, port: u16) -> (Vec<(String, String)>, Option<String>) {
     let url = format!("http://127.0.0.1:{port}");
     let mut env: Vec<(String, String)> = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         .iter()
@@ -982,40 +1165,104 @@ fn launch_env(dir: &std::path::Path, port: u16) -> Vec<(String, String)> {
     for key in ["NO_PROXY", "no_proxy"] {
         env.push((key.to_string(), "localhost,127.0.0.1,::1".to_string()));
     }
-    if let Some(bundle) = write_trust_bundle(dir) {
-        env.push(("CURL_CA_BUNDLE".to_string(), bundle.display().to_string()));
-        env.push(("SSL_CERT_FILE".to_string(), bundle.display().to_string()));
+    match build_trust_bundle(dir) {
+        Ok(bundle) => {
+            env.push(("CURL_CA_BUNDLE".to_string(), bundle.display().to_string()));
+            env.push(("SSL_CERT_FILE".to_string(), bundle.display().to_string()));
+            (env, None)
+        }
+        Err(error) => {
+            // A stale bundle from an earlier release used the Mac's system list; it must not be
+            // mistaken for the right one.
+            let _ = std::fs::remove_file(trust_bundle_path(dir));
+            (env, Some(error))
+        }
     }
-    env
 }
 
-/// Writes `<data>/asset-proxy/cacert.pem` = the system roots + the CREBLOX root.
-fn write_trust_bundle(dir: &std::path::Path) -> Option<PathBuf> {
-    let ca_pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE)).ok()?;
-    let system = [
-        "/etc/ssl/cert.pem",
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/usr/local/etc/openssl/cert.pem",
-    ]
-    .iter()
-    .find_map(|path| std::fs::read_to_string(path).ok())?;
-    let path = dir.join("cacert.pem");
-    let mut text = String::with_capacity(system.len() + ca_pem.len() + 64);
-    text.push_str(&system);
+fn trust_bundle_path(dir: &Path) -> PathBuf {
+    dir.join("cacert.pem")
+}
+
+/// Writes `<data>/asset-proxy/cacert.pem` = Roblox's own CA list + the CREBLOX root.
+fn build_trust_bundle(dir: &Path) -> Result<PathBuf, String> {
+    let ca_path = dir.join(ca::CA_CERT_FILE);
+    let ca_pem = std::fs::read_to_string(&ca_path).map_err(|error| {
+        format!(
+            "could not read the CREBLOX CA {}: {error}",
+            ca_path.display()
+        )
+    })?;
+    let location = crate::roblox_bundle::detect()?;
+    let relative = crate::roblox_bundle::CA_BUNDLE_FILES[0];
+    let source = location.app.join(relative);
+    let roblox = std::fs::read_to_string(&source).map_err(|error| {
+        format!(
+            "could not read Roblox's own CA file {}: {error}",
+            source.display()
+        )
+    })?;
+    let (base, _) = crate::roblox_bundle::strip_ca_block(&roblox);
+    let mut text = base;
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&ca_pem);
-    if !text.ends_with('\n') {
+    if !crate::roblox_bundle::ca_root_in_text(&ca_pem, &text) {
+        text.push_str(ca_pem.trim());
         text.push('\n');
     }
-    // Only rewrite when the bytes differ: this is read on every launch.
+    let path = trust_bundle_path(dir);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text.as_bytes()).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, text.as_bytes())
+            .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
+        std::fs::rename(&temp, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("could not replace {}: {error}", path.display())
+        })?;
     }
-    Some(path)
+    Ok(path)
+}
+
+/// A read-only report of the built bundle and the Roblox CA file it came from.
+fn trust_bundle_status(dir: &Path) -> TrustBundleStatus {
+    let path = trust_bundle_path(dir);
+    let mut status = TrustBundleStatus {
+        path: path.display().to_string(),
+        ..TrustBundleStatus::default()
+    };
+    let ca_pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE)).unwrap_or_default();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            status.certs = crate::roblox_bundle::count_certificates(&text);
+            status.root_present = crate::roblox_bundle::ca_root_in_text(&ca_pem, &text);
+        }
+        Err(error) => status.error = Some(format!("not built yet: {error}")),
+    }
+    match crate::roblox_bundle::detect() {
+        Ok(location) => {
+            let relative = crate::roblox_bundle::CA_BUNDLE_FILES[0];
+            let source = location.app.join(relative);
+            match std::fs::read_to_string(&source) {
+                Ok(text) => {
+                    status.source = format!(
+                        "Roblox {} — {} ({} certificates)",
+                        location.version,
+                        source.display(),
+                        crate::roblox_bundle::count_certificates(&text)
+                    );
+                }
+                Err(error) => {
+                    status.error = Some(format!(
+                        "Roblox's own CA file {} could not be read: {error}",
+                        source.display()
+                    ));
+                }
+            }
+        }
+        Err(error) => status.error = Some(error),
+    }
+    status
 }
 
 /// `pgrep` for a process with this exact name. Any failure means "not running".
@@ -1037,6 +1284,47 @@ pub fn fleasion_running() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+fn read_ca_state(
+    dir: &Path,
+) -> (
+    Option<String>,
+    Option<crate::roblox_bundle::CaStepRecord>,
+) {
+    let text = std::fs::read_to_string(dir.join("roblox-ca.json")).unwrap_or_default();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (None, None);
+    };
+    let version = value
+        .get("version")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let last = value
+        .get("last")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    (version, last)
+}
+
+fn write_ca_state(
+    path: &Path,
+    version: Option<&str>,
+    last: Option<&crate::roblox_bundle::CaStepRecord>,
+) {
+    let mut value = serde_json::Map::new();
+    if let Some(version) = version {
+        value.insert("version".to_string(), serde_json::json!(version));
+    }
+    if let Some(last) = last {
+        value.insert("last".to_string(), serde_json::json!(last));
+    }
+    let Ok(text) = serde_json::to_string(&serde_json::Value::Object(value)) else {
+        return;
+    };
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
 }
 

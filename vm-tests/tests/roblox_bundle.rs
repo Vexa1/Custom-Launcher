@@ -3,9 +3,10 @@
 //! bundle here is a temp directory; no Roblox install and no macOS tool is used.
 
 use creblox_vm_tests::roblox_bundle::{
-    app_bundle_for_player, ca_block_present, ca_bundle_status, install_ca_in_bundle,
-    parse_bundle_version, remove_ca_from_bundle, strip_ca_block, BackupStore, ResignReport,
-    SignatureState, CA_BLOCK_END, CA_BLOCK_BEGIN, CA_BUNDLE_FILES,
+    app_bundle_for_player, ca_block_present, ca_bundle_status, ca_root_in_text,
+    count_certificates, install_ca_in_bundle, parse_bundle_version, remove_ca_from_bundle,
+    strip_ca_block, version_from_plist_bytes, BackupStore, CaFileResult, ResignReport,
+    SignatureState, CA_BLOCK_END, CA_BLOCK_BEGIN, CA_BUNDLE_FILES, UNVERSIONED,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -301,6 +302,25 @@ fn adds_the_ca_to_both_files_and_touches_nothing_else() {
     assert_eq!(before.len(), after.len(), "no files were created");
     let manifest = store.load_manifest(VERSION).unwrap().expect("manifest");
     assert_eq!(manifest.files.len(), 2);
+    assert!(report.ok(), "both files verified: {:?}", report.files);
+    for relative in CA_BUNDLE_FILES {
+        let saved = backup_path(&store, relative);
+        assert_eq!(
+            fs::read_to_string(&saved).unwrap(),
+            "# Roblox bundled roots\nsystem-root\n",
+            "{relative} was backed up before the edit"
+        );
+        let now = fs::read_to_string(app.join(relative)).unwrap();
+        assert_eq!(count_certificates(&now), 1, "one root was appended");
+        assert!(ca_root_in_text(CA_PEM, &now));
+    }
+    let status = ca_bundle_status(&app, Some(VERSION), &store, CA_PEM);
+    assert!(status.installed());
+    for file in &status.files {
+        assert!(file.present && file.root_present && file.backed_up);
+        assert_eq!(file.certs, 1);
+        assert!(file.read_error.is_none());
+    }
 }
 
 #[test]
@@ -360,7 +380,7 @@ fn removes_the_ca_and_restores_the_original_hashes() {
             fs::read(app.join(relative)).unwrap()
         );
     }
-    let status = ca_bundle_status(&app, Some(VERSION), &store);
+    let status = ca_bundle_status(&app, Some(VERSION), &store, CA_PEM);
     assert!(!status.any_present());
     assert_eq!(status.label(), "no (0/2)");
 }
@@ -393,7 +413,7 @@ fn a_roblox_update_gets_its_own_backup_set() {
     install_ca_in_bundle(&store, &v1, VERSION, CA_PEM, false, fake_resign).expect("v1");
     let new_app = fake_ca_bundle(&root.join("v2"));
     let new_version = "0.661.0.6611000";
-    let status = ca_bundle_status(&new_app, Some(new_version), &store);
+    let status = ca_bundle_status(&new_app, Some(new_version), &store, CA_PEM);
     assert_eq!(status.label(), "no (0/2)");
     install_ca_in_bundle(&store, &new_app, new_version, CA_PEM, false, fake_resign)
         .expect("v2");
@@ -415,4 +435,59 @@ fn block_stripping_leaves_the_rest_of_the_file_alone() {
     assert_eq!(cleaned, original);
     assert_eq!(strip_ca_block(original), (original.to_string(), false));
     assert!(!ca_block_present(&cleaned));
+}
+
+#[test]
+fn an_unreadable_file_is_reported_by_path_and_the_other_still_changes() {
+    let root = temp_dir("ca-unreadable");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    let blocked = app.join(CA_BUNDLE_FILES[1]);
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir_all(&blocked).unwrap();
+    let report = install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign)
+        .expect("per-file report");
+    assert!(!report.ok());
+    assert_eq!(report.failures(), 1);
+    assert_eq!(report.files[0].result, CaFileResult::Added);
+    let failed = &report.files[1];
+    assert_eq!(failed.result, CaFileResult::Failed);
+    assert!(
+        failed.detail.contains(CA_BUNDLE_FILES[1]),
+        "the failure names the file: {}",
+        failed.detail
+    );
+    assert!(
+        failed.detail.contains("Is a directory") || failed.detail.contains("errno"),
+        "the failure names the reason: {}",
+        failed.detail
+    );
+    let status = ca_bundle_status(&app, Some(VERSION), &store, CA_PEM);
+    assert!(status.files[0].present && status.files[0].root_present);
+    assert!(status.files[1].read_error.is_some());
+}
+
+#[test]
+fn a_binary_plist_still_yields_the_version_without_macos_tools() {
+    let mut bytes = b"bplist00".to_vec();
+    bytes.extend_from_slice(b"\x5f\x10\x18CFBundleShortVersionString");
+    bytes.extend_from_slice(b"\x00\x00\x00\x00\xd1\x01\x02");
+    bytes.extend_from_slice(b"0.660.0.6600672");
+    bytes.push(0);
+    assert_eq!(
+        version_from_plist_bytes(&bytes).as_deref(),
+        Some("0.660.0.6600672")
+    );
+    assert_eq!(version_from_plist_bytes(b"not a plist"), None);
+}
+
+#[test]
+fn an_unknown_version_never_prunes_a_backup_set() {
+    let root = temp_dir("ca-unversioned");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign).expect("install");
+    let removed = store.prune_stale(UNVERSIONED).unwrap();
+    assert!(removed.is_empty());
+    assert!(store.load_manifest(VERSION).unwrap().is_some());
 }

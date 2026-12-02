@@ -314,15 +314,14 @@ pub fn detect() -> Result<BundleLocation, String> {
             player.display()
         )
     })?;
+    // A version is the key a backup set is stored under, not a reason to refuse a CA edit.
+    // Roblox ships a binary Info.plist, so XML-only parsing used to fail here on real Macs and
+    // the whole CA step stopped before its first backup. The version now falls back to a stable
+    // key that is never pruned; the edit can still be undone from it.
     let version = version_from_info_plist(&app)
         .or_else(|| version_from_path(&app))
         .filter(|version| !version.eq_ignore_ascii_case("unknown"))
-        .ok_or_else(|| {
-            format!(
-                "Could not read the installed Roblox version from {}/Contents/Info.plist.",
-                app.display()
-            )
-        })?;
+        .unwrap_or_else(|| UNVERSIONED.to_string());
     Ok(BundleLocation { app, version })
 }
 
@@ -344,8 +343,101 @@ pub fn app_bundle_for_player(player: &Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn version_from_info_plist(app: &Path) -> Option<String> {
-    let text = fs::read_to_string(app.join("Contents").join("Info.plist")).ok()?;
-    parse_bundle_version(&text)
+    let path = app.join("Contents").join("Info.plist");
+    let bytes = fs::read(&path).ok()?;
+    let is_binary = bytes.starts_with(b"bplist");
+    let mut version = None;
+    if !is_binary {
+        version = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse_bundle_version);
+    }
+    // Roblox's plist is binary in the shipping app; plutil reads both formats.
+    if version.is_none() {
+        version = plutil_version(&path, "CFBundleShortVersionString")
+            .or_else(|| plutil_version(&path, "CFBundleVersion"));
+    }
+    if version.is_none() {
+        version = version_from_plist_bytes(&bytes);
+    }
+    version.filter(|value| !value.trim().is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn plutil_version(plist: &Path, key: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(plist)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Reads a version from plist bytes: XML directly, binary by finding a dotted number close to
+/// the version key. Testable on every host; macOS prefers `plutil` for binary plists.
+pub fn version_from_plist_bytes(bytes: &[u8]) -> Option<String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Some(version) = parse_bundle_version(text) {
+            return Some(version);
+        }
+    }
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let Some(position) = bytes
+            .windows(key.len())
+            .position(|window| window == key.as_bytes())
+        else {
+            continue;
+        };
+        if let Some(version) = first_version_token(&bytes[position + key.len()..]) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// The first `1.2.3`-shaped token in a binary plist's object table.
+fn first_version_token(bytes: &[u8]) -> Option<String> {
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut dots = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte.is_ascii_digit() {
+                index += 1;
+            } else if byte == b'.' {
+                dots += 1;
+                index += 1;
+            } else {
+                break;
+            }
+            if index - start > 32 {
+                break;
+            }
+        }
+        if dots >= 2 && index - start <= 32 {
+            let token = std::str::from_utf8(&bytes[start..index])
+                .ok()?
+                .trim_end_matches('.');
+            if token.matches('.').count() >= 2 {
+                return Some(token.to_string());
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Reads `CFBundleShortVersionString`, then `CFBundleVersion`, from an XML plist. A binary plist
@@ -385,6 +477,9 @@ fn version_from_path(app: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Stable backup key used when the installed Roblox version cannot be read.
+pub const UNVERSIONED: &str = "unversioned";
+
 /// The only files a CA edit is allowed to touch, relative to `Roblox.app`.
 pub const CA_BUNDLE_FILES: &[&str] = &[
     "Contents/Resources/ssl/cacert.pem",
@@ -400,6 +495,13 @@ pub struct CaFileStatus {
     pub path: String,
     pub present: bool,
     pub backed_up: bool,
+    /// Certificates in the file, read fresh. Zero when the file could not be read.
+    pub certs: usize,
+    pub bytes: u64,
+    /// The CREBLOX root certificate itself, marker or not.
+    pub root_present: bool,
+    /// Why the file could not be read, with the OS reason (and errno where there is one).
+    pub read_error: Option<String>,
 }
 
 /// What the Settings card shows about the CA inside Roblox.
@@ -435,12 +537,108 @@ impl CaBundleStatus {
     }
 }
 
+/// What happened to one CA file, including the read-back that proves the marker stuck.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaFileResult {
+    #[default]
+    NotTried,
+    Added,
+    AlreadyPresent,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaFileOutcome {
+    /// Path relative to `Roblox.app`.
+    pub path: String,
+    pub result: CaFileResult,
+    /// Exact detail: the errno and path on failure, the read-back on success.
+    pub detail: String,
+    /// Read back from disk after the write: the CREBLOX marker and root are both there.
+    pub verified: bool,
+    pub backed_up: bool,
+    pub certs: usize,
+    pub root_present: bool,
+}
+
 /// Result of adding the CA to Roblox's own CA files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaApplyReport {
     pub added: usize,
     pub already: usize,
+    pub files: Vec<CaFileOutcome>,
     pub resign: Option<ResignReport>,
+    pub resign_error: Option<String>,
+}
+
+impl CaApplyReport {
+    pub fn failures(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| file.result == CaFileResult::Failed)
+            .count()
+    }
+
+    /// Every file was checked on disk, every one carries the root, and re-signing worked (or was
+    /// not needed because both files already had the block).
+    pub fn ok(&self) -> bool {
+        !self.files.is_empty()
+            && self.failures() == 0
+            && self.files.iter().all(|file| file.verified)
+            && self.resign_error.is_none()
+            && (self.added == 0 || self.resign.is_some())
+    }
+}
+
+/// One CA step's outcome, kept so Settings and Copy diagnostics can always say what happened.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaStepRecord {
+    pub at: u64,
+    pub action: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+impl CaStepRecord {
+    pub fn new(action: &str, result: &Result<String, String>) -> Self {
+        Self {
+            at: now_secs(),
+            action: action.to_string(),
+            ok: result.is_ok(),
+            message: match result {
+                Ok(message) => message.clone(),
+                Err(error) => error.clone(),
+            },
+        }
+    }
+
+    /// One line for the diagnostic report: newlines in a step's detail become ` | `.
+    pub fn line(&self) -> String {
+        format!(
+            "{} — {} — {} — {}",
+            self.at,
+            self.action,
+            if self.ok { "ok" } else { "FAILED" },
+            self.message.replace('\n', " | ")
+        )
+    }
+}
+
+/// A friendly name for one of [`CA_BUNDLE_FILES`].
+pub fn ca_file_label(relative: &str) -> &'static str {
+    if relative.contains("RobloxPlayerInstaller") {
+        "installer CA file"
+    } else {
+        "player CA file"
+    }
+}
+
+/// An OS error with its errno, so a refusal in the UI names a real reason.
+fn io_reason(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{error} (errno {code})"),
+        None => error.to_string(),
+    }
 }
 
 /// Result of removing it again.
@@ -454,6 +652,47 @@ pub struct CaRemoveReport {
 /// Whether Roblox's CA file already carries the CREBLOX block.
 pub fn ca_block_present(text: &str) -> bool {
     text.contains(CA_BLOCK_BEGIN) && text.contains(CA_BLOCK_END)
+}
+
+/// How many PEM certificates a bundle holds.
+pub fn count_certificates(text: &str) -> usize {
+    text.matches("-----BEGIN CERTIFICATE-----").count()
+}
+
+/// The base64 body of the first certificate in a PEM document, without whitespace.
+fn pem_body(pem: &str) -> Option<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem.find(BEGIN)? + BEGIN.len();
+    let rest = &pem[start..];
+    let end = rest.find(END)?;
+    let body: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// Whether `text` holds the CREBLOX root certificate itself, whatever marker surrounds it.
+pub fn ca_root_in_text(ca_pem: &str, text: &str) -> bool {
+    let Some(body) = pem_body(ca_pem) else {
+        return false;
+    };
+    text.split("-----BEGIN CERTIFICATE-----")
+        .skip(1)
+        .any(|block| {
+            let end = block
+                .find("-----END CERTIFICATE-----")
+                .unwrap_or(block.len());
+            block[..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .eq(body.chars())
+        })
 }
 
 /// Removes a CREBLOX block, returning the original text and whether anything was removed.
@@ -483,14 +722,19 @@ fn ca_block(ca_pem: &str) -> String {
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
     let temp = path.with_extension("creblox-ca-tmp");
-    fs::write(&temp, text)
-        .map_err(|error| format!("Could not write {}: {error}", temp.display()))?;
+    fs::write(&temp, text).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("Could not write {}: {}", temp.display(), io_reason(&error))
+    })?;
     if let Err(first) = fs::rename(&temp, path) {
+        // Windows refuses to rename onto an existing file; macOS replaces atomically.
         fs::remove_file(path).ok();
         fs::rename(&temp, path).map_err(|error| {
             format!(
-                "Could not replace {}: {error} (first attempt: {first})",
-                path.display()
+                "Could not replace {}: {} (first attempt: {})",
+                path.display(),
+                io_reason(&error),
+                io_reason(&first)
             )
         })?;
     }
@@ -498,7 +742,12 @@ fn write_text(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// Reads both CA files without changing anything.
-pub fn ca_bundle_status(app: &Path, version: Option<&str>, store: &BackupStore) -> CaBundleStatus {
+pub fn ca_bundle_status(
+    app: &Path,
+    version: Option<&str>,
+    store: &BackupStore,
+    ca_pem: &str,
+) -> CaBundleStatus {
     let mut status = CaBundleStatus {
         app: Some(app.to_path_buf()),
         version: version.map(str::to_string),
@@ -509,23 +758,148 @@ pub fn ca_bundle_status(app: &Path, version: Option<&str>, store: &BackupStore) 
         let backed_up = manifest
             .as_ref()
             .is_some_and(|m| m.files.iter().any(|f| f.path == *relative));
-        let present = fs::read_to_string(app.join(relative))
-            .map(|text| ca_block_present(&text))
-            .unwrap_or(false);
-        status.files.push(CaFileStatus {
+        let path = app.join(relative);
+        let mut file = CaFileStatus {
             path: (*relative).to_string(),
-            present,
             backed_up,
-        });
+            ..CaFileStatus::default()
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                file.present = ca_block_present(&text);
+                file.certs = count_certificates(&text);
+                file.bytes = text.len() as u64;
+                file.root_present = ca_root_in_text(ca_pem, &text);
+            }
+            Err(error) => file.read_error = Some(io_reason(&error)),
+        }
+        status.files.push(file);
     }
     status
 }
 
+/// Applies the CA to one file, backing it up first and reading it back afterwards.
+fn apply_ca_to_file(
+    store: &BackupStore,
+    app: &Path,
+    version: &str,
+    relative: &str,
+    ca_pem: &str,
+) -> CaFileOutcome {
+    let path = app.join(relative);
+    let mut outcome = CaFileOutcome {
+        path: relative.to_string(),
+        ..CaFileOutcome::default()
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            outcome.result = CaFileResult::Failed;
+            outcome.detail = format!(
+                "could not read {}: {}",
+                path.display(),
+                io_reason(&error)
+            );
+            return outcome;
+        }
+    };
+    outcome.certs = count_certificates(&text);
+    outcome.root_present = ca_root_in_text(ca_pem, &text);
+    if ca_block_present(&text) || outcome.root_present {
+        outcome.result = CaFileResult::AlreadyPresent;
+        outcome.verified = ca_block_present(&text) && outcome.root_present;
+        outcome.detail = if outcome.verified {
+            format!(
+                "already had the CREBLOX root ({} certificates)",
+                outcome.certs
+            )
+        } else if ca_block_present(&text) {
+            format!(
+                "has a CREBLOX marker block but not the current root certificate; remove the CA first ({} certificates)",
+                outcome.certs
+            )
+        } else {
+            format!(
+                "contains the CREBLOX root without its marker block; left untouched ({} certificates)",
+                outcome.certs
+            )
+        };
+        return outcome;
+    }
+
+    // Back the pristine file up before the first byte changes.
+    let backup = match store.backup(app, version, &[relative.to_string()]) {
+        Ok(report) => report,
+        Err(error) => {
+            outcome.result = CaFileResult::Failed;
+            outcome.detail = format!(
+                "could not back up {} before changing it: {error}",
+                path.display()
+            );
+            return outcome;
+        }
+    };
+    if let Some(failed) = backup.failed.first() {
+        outcome.result = CaFileResult::Failed;
+        outcome.detail = format!(
+            "could not back up {} before changing it: {}",
+            failed.path, failed.error
+        );
+        return outcome;
+    }
+    outcome.backed_up = true;
+
+    let mut next = text;
+    if !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&ca_block(ca_pem));
+    if let Err(error) = write_text(&path, &next) {
+        outcome.result = CaFileResult::Failed;
+        outcome.detail = error;
+        return outcome;
+    }
+
+    // Read the file back: the marker and the root have to be there before this counts as added.
+    match fs::read_to_string(&path) {
+        Ok(now) => {
+            outcome.certs = count_certificates(&now);
+            outcome.root_present = ca_root_in_text(ca_pem, &now);
+            outcome.verified = ca_block_present(&now) && outcome.root_present;
+            if outcome.verified {
+                outcome.result = CaFileResult::Added;
+                outcome.detail = format!(
+                    "added and verified: CREBLOX marker present, {} certificates" ,
+                    outcome.certs
+                );
+            } else {
+                outcome.result = CaFileResult::Failed;
+                outcome.detail = format!(
+                    "wrote {}, but the read-back has the marker: {} and the CREBLOX root: {}",
+                    path.display(),
+                    ca_block_present(&now),
+                    outcome.root_present
+                );
+            }
+        }
+        Err(error) => {
+            outcome.result = CaFileResult::Failed;
+            outcome.detail = format!(
+                "wrote {}, but reading it back failed: {}",
+                path.display(),
+                io_reason(&error)
+            );
+        }
+    }
+    outcome
+}
+
 /// Appends the CREBLOX root to both of Roblox's own CA files.
 ///
-/// Each file is backed up before it is touched, a file that already carries the block is left
-/// alone, and only the two paths in [`CA_BUNDLE_FILES`] are ever written. The bundle is re-signed
-/// by the caller-supplied `resign` so this can be tested without macOS.
+/// Each file is backed up before it is touched, a file that already carries the root is left
+/// alone, and only the two paths in [`CA_BUNDLE_FILES`] are ever written. Every file gets its own
+/// outcome, so one unreadable file is reported by path without hiding the other. The bundle is
+/// re-signed by the caller-supplied `resign` so this can be tested without macOS.
 pub fn install_ca_in_bundle(
     store: &BackupStore,
     app: &Path,
@@ -535,52 +909,37 @@ pub fn install_ca_in_bundle(
     resign: impl FnOnce(&Path) -> Result<ResignReport, String>,
 ) -> Result<CaApplyReport, String> {
     if roblox_running {
-        return Err("Quit Roblox before changing the CA files inside its app bundle.".to_string());
+        return Err(
+            "Roblox is running (a RobloxPlayer process was found). Quit Roblox, then add the CA \
+             again."
+                .to_string(),
+        );
     }
     if !app.is_dir() {
         return Err(format!("Roblox.app was not found at {}.", app.display()));
     }
-    if ca_pem.trim().is_empty() {
-        return Err("The CREBLOX certificate has not been created yet.".to_string());
+    if pem_body(ca_pem).is_none() {
+        return Err(format!(
+            "The CREBLOX CA is not a PEM certificate ({} bytes read).",
+            ca_pem.len()
+        ));
     }
     let mut report = CaApplyReport::default();
     for relative in CA_BUNDLE_FILES {
-        let path = app.join(relative);
-        let mut text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
-                return Err(format!(
-                    "Could not read {}: {error}. This Roblox version may store its CA files elsewhere; the bundle was left untouched.",
-                    path.display()
-                ));
-            }
-        };
-        if ca_block_present(&text) {
-            report.already += 1;
-            continue;
+        let outcome = apply_ca_to_file(store, app, version, relative, ca_pem);
+        match outcome.result {
+            CaFileResult::Added => report.added += 1,
+            CaFileResult::AlreadyPresent => report.already += 1,
+            _ => {}
         }
-        // The file is pristine. Back it up before the first byte changes.
-        let backup = store.backup(app, version, &[(*relative).to_string()])?;
-        if let Some(failed) = backup.failed.first() {
-            return Err(format!(
-                "Could not back up {} before changing it: {}",
-                failed.path, failed.error
-            ));
-        }
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&ca_block(ca_pem));
-        write_text(&path, &text)?;
-        if !ca_block_present(&fs::read_to_string(&path).unwrap_or_default()) {
-            return Err(format!(
-                "The CA block did not stick in {}; Roblox's CA files may be read-only.",
-                path.display()
-            ));
-        }
-        report.added += 1;
+        report.files.push(outcome);
     }
-    report.resign = Some(resign(app)?);
+    if report.added > 0 {
+        match resign(app) {
+            Ok(signed) => report.resign = Some(signed),
+            Err(error) => report.resign_error = Some(error),
+        }
+    }
     Ok(report)
 }
 
@@ -922,7 +1281,7 @@ impl BackupStore {
                         bytes: manifest.files.iter().map(|file| file.bytes).sum(),
                     });
                 }
-            } else if manifest.is_some() {
+            } else if manifest.is_some() && current_name.is_some() {
                 // Only a real backup set is offered for deletion. A folder someone put here
                 // by hand is left alone and not shown as a stale Roblox version.
                 stale.push(name);
@@ -936,6 +1295,11 @@ impl BackupStore {
     /// Drops backup sets for versions that are not installed any more. Only direct child
     /// directories of the backup root are touched, and only after their version differs.
     pub fn prune_stale(&self, current_version: &str) -> Result<Vec<String>, String> {
+        if current_version.eq_ignore_ascii_case(UNVERSIONED) {
+            // With no known version there is no stale set to judge; deleting anything could
+            // throw away the only copy of an original CA file.
+            return Ok(Vec::new());
+        }
         let current = version_dir_name(current_version)?;
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,

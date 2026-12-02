@@ -2804,15 +2804,26 @@ impl Creblox {
                         .files
                         .iter()
                         .map(|file| {
-                            format!(
-                                "{}: {}",
-                                if file.path.contains("RobloxPlayerInstaller") {
-                                    "installer"
-                                } else {
-                                    "player"
-                                },
-                                if file.present { "yes" } else { "no" }
-                            )
+                            match file.read_error.as_ref() {
+                                Some(_) => format!(
+                                    "{}: unreadable",
+                                    if file.path.contains("RobloxPlayerInstaller") {
+                                        "installer"
+                                    } else {
+                                        "player"
+                                    }
+                                ),
+                                None => format!(
+                                    "{}: {} ({} certs)",
+                                    if file.path.contains("RobloxPlayerInstaller") {
+                                        "installer"
+                                    } else {
+                                        "player"
+                                    },
+                                    if file.present { "yes" } else { "no" },
+                                    file.certs
+                                ),
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -2820,8 +2831,38 @@ impl Creblox {
                         ui,
                         format!("CA in Roblox bundle: {} ({per_file})", status.ca_bundle.label()),
                     );
+                    for file in &status.ca_bundle.files {
+                        if let Some(error) = file.read_error.as_ref() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} could not be read: {error}",
+                                    if file.path.contains("RobloxPlayerInstaller") {
+                                        "The installer CA file"
+                                    } else {
+                                        "The player CA file"
+                                    }
+                                ))
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, RED)),
+                            );
+                        }
+                    }
                     if let Some(error) = status.ca_bundle.error.as_ref() {
-                        small_text(ui, error.clone());
+                        ui.label(
+                            RichText::new(format!("Roblox could not be checked: {error}"))
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, RED)),
+                        );
+                    }
+                    if status.roblox_running {
+                        ui.label(
+                            RichText::new(
+                                "Roblox is running. Quit Roblox before adding or removing the \
+                                 CA; the buttons stay disabled until it is closed.",
+                            )
+                            .size(12.0)
+                            .color(crate::theme::text_ink(ui, ORANGE)),
+                        );
                     }
                     if status.ca_bundle.files.iter().any(|file| !file.backed_up)
                         && status.ca_bundle.any_present()
@@ -2838,22 +2879,25 @@ impl Creblox {
                 let ca_present = status
                     .as_ref()
                     .is_some_and(|status| status.ca_bundle.any_present());
+                let roblox_busy = status.as_ref().is_some_and(|s| s.roblox_running);
                 ui.horizontal(|ui| {
                     if !ca_present {
                         if ui
                             .add_enabled(
-                                !self.assets.proxy_busy,
+                                !self.assets.proxy_busy && !roblox_busy,
                                 egui::Button::new("Trust CA in Roblox..."),
                             )
+                            .on_disabled_hover_text("Quit Roblox first.")
                             .clicked()
                         {
                             self.assets.proxy_confirm_ca_bundle = true;
                         }
                     } else if ui
                         .add_enabled(
-                            !self.assets.proxy_busy,
+                            !self.assets.proxy_busy && !roblox_busy,
                             egui::Button::new("Remove CA from Roblox"),
                         )
+                        .on_disabled_hover_text("Quit Roblox first.")
                         .clicked()
                     {
                         self.settings.proxy_ca_in_bundle = false;
@@ -2887,7 +2931,14 @@ impl Creblox {
                                 .color(crate::theme::text_ink(ui, ORANGE)),
                             );
                             ui.horizontal(|ui| {
-                                if ui.button("Add the CA to Roblox").clicked() {
+                                if ui
+                                    .add_enabled(
+                                        !roblox_busy,
+                                        egui::Button::new("Add the CA to Roblox"),
+                                    )
+                                    .on_disabled_hover_text("Quit Roblox first.")
+                                    .clicked()
+                                {
                                     self.assets.proxy_confirm_ca_bundle = false;
                                     self.settings.proxy_ca_in_bundle = true;
                                     save = true;
@@ -2901,6 +2952,32 @@ impl Creblox {
                                 }
                             });
                         });
+                }
+                // The last step is shown here, next to the buttons that start one: a failure can
+                // never be only at the bottom of the card, below the fold.
+                if let Some(step) = status.as_ref().and_then(|status| status.last_ca.as_ref()) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Last CA step — {} — {}",
+                            step.action,
+                            if step.ok { "ok" } else { "FAILED" }
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(crate::theme::text_ink(
+                            ui,
+                            if step.ok { GREEN } else { RED },
+                        )),
+                    );
+                    ui.label(
+                        RichText::new(&step.message)
+                            .size(12.0)
+                            .color(crate::theme::text_ink(
+                                ui,
+                                if step.ok { p.muted } else { RED },
+                            )),
+                    );
                 }
 
                 ui.add_space(10.0);
@@ -2963,6 +3040,57 @@ impl Creblox {
                                 }
                             ),
                         );
+                        small_text(
+                            ui,
+                            format!(
+                                "CA bundle handed to Roblox: {} certs, CREBLOX root {} ({})",
+                                status.trust_bundle.certs,
+                                if status.trust_bundle.root_present {
+                                    "yes"
+                                } else {
+                                    "no"
+                                },
+                                status.trust_bundle.path
+                            ),
+                        );
+                        if !status.trust_bundle.source.is_empty() {
+                            small_text(
+                                ui,
+                                format!("Built from {}", status.trust_bundle.source),
+                            );
+                        }
+                        if let Some(error) = status.trust_bundle.error.as_ref() {
+                            ui.label(
+                                RichText::new(format!("CA bundle: {error}"))
+                                    .size(12.0)
+                                    .color(crate::theme::text_ink(ui, RED)),
+                            );
+                        }
+                        if let Some(step) = status.last_ca.as_ref() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last CA step: {} — {} — {}",
+                                    step.action,
+                                    if step.ok { "ok" } else { "FAILED" },
+                                    step.message.replace('\n', " | ")
+                                ))
+                                .size(12.0)
+                                .color(crate::theme::text_ink(
+                                    ui,
+                                    if step.ok { p.muted } else { RED },
+                                )),
+                            );
+                        }
+                        for failure in &status.stats.tls_failures {
+                            ui.label(
+                                RichText::new(format!(
+                                    "TLS reset: {} x{} — {}",
+                                    failure.host, failure.count, failure.last
+                                ))
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, RED)),
+                            );
+                        }
                         small_text(
                             ui,
                             format!(

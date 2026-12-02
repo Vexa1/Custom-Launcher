@@ -3387,7 +3387,7 @@ pub fn settings_proxy_ca(ui: &mut egui::Ui, probe: &mut Probe) {
                     ui,
                     probe,
                     "settings.proxy.ca.files",
-                    "CA in Roblox bundle: yes (2/2) (player: yes, installer: yes)",
+                    "CA in Roblox bundle: yes (2/2) (player: yes (152 certs), installer: yes (152 certs))",
                     card(),
                 );
                 helper(
@@ -3409,6 +3409,14 @@ pub fn settings_proxy_ca(ui: &mut egui::Ui, probe: &mut Probe) {
                     );
                     pill_button(ui, probe, "settings.proxy.ca.recheck", "Recheck", false);
                 });
+                ui.add_space(6.0);
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.last",
+                    "Last CA step — add — ok — player CA file: added, read back verified (152 certificates)",
+                    card(),
+                );
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
@@ -3431,6 +3439,13 @@ pub fn settings_proxy_ca(ui: &mut egui::Ui, probe: &mut Probe) {
                     probe,
                     "settings.proxy.ca.keychain",
                     "CA in keychain: yes \u{00b7} CA in Roblox bundle: yes (2/2)",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.bundle",
+                    "CA bundle handed to Roblox: 152 certs, CREBLOX root yes",
                     card(),
                 );
                 helper(

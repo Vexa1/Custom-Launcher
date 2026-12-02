@@ -55,6 +55,15 @@ impl Default for Config {
     }
 }
 
+/// One intercepted host whose TLS handshake the client aborted, with the exact alert. A reset
+/// with no alert arrives as the rustls/io message (for example "peer closed connection").
+#[derive(Clone, Debug, Default)]
+pub struct TlsFailure {
+    pub host: String,
+    pub count: u64,
+    pub last: String,
+}
+
 /// Counters and the last failure. Copied into the Settings card once per frame.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -71,6 +80,8 @@ pub struct Stats {
     pub last_traffic: Option<SystemTime>,
     pub last_error: Option<String>,
     pub last_error_at: Option<SystemTime>,
+    /// Capped at 16 hosts; counts keep going.
+    pub tls_failures: Vec<TlsFailure>,
 }
 
 /// The next hop. A trait so the loopback tests can point a Roblox host at a local TLS server,
@@ -184,6 +195,30 @@ impl Shared {
     fn note_traffic(&self) {
         if let Ok(mut stats) = self.stats.lock() {
             stats.last_traffic = Some(SystemTime::now());
+        }
+    }
+
+    /// Records the client's TLS alert for one intercepted host, so the Settings card and Copy
+    /// diagnostics can name it instead of only showing "0 bytes".
+    fn note_tls_failure(&self, host: &str, detail: &str) {
+        let detail = redact(detail);
+        if let Ok(mut stats) = self.stats.lock() {
+            if let Some(entry) = stats
+                .tls_failures
+                .iter_mut()
+                .find(|entry| entry.host == host)
+            {
+                entry.count = entry.count.saturating_add(1);
+                entry.last = detail.clone();
+            } else if stats.tls_failures.len() < 16 {
+                stats.tls_failures.push(TlsFailure {
+                    host: host.to_string(),
+                    count: 1,
+                    last: detail.clone(),
+                });
+            }
+            stats.last_error = Some(format!("TLS with {host} failed: {detail}"));
+            stats.last_error_at = Some(SystemTime::now());
         }
     }
 
@@ -459,7 +494,13 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
     if let Ok(mut stats) = shared.stats.lock() {
         stats.intercepted = stats.intercepted.saturating_add(1);
     }
-    let tls = rustls::StreamOwned::new(conn, stream);
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    // Finish the handshake here so a rejection is recorded with its alert type instead of
+    // surfacing later as a generic HTTP read error.
+    if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
+        shared.note_tls_failure(&host, &format!("{error}"));
+        return;
+    }
     let _ = serve(&host, port, tls, Some(upstream), shared);
 }
 

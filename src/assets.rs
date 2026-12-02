@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::netproxy::capture::EntryView;
 use crate::netproxy::rules::AssetKind;
-use crate::netproxy::Status;
+use crate::netproxy::{Action, Status};
 use crate::roblox_bundle::BundleSnapshot;
 
 pub struct AssetsState {
@@ -22,6 +22,9 @@ pub struct AssetsState {
     // ---- Asset proxy card -------------------------------------------------------------
     pub proxy: Option<Status>,
     pub proxy_busy: bool,
+    /// A click that arrived while a status check was running. It runs when that check finishes
+    /// instead of being dropped without a trace.
+    pub pending_proxy_action: Option<(Action, &'static str)>,
     pub proxy_error: Option<String>,
     /// The trust warning was opened and the administrator prompt is one click away.
     pub proxy_confirm_cert: bool,
@@ -94,6 +97,7 @@ impl Default for AssetsState {
             confirm_restore: false,
             proxy: None,
             proxy_busy: false,
+            pending_proxy_action: None,
             proxy_error: None,
             proxy_confirm_cert: false,
             proxy_confirm_ca_bundle: false,

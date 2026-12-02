@@ -4662,6 +4662,7 @@ impl Creblox {
                     self.assets.proxy = Some(*status);
                     self.assets.proxy_busy = false;
                     self.assets.proxy_loaded_at = Some(Instant::now());
+                    self.flush_pending_proxy_action();
                 }
                 Msg::ProxyActionDone(label, result) => {
                     self.assets.proxy_busy = false;
@@ -4678,7 +4679,11 @@ impl Creblox {
                         }
                     }
                     let _ = label;
-                    self.refresh_proxy_status(true);
+                    if self.assets.pending_proxy_action.is_some() {
+                        self.flush_pending_proxy_action();
+                    } else {
+                        self.refresh_proxy_status(true);
+                    }
                 }
                 Msg::BundleSnapshot(result) => {
                     self.assets.busy = false;
@@ -5849,12 +5854,24 @@ impl Creblox {
     /// `security` or `networksetup`.
     pub fn proxy_action(&mut self, action: crate::netproxy::Action, label: &'static str) {
         if self.assets.proxy_busy {
+            // The click is kept, not dropped: it starts when the check in flight answers.
+            self.assets.pending_proxy_action = Some((action, label));
             return;
         }
         self.assets.proxy_busy = true;
         self.assets.proxy_error = None;
         self.assets.proxy_result = None;
         self.spawn(move || Msg::ProxyActionDone(label, crate::netproxy::controller().run(action)));
+    }
+
+    /// Starts a click that waited for the status check in flight.
+    pub fn flush_pending_proxy_action(&mut self) {
+        if self.assets.proxy_busy {
+            return;
+        }
+        if let Some((action, label)) = self.assets.pending_proxy_action.take() {
+            self.proxy_action(action, label);
+        }
     }
 
     /// Applies the master switch: enabling starts the listener, disabling stops it and removes

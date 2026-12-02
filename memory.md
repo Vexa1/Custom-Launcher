@@ -622,3 +622,14 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    a Roblox update is re-applied only while the feature is on. Test connection is a real TLS
    handshake (SAN, serverAuth, chain, 90-day leaves). 0.5.108 clears the switch whenever the
    generic bundle restore succeeds, so restoring backups cannot be undone by the next check.
+   **0.5.109** is the real-Mac repair: Roblox ships a **binary** `Info.plist`, and the old
+   UTF-8-only read made `detect()` fail, so the add stopped before its first backup and left no
+   `roblox-backup/` folder at all. The version is now read with `plutil` (binary fallback: a
+   dotted token after the key), and an unknown version uses the non-prunable `unversioned` key
+   instead of refusing. Every CA file gets its own outcome with path/reason/errno and a read-back
+   of the marker, shown next to the buttons and kept in `roblox-ca.json` as the last step. A
+   click during a status check is queued, not dropped. The launch bundle is built from Roblox's
+   own `Contents/Resources/ssl/cacert.pem` plus the root, not the Mac's list; Roblox 0.660 does
+   not honour `CURL_CA_BUNDLE`/`SSL_CERT_FILE` (intercepted connections still reset), so those
+   remain a fallback and the marked block is the mechanism. Diagnostics add source/count/root
+   for the built bundle and each Roblox file, the last CA step, and each host's TLS alert.
