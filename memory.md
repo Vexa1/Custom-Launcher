@@ -620,4 +620,5 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    from backup, checks SHA-256 and re-signs; it runs when the proxy is disabled, and the UI says
    the CA is still in the bundle when that fails. `roblox-ca.json` records the edited version so
    a Roblox update is re-applied only while the feature is on. Test connection is a real TLS
-   handshake (SAN, serverAuth, chain, 90-day leaves).
+   handshake (SAN, serverAuth, chain, 90-day leaves). 0.5.108 clears the switch whenever the
+   generic bundle restore succeeds, so restoring backups cannot be undone by the next check.

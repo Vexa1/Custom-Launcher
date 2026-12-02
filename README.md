@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.107
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.108
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -613,7 +613,7 @@ while tunnelled connections worked and the keychain said trusted).
 | **Turning it on** | **Settings → Assets → Asset proxy → Trust CA in Roblox...** opens a plain-language warning; **Add the CA to Roblox** is the second click. The step is off by default and nothing touches `Roblox.app` until you do this. |
 | **What is written** | Only `Contents/Resources/ssl/cacert.pem` and `Contents/MacOS/RobloxPlayerInstaller.app/Contents/Resources/ssl/cacert.pem`. Each is copied to the normal `Roblox bundle safety` backup store first, then the CREBLOX root is appended inside a marked `# CREBLOX Asset Proxy CA` block. A file that already contains the block is left alone. No other file in the bundle is read into a write path. |
 | **Signing** | After the append, `codesign --force --deep -s -` re-signs the app ad hoc and the quarantine attribute is cleared, both through the existing `roblox_bundle` code. If macOS refuses either step, the error is shown and the CA is reported as present. The whole step is refused while Roblox is running. |
-| **Removing it** | **Remove CA from Roblox** in the same card restores both files from the backup, verifies each SHA-256 against the manifest, re-signs, and reports how many files were restored. It also runs automatically when the proxy master switch is turned off. If restoration fails, the card says **the CA is still in the bundle** and the files are left for a retry rather than silently half-restored. |
+| **Removing it** | **Remove CA from Roblox** in the same card restores both files from the backup, verifies each SHA-256 against the manifest, re-signs, and reports how many files were restored. It also runs automatically when the proxy master switch is turned off. If restoration fails, the card says **the CA is still in the bundle** and the files are left for a retry rather than silently half-restored. **Restore backups** in Roblox bundle safety also turns the switch off, so the next check does not quietly re-add the CA. |
 | **Roblox updates** | `asset-proxy/roblox-ca.json` records the Roblox version that was edited. On launch and on the Assets card's periodic check, if the installed version differs and the feature is still on, the CA is re-applied to the new bundle and the card says so. If the feature is off, nothing is re-applied. |
 | **Verification** | Leaves are issued for 90 days (the root keeps 397), with a SAN for the requested host, the serverAuth EKU and a chain to the CREBLOX root. **Test connection** proves the listener completes a real TLS handshake with that certificate; the vm suite checks the same properties with rustls' WebPKI verifier, including a wrong-host rejection and expiry after the window. |
 | **Not verified here** | A real Mac is still needed for the administrator prompt, the actual `codesign` result and whether Roblox accepts the edited bundle. See the release notes. |

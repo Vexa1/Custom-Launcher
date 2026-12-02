@@ -4698,6 +4698,15 @@ impl Creblox {
                                 self.assets.snapshot = Some(snapshot);
                             }
                             self.status = outcome.message.clone();
+                            if outcome.success
+                                && action == crate::roblox_bundle::BundleAction::Restore
+                            {
+                                // The restore put the original CA files back. Clear the switch so
+                                // the next status check cannot silently re-add them.
+                                self.settings.proxy_ca_in_bundle = false;
+                                crate::auth::save_settings(&self.settings);
+                                self.refresh_proxy_status(true);
+                            }
                             if outcome.success {
                                 self.assets.error = None;
                                 self.push_toast(
