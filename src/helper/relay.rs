@@ -63,7 +63,8 @@ impl Relay {
         self.port
     }
 
-    /// The address it is listening on. Always loopback.
+    /// The address it is listening on. Always loopback; the tests assert it.
+    #[allow(dead_code)]
     pub fn address(&self) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
     }

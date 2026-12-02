@@ -86,6 +86,8 @@ impl Response {
     }
 
     /// The command is understood but this build must not act on it. Nothing was changed.
+    /// Only the reference backend answers this way now that the relay is real; the tests use it.
+    #[allow(dead_code)]
     pub fn stubbed(what: &str) -> Self {
         Self::new(
             true,

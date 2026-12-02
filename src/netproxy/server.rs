@@ -26,7 +26,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 
 use crate::netproxy::upstream::Upstreams;
-use crate::netproxy::{ca, capture, http, rules};
+use crate::netproxy::{assetmap, ca, capture, http, rules};
 
 /// Concurrent client connections. A 2012 MacBook Pro with 8 GB does not need more; extra
 /// connections are closed immediately instead of becoming threads nobody can afford.
@@ -135,6 +135,10 @@ pub struct Stats {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub telemetry_hits: u64,
+    /// `gamejoin.roblox.com` connections and bytes. The join API is tunnelled, never decrypted;
+    /// a non-zero count is proof the join traffic reached the listener.
+    pub gamejoin_connections: u64,
+    pub gamejoin_bytes: u64,
     pub last_traffic: Option<SystemTime>,
     pub last_error: Option<String>,
     pub last_error_at: Option<SystemTime>,
@@ -315,6 +319,8 @@ pub struct Shared {
     pub capture: Mutex<capture::Capture>,
     pub rules: Mutex<rules::RuleSet>,
     pub telemetry: Mutex<Vec<TelemetryHit>>,
+    /// Asset ids learned from batch answers, matched to the CDN paths they name.
+    pub asset_map: Mutex<assetmap::AssetMap>,
     /// The newest [`CONNECTION_LOG_CAP`] intercepted connections. Replaced wholesale on a start,
     /// so the counters and the log always describe the same run.
     pub connections: Mutex<VecDeque<ConnRecord>>,
@@ -361,6 +367,7 @@ impl Shared {
             capture: Mutex::new(capture),
             rules: Mutex::new(rules),
             telemetry: Mutex::new(Vec::new()),
+            asset_map: Mutex::new(assetmap::AssetMap::new()),
             connections: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
         }
@@ -906,7 +913,13 @@ fn pass_through(mut stream: TcpStream, host: &str, port: u16, shared: &Arc<Share
     if let Ok(mut stats) = shared.stats.lock() {
         stats.tunnelled = stats.tunnelled.saturating_add(1);
     }
-    let _ = tunnel(stream, upstream);
+    let (sent, received) = tunnel(stream, upstream).unwrap_or((0, 0));
+    if host.eq_ignore_ascii_case(rules::GAMEJOIN_HOST) {
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.gamejoin_connections = stats.gamejoin_connections.saturating_add(1);
+            stats.gamejoin_bytes = stats.gamejoin_bytes.saturating_add(sent + received);
+        }
+    }
 }
 
 /// One TLS session with the client, one request at a time, each with its own upstream
@@ -1152,6 +1165,20 @@ fn forward(
     }
 
     if capture_on {
+        // The batch answer names, per entry, the id the client asked for and the CDN URL it
+        // should fetch next; learning those pairs is what gives the CDN request an id.
+        if path.contains("/v1/assets/batch") {
+            if let Some(body) = tee.collected() {
+                if let Ok(mut map) = shared.asset_map.lock() {
+                    map.learn(body);
+                }
+            }
+        }
+        let asset_id = shared
+            .asset_map
+            .lock()
+            .ok()
+            .and_then(|map| map.lookup(&target));
         if let Ok(mut capture) = shared.capture.lock() {
             capture.record(
                 host,
@@ -1160,6 +1187,7 @@ fn forward(
                 &content_type,
                 copied,
                 tee.collected(),
+                asset_id,
                 self_test,
             );
         }
@@ -1379,8 +1407,8 @@ fn upstream_tls(
     Ok(tls)
 }
 
-/// Copies bytes in both directions until either side is done.
-fn tunnel(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
+/// Copies bytes in both directions until either side is done. Returns (sent, received).
+fn tunnel(client: TcpStream, upstream: TcpStream) -> io::Result<(u64, u64)> {
     let _ = client.set_read_timeout(Some(TUNNEL_IDLE));
     let _ = client.set_write_timeout(Some(TUNNEL_IDLE));
     let _ = upstream.set_read_timeout(Some(TUNNEL_IDLE));
@@ -1390,17 +1418,16 @@ fn tunnel(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
     let forward = thread::Builder::new()
         .name("creblox-tunnel".to_string())
         .spawn(move || {
-            let _ = io::copy(&mut client_read, &mut upstream_write);
+            let copied = io::copy(&mut client_read, &mut upstream_write).unwrap_or(0);
             let _ = upstream_write.shutdown(Shutdown::Write);
+            copied
         });
     let mut client_write = client;
     let mut upstream_read = upstream;
-    let _ = io::copy(&mut upstream_read, &mut client_write);
+    let received = io::copy(&mut upstream_read, &mut client_write).unwrap_or(0);
     let _ = client_write.shutdown(Shutdown::Write);
-    if let Ok(handle) = forward {
-        let _ = handle.join();
-    }
-    Ok(())
+    let sent = forward.ok().and_then(|handle| handle.join().ok()).unwrap_or(0);
+    Ok((sent, received))
 }
 
 #[cfg(test)]

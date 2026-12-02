@@ -69,6 +69,10 @@ pub const STARTUP_HOSTS: &[&str] = &[
     "gameinternationalization.roblox.com",
 ];
 
+/// The join API. It is tunnelled, never decrypted, and the proxy counts it so diagnostics can
+/// show that a launch actually reached the listener.
+pub const GAMEJOIN_HOST: &str = "gamejoin.roblox.com";
+
 /// Roblox telemetry. Blocked only while the telemetry switch is on.
 pub const TELEMETRY_HOSTS: &[&str] = &[
     "ecsv2.roblox.com",

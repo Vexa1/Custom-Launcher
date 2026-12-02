@@ -50,6 +50,8 @@ pub struct Entry {
     pub status: u16,
     pub bytes: u64,
     pub content_type: String,
+    /// The asset id learned from the batch answer this CDN path belongs to, when one was learned.
+    pub asset_id: Option<u64>,
     pub preview: Option<Arc<Preview>>,
     /// Made by CREBLOX's own self-test rather than by a game.
     pub self_test: bool,
@@ -67,6 +69,8 @@ pub struct EntryView {
     pub status: u16,
     pub bytes: u64,
     pub content_type: String,
+    /// The asset id learned from the batch answer, when one was learned.
+    pub asset_id: Option<u64>,
     pub preview: Option<Arc<Preview>>,
     /// Made by CREBLOX's own self-test rather than by a game.
     pub self_test: bool,
@@ -83,6 +87,7 @@ impl From<&Entry> for EntryView {
             status: e.status,
             bytes: e.bytes,
             content_type: e.content_type.clone(),
+            asset_id: e.asset_id,
             preview: e.preview.clone(),
             self_test: e.self_test,
             at: e.at,
@@ -143,6 +148,7 @@ impl Capture {
         content_type: &str,
         bytes: u64,
         body: Option<&[u8]>,
+        asset_id: Option<u64>,
         self_test: bool,
     ) -> Option<u64> {
         if !self.enabled {
@@ -170,6 +176,7 @@ impl Capture {
             status,
             bytes,
             content_type: content_type.to_string(),
+            asset_id,
             preview,
             self_test,
             at: now_secs(),

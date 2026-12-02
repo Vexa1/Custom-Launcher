@@ -14,6 +14,7 @@
 //! * The system proxy (the fallback routing method) is only ever changed while Roblox launches
 //!   or runs, and is restored from disk on exit, on quit and at the next start after a crash.
 
+pub mod assetmap;
 pub mod ca;
 pub mod capture;
 pub mod redirect;
@@ -1297,6 +1298,20 @@ impl Controller {
             method.label()
         ));
         out.push_str(&format!("Hosts redirect: {}\n", status.redirect.label()));
+        out.push_str(&format!(
+            "Traffic: gamejoin {} connection(s), {} bytes tunnelled (never decrypted)\n",
+            status.stats.gamejoin_connections, status.stats.gamejoin_bytes
+        ));
+        out.push_str(&format!(
+            "Traffic: asset plaintext after handshake: {} in, {} out{} \n",
+            status.stats.bytes_in,
+            status.stats.bytes_out,
+            if status.stats.bytes_in + status.stats.bytes_out > 0 {
+                ""
+            } else {
+                " (nothing decrypted yet)"
+            }
+        ));
         out.push_str(&format!(
             "Hosts redirect hosts: {}\n",
             {

@@ -9,7 +9,6 @@
 //! sure something will answer the redirected connections second, plant third. A step that cannot
 //! be completed leaves the file untouched.
 
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
@@ -74,8 +73,7 @@ impl State {
 /// the redirect turns every asset request into a failure. This is the check that keeps the
 /// feature from being enabled into a dead end.
 pub fn relay_ready() -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, RELAY_PORT));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    helper::relay_ready()
 }
 
 /// Reads the file and says what it means. Never changes anything.
