@@ -138,6 +138,10 @@ pub enum Action {
     ClearRobloxCache,
     /// Puts the newest cache backup back into `~/Library/Roblox`.
     RestoreRobloxCache,
+    /// Installs the privileged hosts-redirect helper after macOS's administrator prompt.
+    InstallHelper,
+    /// Removes the helper's plist, binary and socket.
+    RemoveHelper,
     TrustRobloxCa,
     RemoveRobloxCa,
     AddRule { asset_id: u64, action: rules::Action },
@@ -195,6 +199,8 @@ pub struct Status {
     pub connections: Vec<server::ConnRecord>,
     /// The last self-test line: a real request through the listener, trusting only our root.
     pub self_test: Option<String>,
+    /// The privileged hosts-redirect helper: installed, running, or why not.
+    pub helper: crate::helper::State,
 }
 
 impl Status {
@@ -670,6 +676,8 @@ impl Controller {
                 }
                 crate::roblox_cache::restore()
             }
+            Action::InstallHelper => crate::helper::install(),
+            Action::RemoveHelper => crate::helper::remove(),
             Action::AddRule { asset_id, action } => {
                 if asset_id == 0 {
                     return Err("the asset id has to be a positive number".to_string());
@@ -856,6 +864,9 @@ impl Controller {
             .and_then(|record| record.clone());
         status.roblox_running = self.roblox_running.load(Ordering::Relaxed);
         status.self_test = self.self_test.lock().ok().and_then(|line| line.clone());
+        // Two path checks when the helper is absent, one short socket question when it is not;
+        // this runs on the status worker, never on the UI thread.
+        status.helper = crate::helper::status();
         status.launch = launch_record();
         status
     }
@@ -1173,6 +1184,11 @@ impl Controller {
         out.push_str(&format!(
             "TLS: max {}, ALPN http/1.1 only\n",
             status.max_tls.label()
+        ));
+        out.push_str(&format!("Helper: {}\n", status.helper.label()));
+        out.push_str(&format!(
+            "Helper version: {}\n",
+            status.helper.version().unwrap_or("—")
         ));
         out.push_str(&format!(
             "Self-test: {}\n",

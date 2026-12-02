@@ -3018,6 +3018,85 @@ impl Creblox {
                 }
 
                 ui.add_space(10.0);
+                // The privileged hosts-redirect helper. Installing it is the only thing in this
+                // card that needs an administrator password, so it is explained before macOS
+                // asks, and this build says plainly that it changes nothing yet.
+                ui.add_space(8.0);
+                ui.label(RichText::new("Hosts redirect helper").size(13.0).strong());
+                let helper = status.as_ref().map(|status| status.helper.clone());
+                small_text(
+                    ui,
+                    match helper.as_ref() {
+                        Some(helper) => format!("Helper: {}", helper.label()),
+                        None => "Helper: unknown until the proxy status loads.".to_string(),
+                    },
+                );
+                small_text(
+                    ui,
+                    "A root launchd service, installed only after macOS asks for an administrator \
+                     password. It listens on /var/run/com.creblox.helper.sock, answers only your \
+                     user account, and can only ping, report status, and — stubbed in this build — \
+                     change /etc/hosts or relay port 443."
+                        .to_string(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if !self.assets.proxy_confirm_helper
+                        && ui
+                            .add_enabled(
+                                !self.assets.proxy_busy,
+                                egui::Button::new("Install helper..."),
+                            )
+                            .clicked()
+                    {
+                        self.assets.proxy_confirm_helper = true;
+                    }
+                    if ui
+                        .add_enabled(!self.assets.proxy_busy, egui::Button::new("Remove helper"))
+                        .clicked()
+                    {
+                        action = Some((
+                            crate::netproxy::Action::RemoveHelper,
+                            "remove helper",
+                        ));
+                    }
+                });
+                if self.assets.proxy_confirm_helper {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.surface_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            crate::theme::text_ink(ui, ORANGE).gamma_multiply(0.55),
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "This installs a background service that runs as root. It can \
+                                     edit /etc/hosts and listen on port 443 for Roblox's asset \
+                                     hosts, so it can change where this Mac sends those \
+                                     connections. It accepts commands only from your user account, \
+                                     and macOS asks for your administrator password now.",
+                                )
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Install helper").clicked() {
+                                    self.assets.proxy_confirm_helper = false;
+                                    action = Some((
+                                        crate::netproxy::Action::InstallHelper,
+                                        "install helper",
+                                    ));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.assets.proxy_confirm_helper = false;
+                                }
+                            });
+                        });
+                }
                 ui.label(RichText::new("Diagnostics").size(13.0).strong());
                 match status.as_ref() {
                     Some(status) => {

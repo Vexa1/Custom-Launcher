@@ -30,6 +30,8 @@ pub struct AssetsState {
     pub proxy_confirm_cert: bool,
     /// The CA-in-Roblox warning was opened and the bundle edit is one click away.
     pub proxy_confirm_ca_bundle: bool,
+    /// The warning panel before an administrator prompt for the privileged helper.
+    pub proxy_confirm_helper: bool,
     pub proxy_loaded: bool,
     pub proxy_loaded_at: Option<std::time::Instant>,
     /// When the certificate and system-proxy checks last ran. Those shell out, so a card that
@@ -101,6 +103,7 @@ impl Default for AssetsState {
             proxy_error: None,
             proxy_confirm_cert: false,
             proxy_confirm_ca_bundle: false,
+            proxy_confirm_helper: false,
             proxy_loaded: false,
             proxy_loaded_at: None,
             proxy_checks_at: None,

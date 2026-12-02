@@ -29,6 +29,7 @@ mod keystrokes_window;
 mod launcher_shortcuts;
 mod game_log;
 mod game_overlay;
+mod helper;
 mod global_shortcuts;
 mod home_hydrate;
 mod i18n;
@@ -145,6 +146,15 @@ fn app_main() -> eframe::Result<()> {
     {
         crate::startup_log::set_exit_reason("keystrokes_window");
         return keystrokes_window::run();
+    }
+    // The privileged helper, started by launchd as root. Before anything else so it never
+    // touches the GUI, the data folder or `log.txt`.
+    if args.get(1).is_some_and(|a| a == helper::DAEMON_FLAG) {
+        if let Err(error) = helper::run_daemon() {
+            eprintln!("creblox helper: {error}");
+            std::process::exit(2);
+        }
+        return Ok(());
     }
     // Local, opt-in, read-only MCP server on stdin/stdout. Never opens a listen socket.
     if args.get(1).is_some_and(|a| a == "--mcp") {

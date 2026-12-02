@@ -301,5 +301,8 @@ mod unix {
     }
 }
 
+// `handle` and `peer_uid` are the hook the vm-tests drive the same socket with; the app itself
+// only needs `listen` and `serve`, so the wider re-export is allowed to look unused here.
 #[cfg(unix)]
+#[allow(unused_imports)]
 pub use unix::{handle, listen, peer_uid, serve};
