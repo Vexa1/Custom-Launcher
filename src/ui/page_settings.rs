@@ -3004,6 +3004,53 @@ impl Creblox {
                             .color(crate::theme::text_ink(ui, state.1)),
                         );
                         small_text(ui, status.traffic_line());
+                        // The same records Copy diagnostics prints, newest first: a handshake
+                        // that carried no request is the thing to look at, so it is coloured.
+                        if !status.connections.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Connections (last {}, newest first, allowlisted hosts only)",
+                                    status.connections.len()
+                                ))
+                                .size(12.5)
+                                .strong(),
+                            );
+                            for (index, conn) in status.connections.iter().rev().enumerate() {
+                                let handshake = if conn.handshake == "ok" {
+                                    format!("handshake ok, {} request(s)", conn.requests)
+                                } else {
+                                    conn.handshake.replace('\n', " | ")
+                                };
+                                let line = format!(
+                                    "#{} {} · {} · {} · in {} out {} · closed by {}",
+                                    index + 1,
+                                    conn.host,
+                                    handshake,
+                                    conn.version,
+                                    conn.bytes_in,
+                                    conn.bytes_out,
+                                    conn.closed_by
+                                );
+                                let colour = if conn.handshake != "ok" {
+                                    Some(RED)
+                                } else if conn.requests == 0 {
+                                    Some(ORANGE)
+                                } else {
+                                    None
+                                };
+                                match colour {
+                                    Some(colour) => {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .size(12.0)
+                                                .color(crate::theme::text_ink(ui, colour)),
+                                        );
+                                    }
+                                    None => small_text(ui, line),
+                                }
+                            }
+                        }
                         let per_file = status
                             .ca_bundle
                             .files
