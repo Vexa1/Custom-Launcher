@@ -217,3 +217,27 @@ fn only_verified_asset_hosts_are_named_one_at_a_time() {
         }
     }
 }
+
+#[test]
+fn only_verified_names_can_be_planted_and_an_empty_block_is_refused() {
+    assert!(
+        hosts::block_for(&[]).is_err(),
+        "a block naming nothing is not a redirect"
+    );
+    assert!(
+        hosts::block_for(&["example.com"]).is_err(),
+        "a host outside HOSTS cannot be written"
+    );
+    let block = hosts::block_for(hosts::HOSTS).expect("the verified hosts");
+    assert_eq!(block, hosts::block(), "the subset builder matches the full block");
+    let text = "127.0.0.1 localhost\n";
+    let planted = hosts::plant_for(text, hosts::HOSTS).expect("plant");
+    assert!(hosts::points_at_us(&planted));
+    assert_eq!(
+        hosts::redirected_hosts(&planted),
+        hosts::HOSTS
+            .iter()
+            .map(|host| host.to_string())
+            .collect::<Vec<_>>()
+    );
+}

@@ -3170,6 +3170,9 @@ impl Creblox {
                         None => "Redirect: unknown until the proxy status loads.".to_string(),
                     },
                 );
+                if let Some(probe) = crate::netproxy::redirect::last_probe() {
+                    small_text(ui, format!("Last redirect check: {probe}"));
+                }
                 small_text(
                     ui,
                     format!(

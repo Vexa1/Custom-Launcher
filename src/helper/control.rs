@@ -5,9 +5,13 @@
 //! produced for the uid recorded at install time and for nobody else. There is no TCP listener
 //! anywhere in this module, so the helper is not reachable from another machine.
 //!
-//! This build accepts `ping`, `status`, `hosts add/remove` and `relay start/stop`. `hosts` writes
-//! the marked redirect block through [`crate::helper::apply`], or removes it; `relay` binds
-//! 127.0.0.1:443 and forwards to the proxy. Nothing in this module listens on a network address.
+//! This build accepts `ping`, `status`, `hosts add/remove` (optionally for a subset of the
+//! verified hosts), `relay start/stop` (with the real address of each redirected host),
+//! `relay_fail` and `flush_dns`. `hosts` writes the marked redirect block through
+//! [`crate::helper::apply`], or removes it; `relay` binds 127.0.0.1:443 and forwards to the
+//! proxy, splicing a host the proxy could not serve straight to its real address; `flush_dns`
+//! drops the system's cached answers for the edited file. Nothing here listens on a network
+//! address.
 //!
 //! [`PROTOCOL_VERSION`] is checked by the app, not here: a helper from an older build still
 //! answers, and the app recognises the mismatch and replaces the binary instead of refusing the
@@ -17,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the request or response shape changes. The app refuses every command from a
 /// helper that answers with a different number, reports it as outdated, and reinstalls it.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// What the app may ask for. Only these four shapes parse; anything else is answered with
 /// `error` and changes nothing. (Serde does not enforce `deny_unknown_fields` on a tagged enum,
@@ -27,14 +31,35 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub enum Request {
     Ping,
     Status,
-    Hosts { action: Side },
+    Hosts {
+        action: Side,
+        /// Empty plants every host in [`crate::helper::hosts::HOSTS`]. A non-empty list is the
+        /// checked subset that is left after a host failed its probe.
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
     /// `port` is the proxy's loopback port to forward to; absent means "keep the current one"
-    /// for `stop` only, and is refused for `start`.
+    /// for `stop` only, and is refused for `start`. `routes` carries the real address of each
+    /// redirected host, resolved directly before this command, for the raw fallback.
     Relay {
         action: Side,
         #[serde(default)]
         port: Option<u16>,
+        #[serde(default)]
+        routes: Vec<Route>,
     },
+    /// The proxy could not serve `host`: splice its connections to the real address for 60 s.
+    RelayFail { host: String },
+    /// Drop the system DNS cache after the block changed, so nothing keeps using the old answer.
+    FlushDns,
+}
+
+/// One redirected host and the real address it resolves to, resolved by the app through a direct
+/// DNS query (never through the file being edited).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub host: String,
+    pub ip: String,
 }
 
 /// `add` / `remove` for hosts, `start` / `stop` for the relay. One enum, because both commands
@@ -120,8 +145,12 @@ impl Response {
 /// can supply its own, which is how the routing is checked without a privileged process.
 pub trait Actions {
     fn status(&mut self) -> Response;
-    fn hosts(&mut self, action: Side) -> Response;
-    fn relay(&mut self, action: Side, port: Option<u16>) -> Response;
+    fn hosts(&mut self, action: Side, wanted: Vec<String>) -> Response;
+    fn relay(&mut self, action: Side, port: Option<u16>, routes: Vec<Route>) -> Response;
+    /// Marks `host` as unservable by the proxy, so the relay bypasses it for 60 seconds.
+    fn relay_fail(&mut self, host: String) -> Response;
+    /// Drops the system DNS cache. Root only, which is why it goes through the helper.
+    fn flush_dns(&mut self) -> Response;
     /// Liveness, and the daemon's heartbeat: a planted block is removed when these stop.
     fn ping(&mut self) -> Response {
         Response::pong()
@@ -147,13 +176,22 @@ impl Actions for StubActions {
         Response::status(note)
     }
 
-    fn hosts(&mut self, action: Side) -> Response {
+    fn hosts(&mut self, action: Side, wanted: Vec<String>) -> Response {
+        let _ = wanted;
         Response::stubbed(&format!("hosts {}", action.label()))
     }
 
-    fn relay(&mut self, action: Side, port: Option<u16>) -> Response {
-        let _ = port;
+    fn relay(&mut self, action: Side, port: Option<u16>, routes: Vec<Route>) -> Response {
+        let _ = (port, routes);
         Response::stubbed(&format!("relay {}", action.label()))
+    }
+
+    fn relay_fail(&mut self, host: String) -> Response {
+        Response::stubbed(&format!("relay fail for {host}"))
+    }
+
+    fn flush_dns(&mut self) -> Response {
+        Response::stubbed("flush dns")
     }
 }
 
@@ -162,21 +200,35 @@ pub fn dispatch<A: Actions + ?Sized>(request: Request, actions: &mut A) -> Respo
     match request {
         Request::Ping => actions.ping(),
         Request::Status => actions.status(),
-        Request::Hosts { action } => {
+        Request::Hosts { action, hosts } => {
             if !matches!(action, Side::Add | Side::Remove) {
                 return Response::error("hosts takes add or remove");
             }
-            actions.hosts(action)
+            if action == Side::Remove && !hosts.is_empty() {
+                return Response::error("hosts remove takes no host list");
+            }
+            actions.hosts(action, hosts)
         }
-        Request::Relay { action, port } => {
+        Request::Relay {
+            action,
+            port,
+            routes,
+        } => {
             if !matches!(action, Side::Start | Side::Stop) {
                 return Response::error("relay takes start or stop");
             }
             if action == Side::Start && port.is_none() {
                 return Response::error("relay start needs the proxy port");
             }
-            actions.relay(action, port)
+            actions.relay(action, port, routes)
         }
+        Request::RelayFail { host } => {
+            if host.trim().is_empty() {
+                return Response::error("relay fail needs a host");
+            }
+            actions.relay_fail(host)
+        }
+        Request::FlushDns => actions.flush_dns(),
     }
 }
 
@@ -266,9 +318,34 @@ mod unix {
     /// command is a few bytes and returns immediately, and a stalled client is cut off by the
     /// read timeout instead of holding a thread.
     pub fn serve(listener: UnixListener, allowed_uid: u32, actions: &mut dyn Actions) {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let _ = handle(stream, allowed_uid, actions);
+        let never = std::sync::atomic::AtomicBool::new(false);
+        serve_until(listener, allowed_uid, actions, &never);
+    }
+
+    /// [`serve`], stopping when `stop` is set. The daemon's SIGTERM handler sets it so the block
+    /// comes out *before* the process exits: launchd stopping the helper must not leave a
+    /// redirect pointing at nothing.
+    pub fn serve_until(
+        listener: UnixListener,
+        allowed_uid: u32,
+        actions: &mut dyn Actions,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering;
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // macOS hands accepted sockets the listener's flags; `handle` expects to
+                    // block on its own timeouts.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = handle(stream, allowed_uid, actions);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
         }
     }
 
@@ -413,5 +490,5 @@ mod unix {
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use unix::{
-    handle, listen, own_socket, peer_uid, runtime_reachable, serve, socket_owner, LOG,
+    handle, listen, own_socket, peer_uid, runtime_reachable, serve, serve_until, socket_owner, LOG,
 };

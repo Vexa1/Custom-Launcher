@@ -44,8 +44,14 @@ impl HostsFile {
 
     /// Adds the block, replacing any older one. `Ok(false)` means it was already exactly right.
     pub fn plant(&self) -> Result<bool, String> {
+        self.plant_for(hosts::HOSTS)
+    }
+
+    /// [`plant`](Self::plant) for a checked subset of the verified hosts: what the app asks for
+    /// after one of them fails its probe and must come out of the block.
+    pub fn plant_for(&self, hosts: &[&str]) -> Result<bool, String> {
         let current = self.read()?;
-        let wanted = hosts::plant(&current)?;
+        let wanted = hosts::plant_for(&current, hosts)?;
         if wanted == current {
             return Ok(false);
         }
@@ -53,8 +59,16 @@ impl HostsFile {
         // Read back: what the file says now is the only thing that counts as success.
         let after = self.read()?;
         match hosts::inspect(&after) {
-            hosts::Planted::Present { hosts, .. } => {
+            hosts::Planted::Present { hosts: present, .. } => {
                 if hosts::points_at_us(&after) {
+                    let want: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+                    if present != want {
+                        return Err(format!(
+                            "the block was written but names {} instead of {}; use Repair hosts file",
+                            present.join(", "),
+                            want.join(", ")
+                        ));
+                    }
                     Ok(true)
                 } else {
                     Err(format!(

@@ -18,11 +18,13 @@ pub mod assetmap;
 pub mod ca;
 pub mod capture;
 pub mod direct;
+pub mod dns;
 pub mod redirect;
 pub mod http;
 pub mod route;
 pub mod rules;
 pub mod server;
+pub mod tlshello;
 pub mod upstream;
 
 use std::path::{Path, PathBuf};
@@ -391,6 +393,16 @@ impl Controller {
         if let Some(existing) = slot.as_ref() {
             return Ok(existing.port());
         }
+        // A host the backend cannot serve is reported before any connection is accepted: the
+        // redirect asks the root relay to splice that host straight to Roblox for a minute, so a
+        // local failure cannot remove assets.
+        shared.set_host_failure_hook(std::sync::Arc::new(|host: &str| {
+            crate::auth::log(&format!(
+                "hosts redirect: {host} could not be served here; its next connections bypass to \
+                 the real address for 60 seconds"
+            ));
+            let _ = crate::helper::relay_fail(host);
+        }));
         let backend = direct::Direct::start(shared)?;
         let port = backend.port();
         *slot = Some(backend);
@@ -1450,6 +1462,10 @@ impl Controller {
                     "none".to_string()
                 }
             }
+        ));
+        out.push_str(&format!(
+            "Hosts redirect probe: {}\n",
+            redirect::last_probe().unwrap_or_else(|| "not run in this run of the app".to_string())
         ));
         out.push_str(&format!(
             "Helper version: {}\n",

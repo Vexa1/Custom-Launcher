@@ -10,6 +10,8 @@
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
+use crate::netproxy::dns;
+
 /// The hosts and the address each one really serves, for one port.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Upstreams {
@@ -34,6 +36,34 @@ impl Upstreams {
             }
         }
         Self { pairs }
+    }
+
+    /// Replaces every captured address with a direct DNS answer (1.1.1.1, then 8.8.8.8), which
+    /// has never seen the hosts block, and drops the hosts that got no answer.
+    ///
+    /// This is the address the relay splices to when the proxy cannot serve a host, so it is
+    /// the one fact the safety net cannot do without: a stale or self-referential address would
+    /// send Roblox's traffic back into the Mac.
+    pub fn recheck_public(self, port: u16) -> (Self, Vec<String>) {
+        let mut kept = Vec::new();
+        let mut unanswered = Vec::new();
+        for (host, _) in self.pairs {
+            match dns::resolve(&host) {
+                Ok(ip) => kept.push((host, SocketAddr::new(ip, port))),
+                Err(_) => unanswered.push(host),
+            }
+        }
+        (Self { pairs: kept }, unanswered)
+    }
+
+    /// Host → real address, for the relay's fallback route. Public addresses only, on the port
+    /// the block points at.
+    pub fn routes(&self) -> Vec<(String, IpAddr)> {
+        self.pairs
+            .iter()
+            .filter(|(_, addr)| usable(addr.ip()))
+            .map(|(host, addr)| (host.clone(), addr.ip()))
+            .collect()
     }
 
     /// The address to use for `host`, if one was captured.

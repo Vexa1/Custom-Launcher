@@ -26,6 +26,21 @@ const BACKUP_FILE: &str = "hosts";
 /// True while a block of ours is planted: what the keeper watches and the heartbeat keeps alive.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
+/// The last post-enable probe, as the Settings card shows it. Kept after the command returns so
+/// the reason a host was taken out of the block is still visible later.
+static LAST_PROBE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// What the post-enable probe found, or `None` when this run has not enabled the redirect.
+pub fn last_probe() -> Option<String> {
+    LAST_PROBE.lock().ok().and_then(|note| note.clone())
+}
+
+fn remember_probe(note: String) {
+    if let Ok(mut slot) = LAST_PROBE.lock() {
+        *slot = Some(note);
+    }
+}
+
 /// The saved copy is only written once, before the very first edit.
 pub fn backup_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BACKUP_DIR).join(BACKUP_FILE)
@@ -206,13 +221,26 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
             missing.join(", ")
         ));
     }
+    // Then confirm the real address with a direct DNS query to 1.1.1.1 (falling back to
+    // 8.8.8.8), which has never seen the file about to be edited. This is the address the relay
+    // falls back to if the proxy cannot serve the host, so it is captured now, before the name
+    // starts answering this Mac, and nothing is written if it cannot be confirmed.
+    let (upstream, unconfirmed) = upstream.recheck_public(RELAY_PORT);
+    if !unconfirmed.is_empty() {
+        return Err(format!(
+            "Could not confirm the real address of {} with a direct DNS query to 1.1.1.1 or \
+             8.8.8.8, so nothing was changed. Without that address a failed intercept could not \
+             fall back to Roblox.",
+            unconfirmed.join(", ")
+        ));
+    }
     // 3. The backend has to be a direct TLS server, not the CONNECT listener: in this mode
     // Roblox opens https://<asset host>:443 and sends a ClientHello, never `CONNECT`. The
     // helper binds 443 as root and forwards raw bytes to this port.
     let backend = controller.start_direct().map_err(|error| {
         format!("{error} Nothing was written.")
     })?;
-    helper::relay_start(backend).map_err(|error| {
+    helper::relay_start(backend, upstream.routes()).map_err(|error| {
         controller.stop_direct();
         format!("{error} Nothing was written.")
     })?;
@@ -234,20 +262,146 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
             return Err(error);
         }
     };
-    let planted = match plant(&controller, upstream, &backup, captured) {
-        Ok(line) => line,
+    if let Err(error) = plant(&controller, upstream, &backup, captured) {
+        // Never leave Roblox pointed at a relay for a block that is not there.
+        let _ = helper::relay_stop();
+        controller.stop_direct();
+        return Err(error);
+    }
+    ARMED.store(true, Ordering::Relaxed);
+    // Every redirected host is asked for a real request through the relay. A host that fails is
+    // taken straight back out of the block, so nothing is left redirected that cannot be served.
+    let probe = match probe_hosts(data_dir) {
+        Ok(note) => note,
         Err(error) => {
-            // Never leave Roblox pointed at a relay for a block that is not there.
             let _ = helper::relay_stop();
             controller.stop_direct();
             return Err(error);
         }
     };
-    ARMED.store(true, Ordering::Relaxed);
+    let active = match file().state() {
+        Ok(hosts::Planted::Present { hosts, .. }) => hosts.len(),
+        _ => 0,
+    };
+    let planted = format!(
+        "Hosts redirect is active for {active} of {} host(s). {probe} Every other line is \
+         unchanged; the copy saved before the first edit is at {}.",
+        hosts::HOSTS.len(),
+        backup.display()
+    );
     Ok(match upgraded {
         Some(note) if !note.is_empty() => format!("{note} {planted}"),
         _ => planted,
     })
+}
+
+/// Asks every redirected host for a real request through the relay, then quarantines failures.
+///
+/// The probe is the same TLS + `GET /` the Copy diagnostics self-test makes, so a pass covers
+/// the relay, the leaf and an HTTP answer. A failure means this Mac cannot serve that host:
+/// leaving it in the block would remove its assets, so it is taken out, the system DNS cache is
+/// flushed, and the reason is kept for the Settings card. With nothing left to redirect the
+/// block is removed entirely and the relay stops.
+fn probe_hosts(data_dir: &Path) -> Result<String, String> {
+    let Some(root) = crate::netproxy::ca::root_der(data_dir) else {
+        // Nothing can be probed without the root, so nothing may stay redirected: the block
+        // comes straight back out, exactly as it would if every probe had failed.
+        let _ = helper::ask(control::Request::Hosts {
+            action: control::Side::Remove,
+            hosts: Vec::new(),
+        });
+        let _ = helper::relay_stop();
+        crate::netproxy::controller().stop_direct();
+        ARMED.store(false, Ordering::Relaxed);
+        let _ = helper::flush_dns();
+        let note = "The CREBLOX root certificate is missing, so no redirected host could be \
+                    probed; the block was removed and DNS was flushed."
+            .to_string();
+        remember_probe(note.clone());
+        return Err(note);
+    };
+    let mut passed = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for host in hosts::HOSTS {
+        match crate::netproxy::direct::self_test(host, root.clone()) {
+            Ok(line) => passed.push(format!("{host} — {line}")),
+            Err(error) => failed.push(((*host).to_string(), error)),
+        }
+    }
+    if failed.is_empty() {
+        let note = format!(
+            "All {} redirected host(s) answered through the relay: {}.",
+            passed.len(),
+            passed.join("; ")
+        );
+        remember_probe(note.clone());
+        return Ok(note);
+    }
+    let keep: Vec<&str> = hosts::HOSTS
+        .iter()
+        .copied()
+        .filter(|host| !failed.iter().any(|(name, _)| name == host))
+        .collect();
+    let removed: Vec<String> = failed
+        .iter()
+        .map(|(host, reason)| format!("{host} ({reason})"))
+        .collect();
+    if keep.is_empty() {
+        let _ = helper::ask(control::Request::Hosts {
+            action: control::Side::Remove,
+            hosts: Vec::new(),
+        });
+        let _ = helper::relay_stop();
+        crate::netproxy::controller().stop_direct();
+        ARMED.store(false, Ordering::Relaxed);
+        let _ = helper::flush_dns();
+        let note = format!(
+            "Probe failed for {}: the block was removed and DNS was flushed, so nothing is \
+             redirected.",
+            removed.join("; ")
+        );
+        remember_probe(note.clone());
+        return Err(note);
+    }
+    if let Err(error) = helper::plant_only(&keep) {
+        let cleanup = match disable() {
+            Ok(_) => String::new(),
+            Err(again) => format!(" Removing the block also failed: {again}"),
+        };
+        let note = format!(
+            "Probe failed for {} and the block could not be rewritten ({error}); the redirect was \
+             turned off.{cleanup}",
+            removed.join("; ")
+        );
+        remember_probe(note.clone());
+        return Err(note);
+    }
+    let want: Vec<String> = keep.iter().map(|host| (*host).to_string()).collect();
+    match file().state() {
+        Ok(hosts::Planted::Present { hosts, .. }) if hosts == want => {}
+        other => {
+            let cleanup = match disable() {
+                Ok(_) => String::new(),
+                Err(again) => format!(" Removing the block also failed: {again}"),
+            };
+            let note = format!(
+                "Probe failed for {} and the block does not read back without it ({other:?}); the \
+                 redirect was turned off.{cleanup}",
+                removed.join("; ")
+            );
+            remember_probe(note.clone());
+            return Err(note);
+        }
+    }
+    let _ = helper::flush_dns();
+    let note = format!(
+        "Probe failed for {}: removed from the block and the DNS cache was flushed. Still \
+         redirected: {}.",
+        removed.join("; "),
+        keep.join(", ")
+    );
+    remember_probe(note.clone());
+    Ok(note)
 }
 
 /// Hands the listener the captured addresses and plants the block, then reads the file back.
@@ -261,6 +415,7 @@ fn plant(
     controller.set_upstream(upstream);
     let answer = helper::ask(control::Request::Hosts {
         action: control::Side::Add,
+        hosts: Vec::new(),
     })
     .map_err(|error| format!("{error}. Nothing was written."))?;
     if !answer.ok {
@@ -312,7 +467,8 @@ fn withdraw() -> Result<String, String> {
         }
     }
     let answer = helper::ask(control::Request::Hosts {
-        action: control::Side::Remove,
+                    action: control::Side::Remove,
+        hosts: Vec::new(),
     })
     .map_err(|error| format!("{error}. The block may still be in place; use Repair hosts file."))?;
     if !answer.ok {
@@ -340,6 +496,7 @@ pub fn remove_quiet() {
     if matches!(helper::status(), helper::State::Running { .. }) {
         let _ = helper::ask(control::Request::Hosts {
             action: control::Side::Remove,
+            hosts: Vec::new(),
         });
     }
     // Whatever did or did not happen to the file, the quit path leaves no listener behind.
@@ -395,6 +552,7 @@ pub fn repair(data_dir: &Path) -> Result<String, String> {
             }
             let answer = helper::ask(control::Request::Hosts {
                 action: control::Side::Remove,
+                hosts: Vec::new(),
             })
             .map_err(|error| format!("{error}. The block may still be in place."))?;
             if !answer.ok {
@@ -436,6 +594,7 @@ pub fn sweep() -> Option<String> {
         helper::State::Running { .. } => {
             let _ = helper::ask(control::Request::Hosts {
                 action: control::Side::Remove,
+                hosts: Vec::new(),
             });
             let _ = helper::relay_stop();
             crate::netproxy::controller().stop_direct();

@@ -842,3 +842,31 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     Tests: `helper_hosts::only_verified_asset_hosts_are_named_one_at_a_time` asserts the list and
     that the unverified hosts never enter the block. darwin check + helper_hosts + helper_apply
     + netproxy 30/30. The real /etc/hosts edit and live flow counters still need a Mac.
+
+19. **0.5.120 a failed intercept bypasses instead of removing assets.** The hosts redirect now
+    confirms the real address with a direct DNS query before writing anything: new
+    `src/netproxy/dns.rs` builds its own A query and asks `1.1.1.1`, then `8.8.8.8`, over UDP
+    (loopback/link-local answers refused), `Upstreams::recheck_public` replaces the system answer
+    and drops hosts it could not confirm, and `redirect::enable` refuses to start when any host is
+    unconfirmed. That address becomes the relay's fallback route. `src/helper/relay.rs` now peeks
+    the ClientHello with `src/netproxy/tlshello.rs` (record framing, handshake split across
+    records, `server_name` extension), forwards every byte it read, and routes per SNI; when the
+    proxy reports a host it cannot serve (`Shared::note_host_failure` →
+    `helper::relay_fail`), the relay splices that host's new connections raw to `<ip>:443` for
+    `FAIL_WINDOW` = 60 s, with no TLS termination, falling back to the proxy if that connect
+    fails. `direct::handle` reports every failure: leaf, `into_connection`, `complete_io`, and
+    `server::serve` errors; `Controller::start_direct` installs the hook. After planting,
+    `redirect::probe_hosts` runs `direct::self_test` per host through the relay; a failure calls
+    `helper::plant_only` for the remaining verified hosts (helper validates against `HOSTS`),
+    `helper::flush_dns` (`dscacheutil -flushcache`, `HUP mDNSResponder`), and records
+    `redirect::last_probe()` — shown as `Last redirect check:` in the Settings card and
+    `Hosts redirect probe:` in diagnostics. All hosts failing removes the block, stops the relay
+    and backend and returns the reason. Protocol 3: `Request::{Hosts{hosts},
+    Relay{routes}, RelayFail, FlushDns}`, `Actions::{hosts(action, wanted), relay(action, port,
+    routes), relay_fail, flush_dns}`, and `control::serve_until` polls a SIGTERM/SIGINT flag so
+    `run_daemon` calls `stand_down` on the way out (repair, quit and the watchdog already did).
+    Tests: `helper_control` 9 (new shapes routed, subset/fail/flush recorded), `helper_relay` 7
+    (raw splice for a marked host only when a real address exists, hello forwarded, others to the
+    proxy), `helper_hosts` 9 (subset builder refuses unknown/empty), tlshello and dns unit tests.
+    darwin check clean. The real /etc/hosts edit, live DNS, the 60 s bypass and Roblox's own
+    traffic still need a Mac.

@@ -9,8 +9,13 @@
 //! mode, and answering a ClientHello with the CONNECT listener's `501 Not Implemented` is exactly
 //! what made 0.5.115's textures disappear.
 //!
-//! Only the three hosts the block redirects are accepted; any other SNI is dropped before a
+//! Only the hosts the block redirects are accepted; any other SNI is dropped before a
 //! certificate is issued.
+//!
+//! Every way of failing to serve an allowlisted host — no leaf, no TLS, or an HTTP/upstream
+//! error — is reported through [`Shared::note_host_failure`]. The redirect answers that by
+//! having the root relay splice the host's new connections straight to its real address for a
+//! minute, so a local failure cannot take assets away.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -141,6 +146,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
         Ok(config) => config,
         Err(error) => {
             log_line(&server::loggable(&host), &format!("could not issue a certificate: {error}"));
+            shared.note_host_failure(&host);
             return;
         }
     };
@@ -148,6 +154,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
         Ok(conn) => conn,
         Err((error, _alert)) => {
             log_line(&server::loggable(&host), &format!("could not start TLS: {error}"));
+            shared.note_host_failure(&host);
             return;
         }
     };
@@ -172,6 +179,7 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
             bytes_out: 0,
             closed_by: "client",
         });
+        shared.note_host_failure(&host);
         return;
     }
     let mut record = ConnRecord {
@@ -195,17 +203,37 @@ fn handle(mut stream: TcpStream, shared: &Arc<Shared>) {
         closed_by: "client",
     };
     // The same HTTP engine the backend always had: rules, capture, upstream TLS and framing.
-    if let Ok(outcome) = server::serve(
+    match server::serve(
         &host,
         REDIRECT_PORT,
         server::ClientStream::new(tls),
         None,
         shared,
     ) {
-        record.requests = outcome.requests;
-        record.bytes_in = outcome.bytes_in;
-        record.bytes_out = outcome.bytes_out;
-        record.closed_by = outcome.closed_by;
+        Ok(outcome) => {
+            record.requests = outcome.requests;
+            record.bytes_in = outcome.bytes_in;
+            record.bytes_out = outcome.bytes_out;
+            record.closed_by = outcome.closed_by;
+            // `server::serve` reports an unreachable upstream and a request that timed out as
+            // an outcome rather than an error. Both mean this Mac could not serve the host; a
+            // keep-alive socket going quiet after a served request (`requests > 0`) is not a
+            // failure and is left alone.
+            if outcome.closed_by == "upstream"
+                || (outcome.closed_by == "timeout" && outcome.requests == 0)
+            {
+                shared.note_host_failure(&host);
+            }
+        }
+        Err(error) => {
+            // An upstream or framing failure: the next connection for this host is spliced to
+            // the real address without TLS termination, so Roblox still gets its asset.
+            log_line(
+                &server::loggable(&host),
+                &format!("could not serve the request: {}", server::redact(&error.to_string())),
+            );
+            shared.note_host_failure(&host);
+        }
     }
     if record.requests == 0 {
         if let Ok(mut stats) = shared.stats.lock() {

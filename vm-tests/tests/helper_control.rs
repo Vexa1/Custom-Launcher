@@ -14,8 +14,10 @@ fn current_uid() -> u32 {
 /// A backend that records what it was asked, so the protocol's routing is what is under test.
 #[derive(Default)]
 struct Fake {
-    hosts: Vec<control::Side>,
-    relay: Vec<(control::Side, Option<u16>)>,
+    hosts: Vec<(control::Side, Vec<String>)>,
+    relay: Vec<(control::Side, Option<u16>, Vec<control::Route>)>,
+    failed: Vec<String>,
+    flushed: usize,
 }
 
 impl control::Actions for Fake {
@@ -23,14 +25,29 @@ impl control::Actions for Fake {
         control::Response::status("fake backend")
     }
 
-    fn hosts(&mut self, action: control::Side) -> control::Response {
-        self.hosts.push(action);
+    fn hosts(&mut self, action: control::Side, wanted: Vec<String>) -> control::Response {
+        self.hosts.push((action, wanted));
         control::Response::status(format!("hosts {}", action.label()))
     }
 
-    fn relay(&mut self, action: control::Side, port: Option<u16>) -> control::Response {
-        self.relay.push((action, port));
+    fn relay(
+        &mut self,
+        action: control::Side,
+        port: Option<u16>,
+        routes: Vec<control::Route>,
+    ) -> control::Response {
+        self.relay.push((action, port, routes));
         control::Response::status(format!("relay {}", action.label()))
+    }
+
+    fn relay_fail(&mut self, host: String) -> control::Response {
+        self.failed.push(host);
+        control::Response::status("relay fail")
+    }
+
+    fn flush_dns(&mut self) -> control::Response {
+        self.flushed += 1;
+        control::Response::status("flush dns")
     }
 }
 
@@ -58,8 +75,21 @@ fn every_documented_command_is_routed() {
         (r#"{"cmd":"status"}"#, "status"),
         (r#"{"cmd":"hosts","action":"add"}"#, "hosts add"),
         (r#"{"cmd":"hosts","action":"remove"}"#, "hosts remove"),
+        (
+            r#"{"cmd":"hosts","action":"add","hosts":["assetdelivery.roblox.com"]}"#,
+            "hosts add",
+        ),
         (r#"{"cmd":"relay","action":"start","port":58444}"#, "relay start"),
         (r#"{"cmd":"relay","action":"stop"}"#, "relay stop"),
+        (
+            r#"{"cmd":"relay","action":"start","port":58444,"routes":[{"host":"assetdelivery.roblox.com","ip":"203.0.113.9"}]}"#,
+            "relay start",
+        ),
+        (
+            r#"{"cmd":"relay_fail","host":"assetdelivery.roblox.com"}"#,
+            "relay fail",
+        ),
+        (r#"{"cmd":"flush_dns"}"#, "flush dns"),
     ] {
         let request: control::Request = serde_json::from_str(text).expect(text);
         let response = control::dispatch(request, &mut fake);
@@ -75,14 +105,37 @@ fn every_documented_command_is_routed() {
     }
     assert_eq!(
         fake.hosts,
-        vec![control::Side::Add, control::Side::Remove],
-        "hosts commands reached the backend in order"
+        vec![
+            (control::Side::Add, Vec::new()),
+            (control::Side::Remove, Vec::new()),
+            (
+                control::Side::Add,
+                vec!["assetdelivery.roblox.com".to_string()]
+            ),
+        ],
+        "hosts commands and an explicit subset reached the backend in order"
+    );
+    assert_eq!(fake.relay.len(), 3, "start, stop and a routed start");
+    assert_eq!(fake.relay[0], (control::Side::Start, Some(58_444), Vec::new()));
+    assert_eq!(fake.relay[1], (control::Side::Stop, None, Vec::new()));
+    assert_eq!(
+        fake.relay[2],
+        (
+            control::Side::Start,
+            Some(58_444),
+            vec![control::Route {
+                host: "assetdelivery.roblox.com".to_string(),
+                ip: "203.0.113.9".to_string(),
+            }]
+        ),
+        "the real address reaches the backend with the relay start"
     );
     assert_eq!(
-        fake.relay,
-        vec![(control::Side::Start, Some(58_444)), (control::Side::Stop, None)],
-        "relay commands and the proxy port reached the backend in order"
+        fake.failed,
+        vec!["assetdelivery.roblox.com".to_string()],
+        "a failure report names the host"
     );
+    assert_eq!(fake.flushed, 1, "the DNS flush reached the backend");
 }
 
 #[test]
@@ -93,6 +146,8 @@ fn the_shipped_backend_changes_nothing() {
         r#"{"cmd":"hosts","action":"remove"}"#,
         r#"{"cmd":"relay","action":"start","port":58444}"#,
         r#"{"cmd":"relay","action":"stop"}"#,
+        r#"{"cmd":"relay_fail","host":"assetdelivery.roblox.com"}"#,
+        r#"{"cmd":"flush_dns"}"#,
     ] {
         let request: control::Request = serde_json::from_str(text).expect(text);
         let response = control::dispatch(request, &mut actions);

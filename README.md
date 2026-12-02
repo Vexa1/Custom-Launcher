@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.119
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.120
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -917,6 +917,53 @@ the failure looked like the redirect, not like that host.
 hosts never appear. `helper_apply.rs` and the full netproxy suite (30 tests) still pass. The
 real `/etc/hosts` edit, Roblox's traffic to that one host, and the flow line with live counters
 still need a Mac.
+
+### 2.8q A failed intercept bypasses instead of removing assets (0.5.120)
+
+The hosts redirect names one host in `/etc/hosts` and answers it from this Mac. If the local
+answer fails — no leaf, a refused handshake, an upstream error, a timeout — Roblox's asset
+requests have nowhere else to go. This release makes every step of that path reversible.
+
+- **The real address is confirmed first, by direct DNS.** `redirect::enable` still resolves
+  before anything is written, then replaces that answer with a direct A query to `1.1.1.1`
+  (falling back to `8.8.8.8`) from the new `src/netproxy/dns.rs`: the query goes to the resolver's
+  address and never through the file being edited. A loopback or link-local answer is refused. If
+  neither server answers, the redirect does not start and nothing is written. The confirmed
+  address is cached in the listener's upstream table and handed to the root relay as the
+  fallback route.
+- **The relay can splice a host raw.** `src/helper/relay.rs` peeks at the ClientHello
+  (`src/netproxy/tlshello.rs`), forwards every byte it read unchanged, and normally sends the
+  connection to the proxy as before. When the proxy reports a host it cannot serve,
+  `Shared::note_host_failure` → `helper::relay_fail` marks that host for **60 seconds**; its new
+  connections go straight to `<real ip>:443`, with TLS untouched and nothing intercepted. A
+  failure with no confirmed address is never spliced.
+- **Every backend failure is reported.** `direct::handle` calls the hook when a leaf cannot be
+  issued, TLS cannot start or finish, or `server::serve` returns an upstream or framing error.
+- **Enabling probes each host through the relay.** After planting, `redirect::probe_hosts` makes
+  the same TLS + `GET /` the diagnostics self-test makes, once per redirected host. A failure
+  rewrites the block without that host (`helper::plant_only`; the helper accepts only names in
+  `HOSTS`), flushes the system DNS cache through the helper (`dscacheutil -flushcache` and
+  `HUP mDNSResponder`), and keeps the reason for the card. If no host passes, the block is
+  removed, DNS is flushed, the relay and backend stop, and enabling says why.
+- **The card and diagnostics say which.** Settings shows `Last redirect check: …` under
+  `Redirect:`, and **Copy diagnostics** prints `Hosts redirect probe: …`, so a quarantined host
+  and its reason are visible outside the log.
+- **The block comes out on every exit.** Repair hosts file, quitting CREBLOX, the helper's
+  heartbeat watchdog, and now the helper's own SIGTERM/SIGINT (`control::serve_until` →
+  `stand_down`) all remove it, and the relay closes 443 with it.
+- **Control protocol 3.** `Request::{Hosts{hosts}, Relay{routes}, RelayFail, FlushDns}`. The app
+  replaces an older helper the first time it is needed, so one administrator prompt may appear.
+
+**Settings locations:** **Settings → Assets → Asset proxy → Hosts redirect** (under **Hosts
+redirect helper**): **Enable hosts redirect...**, **Remove redirect**, **Repair hosts file**,
+**Copy diagnostics**, and the new `Last redirect check:` line. Installing or replacing the helper
+is the same card's **Hosts redirect helper → Install helper...**.
+
+**Not verified here:** no Mac in this build environment. `cargo check --target
+x86_64-apple-darwin` is clean; the vm tests cover the ClientHello parser, the routing decision,
+raw splicing in both directions, the DNS query and answer parser, protocol-3 routing, subset
+planting and the existing helper suites. The real `/etc/hosts` edit, the DNS answers on a live
+network, the 60-second bypass and the probe/quarantine on Roblox's own traffic still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 

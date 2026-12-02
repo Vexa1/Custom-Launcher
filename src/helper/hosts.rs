@@ -44,10 +44,10 @@ pub enum Planted {
 }
 
 /// The block, exactly as it is written.
-pub fn block() -> String {
+fn block_of(hosts: &[&str]) -> String {
     let mut text = String::from(BEGIN);
     text.push('\n');
-    for host in HOSTS {
+    for host in hosts {
         text.push_str(TARGET);
         text.push(' ');
         text.push_str(host);
@@ -56,6 +56,28 @@ pub fn block() -> String {
     text.push_str(END);
     text.push('\n');
     text
+}
+
+/// The full block, naming every verified host.
+pub fn block() -> String {
+    block_of(HOSTS)
+}
+
+/// The block for a subset of [`HOSTS`] — what is left after a host fails its probe.
+///
+/// Only names in [`HOSTS`] are accepted, so a caller cannot talk the helper into writing a host
+/// that was never verified, and an empty list is refused: a block that names nothing is not a
+/// redirect, it is a leftover that would be unplanted instead.
+pub fn block_for(hosts: &[&str]) -> Result<String, String> {
+    if hosts.is_empty() {
+        return Err("a block needs at least one host".to_string());
+    }
+    for host in hosts {
+        if !HOSTS.contains(host) {
+            return Err(format!("{host} is not a verified redirect host"));
+        }
+    }
+    Ok(block_of(hosts))
 }
 
 /// A line with its own terminator, so joining the survivors cannot change any other byte.
@@ -178,11 +200,17 @@ pub fn unplant(text: &str) -> Result<String, String> {
 /// one is added so the block starts on a line of its own; that is the only change outside the
 /// block, and [`unplant`] leaves that newline in place.
 pub fn plant(text: &str) -> Result<String, String> {
+    plant_for(text, HOSTS)
+}
+
+/// [`plant`], for a checked subset of [`HOSTS`].
+pub fn plant_for(text: &str, hosts: &[&str]) -> Result<String, String> {
+    let block = block_for(hosts)?;
     let mut out = without_blocks(text)?;
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&block());
+    out.push_str(&block);
     Ok(out)
 }
 

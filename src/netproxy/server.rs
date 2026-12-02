@@ -325,6 +325,9 @@ pub struct Shared {
     /// so the counters and the log always describe the same run.
     pub connections: Mutex<VecDeque<ConnRecord>>,
     pub stop: AtomicBool,
+    /// Called when the direct backend cannot serve a redirected host. The redirect sets it to
+    /// tell the root relay to bypass that host for a minute; nothing else uses it.
+    host_failure: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl Shared {
@@ -370,6 +373,28 @@ impl Shared {
             asset_map: Mutex::new(assetmap::AssetMap::new()),
             connections: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            host_failure: Mutex::new(None),
+        }
+    }
+
+    /// Points the backend's failure reports at `hook`. The redirect installs one that asks the
+    /// helper to bypass the host.
+    pub fn set_host_failure_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        if let Ok(mut slot) = self.host_failure.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    /// This host cannot be served: let the redirect bypass it. Safe to call from a connection
+    /// thread; the hook is short (one helper command) and its own failure is ignored.
+    pub fn note_host_failure(&self, host: &str) {
+        let hook = self
+            .host_failure
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(host);
         }
     }
 

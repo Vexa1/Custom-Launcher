@@ -556,11 +556,23 @@ pub fn relay_ready() -> bool {
     relay::listening(relay::PORT)
 }
 
-/// Starts the relay to the proxy's loopback port. Binding 443 is why this is a helper command.
-pub fn relay_start(target: u16) -> Result<String, String> {
+/// Starts the relay to the proxy's loopback port, with the real address of each redirected host
+/// so a host the proxy cannot serve can be spliced straight through. Binding 443 is why this is
+/// a helper command.
+pub fn relay_start(
+    target: u16,
+    routes: Vec<(String, std::net::IpAddr)>,
+) -> Result<String, String> {
     ask(control::Request::Relay {
         action: control::Side::Start,
         port: Some(target),
+        routes: routes
+            .into_iter()
+            .map(|(host, ip)| control::Route {
+                host,
+                ip: ip.to_string(),
+            })
+            .collect(),
     })
     .and_then(|answer| {
         if answer.ok {
@@ -576,6 +588,48 @@ pub fn relay_stop() -> Result<String, String> {
     ask(control::Request::Relay {
         action: control::Side::Stop,
         port: None,
+        routes: Vec::new(),
+    })
+    .and_then(|answer| {
+        if answer.ok {
+            Ok(answer.detail)
+        } else {
+            Err(answer.detail)
+        }
+    })
+}
+
+/// Tells the relay that the proxy could not serve `host`, so it bypasses that host for a minute.
+pub fn relay_fail(host: &str) -> Result<String, String> {
+    ask(control::Request::RelayFail {
+        host: host.to_string(),
+    })
+    .and_then(|answer| {
+        if answer.ok {
+            Ok(answer.detail)
+        } else {
+            Err(answer.detail)
+        }
+    })
+}
+
+/// Drops the system DNS cache after the block changed. Root only, so it is a helper command.
+pub fn flush_dns() -> Result<String, String> {
+    ask(control::Request::FlushDns).and_then(|answer| {
+        if answer.ok {
+            Ok(answer.detail)
+        } else {
+            Err(answer.detail)
+        }
+    })
+}
+
+/// Plants the block for a checked subset of the verified hosts — what [`crate::helper::hosts::HOSTS`]
+/// is minus the hosts that failed their probe.
+pub fn plant_only(wanted: &[&str]) -> Result<String, String> {
+    ask(control::Request::Hosts {
+        action: control::Side::Add,
+        hosts: wanted.iter().map(|host| host.to_string()).collect(),
     })
     .and_then(|answer| {
         if answer.ok {
@@ -588,6 +642,21 @@ pub fn relay_stop() -> Result<String, String> {
 
 /// How long the app may stay silent while a block is planted before the watchdog removes it.
 const HEARTBEAT_GAP: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Set by the daemon's SIGTERM/SIGINT handler, and polled by the control loop. Stopping the
+/// helper must take the block out, not leave a redirect pointing at nothing.
+static DAEMON_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn daemon_stop_requested() -> bool {
+    DAEMON_STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// launchd stops the job with SIGTERM, and a person at a terminal uses Ctrl-C: both mean "take
+/// the block out and close 443".
+#[cfg(unix)]
+extern "C" fn request_daemon_stop(_signal: libc::c_int) {
+    DAEMON_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The daemon's backend: it edits the system hosts file, and it takes the block back out when the
 /// app stops answering, so a crashed or killed CREBLOX cannot leave a redirect behind.
@@ -650,11 +719,21 @@ impl DaemonActions {
     /// What the relay is doing, for the `status` answer.
     fn relay_line(&self) -> String {
         match lock_relay(&self.root_relay).as_ref() {
-            Some(relay) => format!(
-                "listening on 127.0.0.1:{} and forwarding to 127.0.0.1:{}",
-                relay.port(),
-                relay.target()
-            ),
+            Some(relay) => {
+                let bypassed = relay.bypassing();
+                let mut line = format!(
+                    "listening on 127.0.0.1:{} and forwarding to 127.0.0.1:{}",
+                    relay.port(),
+                    relay.target()
+                );
+                if !bypassed.is_empty() {
+                    line.push_str(&format!(
+                        "; bypassing {} for up to 60 s",
+                        bypassed.join(", ")
+                    ));
+                }
+                line
+            }
             None => "not running, so the block points at nothing".to_string(),
         }
     }
@@ -725,24 +804,42 @@ impl control::Actions for DaemonActions {
         }
     }
 
-    fn hosts(&mut self, action: control::Side) -> control::Response {
+    fn hosts(&mut self, action: control::Side, wanted: Vec<String>) -> control::Response {
         match action {
-            control::Side::Add => match self.file.plant() {
-                Ok(_) => {
-                    self.touch();
-                    self.arm();
-                    control::Response::done(
-                        "planted",
-                        format!(
-                            "The block points {} host(s) at this Mac: {}. Every other line is 
-                             unchanged; it is removed when CREBLOX stops answering.",
-                            hosts::HOSTS.len(),
-                            hosts::HOSTS.join(", ")
-                        ),
-                    )
+            control::Side::Add => {
+                let wanted: Vec<&str> = if wanted.is_empty() {
+                    hosts::HOSTS.to_vec()
+                } else {
+                    let mut checked = Vec::new();
+                    for host in &wanted {
+                        match hosts::HOSTS.iter().find(|known| *known == host) {
+                            Some(known) => checked.push(*known),
+                            None => {
+                                return control::Response::error(format!(
+                                    "{host} is not a verified redirect host"
+                                ))
+                            }
+                        }
+                    }
+                    checked
+                };
+                match self.file.plant_for(&wanted) {
+                    Ok(_) => {
+                        self.touch();
+                        self.arm();
+                        control::Response::done(
+                            "planted",
+                            format!(
+                                "The block points {} host(s) at this Mac: {}. Every other line is 
+                                 unchanged; it is removed when CREBLOX stops answering.",
+                                wanted.len(),
+                                wanted.join(", ")
+                            ),
+                        )
+                    }
+                    Err(error) => control::Response::error(error),
                 }
-                Err(error) => control::Response::error(error),
-            },
+            }
             control::Side::Remove => match self.file.unplant() {
                 Ok(true) => control::Response::done(
                     "removed",
@@ -758,14 +855,31 @@ impl control::Actions for DaemonActions {
         }
     }
 
-    fn relay(&mut self, action: control::Side, port: Option<u16>) -> control::Response {
+    fn relay(
+        &mut self,
+        action: control::Side,
+        port: Option<u16>,
+        routes: Vec<control::Route>,
+    ) -> control::Response {
         match action {
             control::Side::Start => {
                 let Some(port) = port else {
                     return control::Response::error("relay start needs the proxy port");
                 };
+                let mut resolved = Vec::with_capacity(routes.len());
+                for route in routes {
+                    match route.ip.trim().parse::<std::net::IpAddr>() {
+                        Ok(ip) => resolved.push((route.host, ip)),
+                        Err(_) => {
+                            return control::Response::error(format!(
+                                "the real address for {} was not an IP address",
+                                route.host
+                            ))
+                        }
+                    }
+                }
                 take_relay(&self.root_relay);
-                match relay::Relay::start(relay::PORT, port) {
+                match relay::Relay::start_routed(relay::PORT, port, resolved) {
                     Ok(relay) => {
                         let line = format!(
                             "The relay is listening on 127.0.0.1:{} and forwards to \
@@ -793,6 +907,59 @@ impl control::Actions for DaemonActions {
                 "relay takes start or stop, not {}",
                 other.label()
             )),
+        }
+    }
+
+    fn relay_fail(&mut self, host: String) -> control::Response {
+        match lock_relay(&self.root_relay).as_ref() {
+            Some(relay) => {
+                relay.mark_failed(&host);
+                control::Response::done(
+                    "bypass",
+                    format!(
+                        "{host} is bypassed for 60 seconds: new connections go to the real 
+                         address, with TLS untouched."
+                    ),
+                )
+            }
+            None => control::Response::done(
+                "bypass",
+                "The relay is not running, so there is nothing to bypass.".to_string(),
+            ),
+        }
+    }
+
+    fn flush_dns(&mut self) -> control::Response {
+        #[cfg(target_os = "macos")]
+        {
+            let mut failures = Vec::new();
+            for (program, args) in [
+                ("/usr/bin/dscacheutil", ["-flushcache"].as_slice()),
+                ("/usr/bin/killall", ["-HUP", "mDNSResponder"].as_slice()),
+            ] {
+                match std::process::Command::new(program).args(args).output() {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => failures.push(format!(
+                        "{program} exited with {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )),
+                    Err(error) => failures.push(format!("{program}: {error}")),
+                }
+            }
+            if failures.is_empty() {
+                control::Response::done(
+                    "flushed",
+                    "The system DNS cache was flushed; new lookups see the current file."
+                        .to_string(),
+                )
+            } else {
+                control::Response::error(failures.join("; "))
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            control::Response::error("flushing the DNS cache is macOS only")
         }
     }
 }
@@ -836,8 +1003,23 @@ pub fn run_daemon() -> Result<(), String> {
         // with errno 13, which is what 0.5.115 did on a real Mac.
         control::own_socket(std::path::Path::new(SOCKET), allowed)
             .map_err(|e| format!("could not give {SOCKET} to uid {allowed}: {e}"))?;
+        // launchd stops the job with SIGTERM, and a person at a terminal uses Ctrl-C. Either
+        // way the block comes out and port 443 closes before the process exits: a helper that
+        // is stopping must not leave a redirect pointing at nothing.
+        // SAFETY: the handler only stores an atomic flag, which is async-signal-safe.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                request_daemon_stop as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                request_daemon_stop as *const () as libc::sighandler_t,
+            );
+        }
         let mut actions = DaemonActions::system();
-        control::serve(listener, allowed, &mut actions);
+        control::serve_until(listener, allowed, &mut actions, &DAEMON_STOP);
+        stand_down(&actions.file, &actions.root_relay);
         Ok(())
     }
 }
