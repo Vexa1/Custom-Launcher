@@ -25,6 +25,13 @@
 - Expect **one new keychain approval** after updating, because the root was regenerated (RSA-2048, metadata version 2). Settings → Assets must say *Trusted* only after you approve it.
 - **Add the CA to Roblox again:** Settings → Assets → **Asset proxy** card → **Trust CA in Roblox** section → press **Trust CA in Roblox…**, then **Add the CA to Roblox** in the panel that appears. Both buttons are greyed out while Roblox is running — quit Roblox first with CREBLOX → Close Roblox. This writes into `/Applications/Roblox.app` and re-signs it, so keep the pristine backup it makes.
 - The self-test line in Copy diagnostics should read `passed — HTTP 200 … over TLSv1_2, ALPN http/1.1`; if it says `failed`, the text names the exact stage that broke.
+- Reproduce the certificate check from Terminal, with CREBLOX open and the proxy on:
+
+  ```bash
+  curl -v --proxytunnel -x http://127.0.0.1:58444 --cacert ~/Library/Application\ Support/CREBLOX/asset-proxy/creblox-proxy-ca.pem https://assetdelivery.roblox.com/
+  ```
+
+  Expected after the fix: 'SSL certificate verify ok' and an HTTP status line. Before the fix it printed 'self-signed certificate (18)'. Run it with the proxy on and CREBLOX open.
 
 ### Notes
 
