@@ -16,6 +16,7 @@
 
 pub mod assetmap;
 pub mod ca;
+pub mod ca_report;
 pub mod capture;
 pub mod direct;
 pub mod dns;
@@ -1607,6 +1608,40 @@ impl Controller {
         match status.last_ca.as_ref() {
             Some(step) => out.push_str(&format!("Last CA step: {}\n", step.line())),
             None => out.push_str("Last CA step: none since CREBLOX was installed\n"),
+        }
+        // ---- Why Roblox's own stack can reject a chain curl accepts ---------------------
+        // Read-only: the certificate in each CA file beside the one this build signs leaves
+        // with, a strict PEM parse of both files, the bytes around our block, and Roblox's own
+        // TlsVerificationFail lines. Nothing here writes, repairs or decides anything.
+        let root = ca::root_der(&self.dir());
+        let root_bytes: Option<&[u8]> = root.as_ref().map(|der| der.as_ref());
+        match root_bytes {
+            Some(der) => out.push_str(&format!(
+                "CA root fingerprint: this build's CREBLOX root SHA-256 {}\n",
+                ca_report::fingerprint(der)
+            )),
+            None => out.push_str(
+                "CA root fingerprint: this build's CREBLOX root — missing (no certificate on disk)\n",
+            ),
+        }
+        match status.ca_bundle.app.as_deref() {
+            Some(app) => {
+                for file in &status.ca_bundle.files {
+                    for line in ca_report::ca_file_lines(
+                        &app.join(&file.path),
+                        crate::roblox_bundle::ca_file_label(&file.path),
+                        root_bytes,
+                    ) {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
+            }
+            None => out.push_str("CA PEM: Roblox not found, so its CA files were not read\n"),
+        }
+        for line in ca_report::log_lines(ca_report::logs_dir().as_deref()) {
+            out.push_str(&line);
+            out.push('\n');
         }
         if status.running {
             if status.passthrough {

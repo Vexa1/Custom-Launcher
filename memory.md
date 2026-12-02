@@ -870,3 +870,25 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     proxy), `helper_hosts` 9 (subset builder refuses unknown/empty), tlshello and dns unit tests.
     darwin check clean. The real /etc/hosts edit, live DNS, the 60 s bypass and Roblox's own
     traffic still need a Mac.
+
+20. **0.5.121 what Roblox's CA files actually hold.** Diagnostics-only release; Copy diagnostics
+    now explains a `TlsVerificationFail` + `self-signed certificate in certificate chain (19)`
+    that `curl` with the same `cacert.pem` accepts. New `src/netproxy/ca_report.rs`, registered
+    in `netproxy/mod.rs` so the vm suite compiles it: `fingerprint(der)` is a colon-separated
+    uppercase SHA-256 from `src/sha256.rs`; `block_certificate_der` decodes the first certificate
+    inside the marked CREBLOX block; `block_bytes` escapes and hex-dumps 24 bytes on each side of
+    that block. `check_pem` is the strict OpenSSL-shaped parse: CR bytes, `BEGIN`/`END` lines with
+    bytes around the marker, no newline after `END`, stray bytes outside a block (the two
+    CREBLOX marker comment lines are allowed), `=` kept in the body so length/padding are checked
+    by `base64_strict` (multiple of 4, at most two `=`, canonical trailing bits), then
+    `der_problem` compares the DER length header with the body. `ca_file_lines(path, label,
+    root)` emits `CA root fingerprint:` (match / DOES NOT match / no CREBLOX certificate),
+    `CA PEM:` and `CA block bytes:`. `newest_player_log` picks the most recently written
+    `is_player_log_name` file (crash-handler logs excluded), `scan_log` reads at most 16 MB and
+    counts `TlsVerificationFail` and `self-signed certificate in certificate chain` lines
+    case-insensitively and keeps up to four CAINFO / `cacert.pem` / `SSL_CERT_FILE` /
+    `CURL_CA_BUNDLE` lines; `log_lines` names the file and prints the counts. `logs_dir()` is
+    local to the module (macOS `~/Library/Logs/Roblox`, Windows `%LOCALAPPDATA%\Roblox\logs`) so
+    the vm build needs no extra stub. Wired into `Controller::diagnostics` after `Last CA step:`,
+    read-only. Tests: `vm-tests/tests/ca_report.rs` 12/12; netproxy 30/30; darwin check clean.
+    Roblox's real CA files, its player log and the pasted report still need a Mac.

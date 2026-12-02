@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.120
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.121
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -618,6 +618,7 @@ while tunnelled connections worked and the keychain said trusted).
 | **Removing it** | **Remove CA from Roblox** in the same card restores both files from the backup, verifies each SHA-256 against the manifest, re-signs, and reports how many files were restored. It also runs automatically when the proxy master switch is turned off. If restoration fails, the card says **the CA is still in the bundle** and the files are left for a retry rather than silently half-restored. **Restore backups** in Roblox bundle safety also turns the switch off, so the next check does not quietly re-add the CA. |
 | **Roblox updates** | `asset-proxy/roblox-ca.json` records the Roblox version that was edited. On launch and on the Assets card's periodic check, if the installed version differs and the feature is still on, the CA is re-applied to the new bundle and the card says so. If the feature is off, nothing is re-applied. |
 | **Launch CA bundle** | The bundle behind `CURL_CA_BUNDLE` and `SSL_CERT_FILE` is built from Roblox's own `Contents/Resources/ssl/cacert.pem` plus the CREBLOX root, not from the Mac's system list. Roblox 0.660 **does not honour** those variables: with both set it still reset intercepted connections at 0 bytes while tunnelled ones worked, which is why the keychain was not enough and why 0.5.109 stopped relying on them. They remain a harmless compatibility fallback for any component that does read libcurl's variables; the trust that makes interception work is the marked block in Roblox's own files. The diagnostics name the source, certificate count and whether the root is in the built bundle. |
+| **Why Roblox rejects the chain** | **Copy diagnostics** prints the SHA-256 of the root this build signs leaves with beside the certificate inside each CA file's CREBLOX block (`matches` / `DOES NOT match`), a strict PEM parse with line numbers, the exact bytes on each side of our block, and the CA-file path and failure counts from Roblox's own newest player log. Read-only; see §2.8r. |
 | **Verification** | Leaves are issued for 90 days (the root keeps 397), with a SAN for the requested host, the serverAuth EKU and a chain to the CREBLOX root. **Test connection** proves the listener completes a real TLS handshake with that certificate; the vm suite checks the same properties with rustls' WebPKI verifier, including a wrong-host rejection and expiry after the window. The vm suite also lays out a temporary `Roblox.app` with both CA files, runs the real add code, and asserts both files change, both backups hold the original bytes, the manifest lists both, and a deliberately unreadable file is reported by path while the other still changes. |
 | **Not verified here** | A real Mac is still needed for the administrator prompt, the actual `codesign` result, the `plutil` read against Roblox's shipping `Info.plist`, and whether Roblox accepts the edited bundle. See the release notes. |
 
@@ -964,6 +965,38 @@ x86_64-apple-darwin` is clean; the vm tests cover the ClientHello parser, the ro
 raw splicing in both directions, the DNS query and answer parser, protocol-3 routing, subset
 planting and the existing helper suites. The real `/etc/hosts` edit, the DNS answers on a live
 network, the 60-second bypass and the probe/quarantine on Roblox's own traffic still need a Mac.
+
+### 2.8r What Roblox's CA files actually hold (0.5.121)
+
+Roblox's own log recorded `TlsVerificationFail` with `self-signed certificate in certificate
+chain (19)` for `assetdelivery.roblox.com`, while `curl` with the same `cacert.pem` verified the
+chain. **Copy diagnostics** now answers that from the files themselves. It only reads: no file,
+certificate or setting changes.
+
+- **Fingerprints side by side.** Diagnostics print the SHA-256 (uppercase, colon-separated) of
+  the CREBLOX root this build signs leaves with, then the fingerprint of the certificate inside
+  the CREBLOX block of each of Roblox's two `cacert.pem` files, each with `matches` or `DOES NOT
+  match` and the file path.
+- **A strict PEM parse of each file**, the shape a strict OpenSSL reader wants: LF line endings,
+  a `BEGIN` line that is exactly the marker, a newline after `END`, nothing but whitespace
+  outside a certificate block, a base64 body whose length and padding decode, and a DER length
+  that matches its bytes. Every problem is listed with its line number; the two CREBLOX marker
+  comment lines are allowed.
+- **The bytes around our block**, escaped and in hex (up to 24 bytes each side), so a block
+  appended without a preceding newline, or followed by a stray carriage return, is visible.
+- **Roblox's own log.** The newest player log in `~/Library/Logs/Roblox` is named, with counts
+  of lines containing `TlsVerificationFail` and `self-signed certificate in certificate chain`,
+  and every line that names a CA file (`CAINFO`, `cacert.pem`, `SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`).
+
+**Settings location:** **Settings → Assets → Asset proxy → Copy diagnostics** (under **Hosts
+redirect helper**). The new lines are `CA root fingerprint:`, `CA PEM:`, `CA block bytes:`,
+`Roblox log:` and `Roblox CA path in log:`.
+
+**Not verified here:** no Mac. `cargo check --target x86_64-apple-darwin` is clean and the new
+`vm-tests/tests/ca_report.rs` (12 tests) covers clean, CRLF, missing final newline, stray bytes,
+truncated DER, matching and mismatching roots, the block bytes, the log counts and the CA-path
+lines; the real CA files and the real Roblox log were not read on a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 
