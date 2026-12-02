@@ -720,3 +720,29 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     and the uid check live in `src/helper/control.rs`, which `vm-tests/tests/helper_control.rs`
     drives directly. Real-Mac verification of launchd, the admin prompt and the root daemon is
     still required.
+
+13. **0.5.114 the `/etc/hosts` redirect and its recovery.** Settings → Assets → Asset proxy →
+    **Hosts redirect**: `Enable hosts redirect...`, `Remove redirect`, `Repair hosts file`, and a
+    `Redirect:` state line. Enable does five things in order and any unfinished step leaves the
+    file untouched: proxy listening → resolve the three asset hosts first (afterwards they answer
+    127.0.0.1, so a lazy lookup would dial ourselves; the pick prefers global IPv4, accepts global
+    IPv6, never loopback/link-local/unspecified, and the addresses are handed to the listener as
+    its next hop and never printed) → probe 127.0.0.1:443 (the relay is a later step, so enable
+    refuses in this build) → save `asset-proxy/hosts-backup/hosts` once, read back, never
+    overwrite, refuse a copy containing a block → helper plants, then the app reads the file back;
+    only that read counts as success. The block is `src/helper/hosts.rs` (BEGIN/END markers, the
+    three hosts, `plant` strips every old block first so duplicates collapse and a stale block is
+    replaced, `unplant` returns the file byte for byte, a marker without its pair is malformed and
+    every edit refuses). `src/helper/apply.rs` writes temp-file + rename + read-back and restores
+    the file's mode; the daemon's `DaemonActions` is the real backend with a watchdog that removes
+    the block after `HEARTBEAT_GAP` (12 s) without a `ping`. Recovery paths: Remove redirect,
+    feature off (inside `Action::Disable`), Roblox exit and relay-gone (keeper thread in
+    `src/netproxy/redirect.rs`, three quiet checks), CREBLOX quit (`Controller::shutdown` →
+    `redirect::remove_quiet`), crash (watchdog), next start (`redirect::sweep` from
+    `startup_recovery`; without the helper the state is `stale` and Repair is the way out).
+    Repair restores the saved copy via `helper::restore_hosts_copy` (one admin prompt, `cp` + mode
+    + re-read + byte comparison) or, without a copy, the helper's block removal, verified. States:
+    `active`/`removed`/`stale`/`damaged`; Copy diagnostics prints state, the hosts in the block and
+    the saved-copy path. Tests: `vm-tests/tests/helper_hosts.rs` (8) and `helper_apply.rs` (7) on
+    temp files, plus 5 resolver unit tests. **No real `/etc/hosts` edit has been made on a Mac by
+    this work — the user must give the go-ahead before one is attempted.**

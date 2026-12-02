@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.113
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.114
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -693,6 +693,70 @@ only the privileged part's plumbing, so it can be reviewed before it is allowed 
 | **State** | The card shows *not installed*, *running, helper <version>*, *installed, not answering — <reason>* or *unavailable — <reason>*. Copy diagnostics prints `Helper:` and `Helper version:`; the state is read on the status worker, never on the UI thread. |
 | **Cost when off** | Two `exists()` checks per status refresh. The socket is only contacted when both install paths exist. Nothing runs, nothing is scheduled, no launchd job exists until the user installs it. |
 | **Not verified here** | No Mac in this VM: the launchd install, the admin prompt and the daemon as root are **not** proven by the build. The protocol, the socket mode and the uid check are covered by `vm-tests/tests/helper_control.rs` — the same `handle` the daemon calls, on a real socket pair. |
+
+### 2.8k The `/etc/hosts` redirect and its recovery (0.5.114)
+
+The proxy only sees traffic that is actually sent to it. A hosts-file redirect is the routing
+path that sends Roblox's asset hosts here without touching the game or a system proxy setting,
+and this release adds it together with every way back out. It is the one feature that can break
+Roblox networking, so recovery was written and tested first.
+
+Everything lives in Settings → Assets → Asset proxy, in the **Hosts redirect** section under
+**Hosts redirect helper**: **Enable hosts redirect...**, **Remove redirect**, **Repair hosts file**,
+and a **Redirect:** state line.
+
+**Order of operations, and why.** Enabling does five things in this order, and any step that
+cannot finish leaves the file untouched:
+
+1. **The proxy must be listening.** The block points at this Mac; there has to be something here
+   to answer. Refused with a sentence, nothing written.
+2. **The real addresses are resolved first** (`assetdelivery.roblox.com`, `fts.rbxcdn.com`,
+   `contentdelivery.roblox.com`). After the block exists those names answer `127.0.0.1`, so a lazy
+   lookup would dial the proxy itself forever. The pick prefers a global IPv4, accepts a global
+   IPv6, and never takes a loopback, link-local or unspecified address — WARP and VPN clients
+   differ in what they return. The addresses are handed to the running listener as its next hop
+   and are **never** printed in a diagnostic, a log line or the card.
+3. **The relay must be answering on 127.0.0.1:443.** If nothing listens there, a redirect turns
+   every asset request into a failure, so the redirect refuses to start. In this build the relay
+   does not exist yet, which means **Enable hosts redirect always refuses** — by design — until
+   the relay step lands.
+4. **A copy of `/etc/hosts` is saved** to `asset-proxy/hosts-backup/hosts` in CREBLOX's data
+   folder, once, before the first edit, and read back to prove the bytes match. It is never
+   overwritten, and a copy that contains a block is refused.
+5. **The block is planted by the helper**, then the app reads the file itself. Success means the
+   file reads back with the block pointing at `127.0.0.1` for exactly those three hosts; the
+   helper saying so is not enough.
+
+The block is one marked pair of comment lines around three `127.0.0.1 <host>` lines. Planting
+removes every earlier block first, so a stale one is replaced and duplicates collapse to one.
+No other line is ever rewritten; the write is a temp file in the same folder, flushed and renamed
+over the original, so a crash mid-write leaves the old file intact.
+
+**Every way back out:**
+
+| Trigger | What happens |
+|---|---|
+| **Remove redirect** | The helper removes the block and the app re-reads the file to confirm it is gone. |
+| **Feature off** (turning the master switch off) | The redirect is removed before the listener stops. |
+| **Roblox exits** | The app's keeper notices Roblox gone for three checks (about six seconds) and removes the block. |
+| **CREBLOX quits** | Removal runs on the quit path, before the listener closes. |
+| **CREBLOX crashes** | The helper's watchdog removes the block after twelve seconds without the app's heartbeat. |
+| **Next start** | A block that points at a port nothing answers is removed at startup, with a line in the card. If the helper is not running, the state says `stale` and Repair is the way out. |
+| **Relay or listener stops answering** | The keeper removes the redirect immediately. |
+
+**Repair hosts file** restores the saved copy over `/etc/hosts` after one administrator prompt and
+compares the file with the copy byte for byte; a restore that did not take is an error, never a
+success message. With no saved copy it asks the helper to remove the block and verifies it is gone.
+
+**States shown:** `active — 3 hosts point at this Mac`, `removed — the file has no CREBLOX block`,
+`stale — the relay on 127.0.0.1:443 is not answering`, `damaged — <reason>`. Copy diagnostics prints
+the state, the hosts inside the block, and the path of the saved copy.
+
+**Not verified here:** no Mac in this VM. The file rules and recovery paths are covered by
+`vm-tests/tests/helper_hosts.rs` and `helper_apply.rs` against temp files (byte-for-byte
+preservation, duplicate folding, half-written block refusal, crash recovery against the saved
+copy, atomic write, stale detection), but the launchd daemon, the administrator prompt, the
+watchdog timing and a real `/etc/hosts` edit still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 
