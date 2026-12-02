@@ -9,6 +9,7 @@
 //! Costs nothing when it is not installed: [`status`] checks two paths and, only if both exist,
 //! asks the socket one short question.
 
+pub mod apply;
 pub mod control;
 pub mod hosts;
 
@@ -271,6 +272,134 @@ fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// How long the app may stay silent while a block is planted before the watchdog removes it.
+const HEARTBEAT_GAP: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The daemon's backend: it edits the system hosts file, and it takes the block back out when the
+/// app stops answering, so a crashed or killed CREBLOX cannot leave a redirect behind.
+pub struct DaemonActions {
+    file: apply::HostsFile,
+    /// Seconds since the daemon started, written by every `ping`.
+    last_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    started: std::time::Instant,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DaemonActions {
+    pub fn system() -> Self {
+        Self::at(apply::HostsFile::system())
+    }
+
+    pub fn at(file: apply::HostsFile) -> Self {
+        Self {
+            file,
+            last_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            started: std::time::Instant::now(),
+            watchdog: None,
+        }
+    }
+
+    fn touch(&self) {
+        self.last_seen.store(
+            self.started.elapsed().as_secs(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Starts the watchdog once a block exists. If it already ran and finished, it is re-armed.
+    fn arm(&mut self) {
+        if self.watchdog.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let file = self.file.clone();
+        let last_seen = std::sync::Arc::clone(&self.last_seen);
+        let started = self.started;
+        self.watchdog = std::thread::Builder::new()
+            .name("creblox-helper-watchdog".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let now = started.elapsed().as_secs();
+                let seen = last_seen.load(std::sync::atomic::Ordering::Relaxed);
+                if now.saturating_sub(seen) > HEARTBEAT_GAP.as_secs() {
+                    // The app stopped talking: a quit, a crash or a kill. Best effort every tick;
+                    // a failed write is retried rather than reported, because nobody is left to
+                    // read the answer.
+                    let _ = file.unplant();
+                }
+                if matches!(file.state(), Ok(hosts::Planted::Absent)) {
+                    return;
+                }
+            })
+            .ok();
+    }
+}
+
+impl control::Actions for DaemonActions {
+    fn ping(&mut self) -> control::Response {
+        self.touch();
+        control::Response::pong()
+    }
+
+    fn status(&mut self) -> control::Response {
+        match self.file.state() {
+            Ok(hosts::Planted::Present { hosts, duplicates }) => control::Response::status(
+                format!(
+                    "hosts redirect is in place for {} hosts{}; relay is not implemented in this build",
+                    hosts.len(),
+                    if duplicates > 0 {
+                        format!(" ({duplicates} duplicate block(s) present)")
+                    } else {
+                        String::new()
+                    }
+                ),
+            ),
+            Ok(hosts::Planted::Absent) => control::Response::status(
+                "no hosts redirect is in place; the file is untouched".to_string(),
+            ),
+            Ok(hosts::Planted::Malformed { reason }) => {
+                control::Response::error(format!("the marked block is damaged: {reason}"))
+            }
+            Err(error) => control::Response::error(error),
+        }
+    }
+
+    fn hosts(&mut self, action: control::Side) -> control::Response {
+        match action {
+            control::Side::Add => match self.file.plant() {
+                Ok(_) => {
+                    self.touch();
+                    self.arm();
+                    control::Response::done(
+                        "planted",
+                        format!(
+                            "The block points {} hosts at this Mac. Every other line is unchanged; 
+                             it is removed when CREBLOX stops answering.",
+                            hosts::HOSTS.len()
+                        ),
+                    )
+                }
+                Err(error) => control::Response::error(error),
+            },
+            control::Side::Remove => match self.file.unplant() {
+                Ok(true) => control::Response::done(
+                    "removed",
+                    "The block is gone and the file reads back without it.".to_string(),
+                ),
+                Ok(false) => control::Response::done(
+                    "removed",
+                    "There was no block; the file is unchanged.".to_string(),
+                ),
+                Err(error) => control::Response::error(error),
+            },
+            other => control::Response::error(format!("hosts takes add or remove, not {}", other.label())),
+        }
+    }
+
+    fn relay(&mut self, action: control::Side) -> control::Response {
+        control::Response::stubbed(&format!("relay {}", action.label()))
+    }
+}
+
 /// `creblox --helper-daemon`: the launchd side. Root only, one uid allowed, no GUI, no log.
 pub fn run_daemon() -> Result<(), String> {
     #[cfg(not(unix))]
@@ -296,7 +425,7 @@ pub fn run_daemon() -> Result<(), String> {
         }
         let listener = control::listen(std::path::Path::new(SOCKET))
             .map_err(|e| format!("could not open {SOCKET}: {e}"))?;
-        let mut actions = control::StubActions::default();
+        let mut actions = DaemonActions::system();
         control::serve(listener, allowed, &mut actions);
         Ok(())
     }

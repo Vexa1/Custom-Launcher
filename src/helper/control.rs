@@ -5,9 +5,9 @@
 //! produced for the uid recorded at install time and for nobody else. There is no TCP listener
 //! anywhere in this module, so the helper is not reachable from another machine.
 //!
-//! This build accepts `ping`, `status`, `hosts add/remove` and `relay start/stop`. The last two
-//! are **stubbed**: they are answered with `stubbed` and change nothing, because editing
-//! `/etc/hosts` and binding port 443 are a later step.
+//! This build accepts `ping`, `status`, `hosts add/remove` and `relay start/stop`. `hosts` writes
+//! the marked redirect block through [`crate::helper::apply`], or removes it. `relay` is still
+//! **stubbed**: binding port 443 is a later step, and nothing here listens on a network address.
 
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,11 @@ impl Response {
         )
     }
 
+    /// A command that ran. `result` is the short machine word (`planted`, `removed`, …).
+    pub fn done(result: &str, detail: impl Into<String>) -> Self {
+        Self::new(true, result, detail)
+    }
+
     pub fn error(detail: impl Into<String>) -> Self {
         Self::new(false, "error", detail)
     }
@@ -105,6 +110,10 @@ pub trait Actions {
     fn status(&mut self) -> Response;
     fn hosts(&mut self, action: Side) -> Response;
     fn relay(&mut self, action: Side) -> Response;
+    /// Liveness, and the daemon's heartbeat: a planted block is removed when these stop.
+    fn ping(&mut self) -> Response {
+        Response::pong()
+    }
 }
 
 /// The daemon as it ships in this build: it answers, and refuses to change the system.
@@ -136,7 +145,7 @@ impl Actions for StubActions {
 /// Turns one request into one answer.
 pub fn dispatch<A: Actions + ?Sized>(request: Request, actions: &mut A) -> Response {
     match request {
-        Request::Ping => Response::pong(),
+        Request::Ping => actions.ping(),
         Request::Status => actions.status(),
         Request::Hosts { action } => {
             if !matches!(action, Side::Add | Side::Remove) {
