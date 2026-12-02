@@ -20,7 +20,7 @@ This is the path Fleasion uses, and CREBLOX now uses the same shape:
 ### Self-test and one log line per connection
 
 - **Settings → Assets → Asset proxy → Copy diagnostics** now prints a `Hosts redirect self-test:` line, built on a worker thread so the window never freezes while a socket timeout runs out (the button reads busy until the text is on the clipboard). When the mode is Hosts redirect and the relay answers, CREBLOX opens a rustls client to `127.0.0.1:443` with SNI `assetdelivery.roblox.com`, trusts this machine's CREBLOX root, sends a real `GET /`, and prints either `passed — TLSv1_2, ALPN http/1.1, HTTP <status>, <n> bytes` or `failed — <exact error>` (handshake, write, read or timeout). When the mode is not active it prints `not run — the hosts redirect is not active`, and if the root certificate is missing it says so.
-- **`~/Library/Application Support/CREBLOX/log.txt`** gets one line per connection in this mode: `hosts redirect: SNI <host>, handshake <ok|failed: …>, requests <n>, <n> bytes in, <n> bytes out`. Rejected names are logged as `hosts redirect: refused SNI "…" — the block never points at that name`, without a certificate.
+- **`~/Library/Application Support/CREBLOX/log.txt`** gets one line per connection in this mode: `hosts redirect: SNI <host> · handshake <ok|failed: …> · <n> request(s) · <n> bytes in / <n> bytes out`. Rejected names are logged as `hosts redirect: refused SNI "…" — the block never points at that name`, without a certificate.
 - The same records appear in the Settings connection list, so the ✅/✗ and byte counts in the card match the log.
 
 ### Needs testing on a real Mac
