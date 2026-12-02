@@ -146,6 +146,38 @@ fn a_peer_that_is_not_the_installed_user_is_refused() {
 }
 
 #[test]
+fn an_old_protocol_is_outdated_not_running() {
+    use creblox_vm_tests::helper::{self, State};
+
+    let answer = |protocol: u32| helper::control::Response {
+        ok: true,
+        result: "pong".to_string(),
+        detail: "The helper is running.".to_string(),
+        version: "0.5.115".to_string(),
+        protocol,
+    };
+
+    match State::from_ping(Ok(answer(control::PROTOCOL_VERSION - 1))) {
+        State::Outdated { version, protocol } => {
+            assert_eq!(version, "0.5.115");
+            assert_eq!(protocol, control::PROTOCOL_VERSION - 1);
+        }
+        other => panic!("an old protocol must be outdated, not {other:?}"),
+    }
+    assert!(matches!(
+        State::from_ping(Ok(answer(control::PROTOCOL_VERSION))),
+        State::Running { .. }
+    ));
+    assert!(matches!(
+        State::from_ping(Err("no socket".to_string())),
+        State::Stopped { .. }
+    ));
+    // The label the Settings card shows has to name the fix, not just the problem.
+    let label = State::from_ping(Ok(answer(control::PROTOCOL_VERSION - 1))).label();
+    assert!(label.contains("reinstall"), "{label}");
+}
+
+#[test]
 fn the_socket_is_owner_only_and_answers_over_the_filesystem() {
     let path = std::env::temp_dir().join(format!(
         "creblox-helper-{}-{}.sock",

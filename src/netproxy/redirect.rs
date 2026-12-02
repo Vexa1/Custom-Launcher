@@ -162,8 +162,22 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    match helper::status() {
-        helper::State::Running { .. } => {}
+    // An app update replaces this binary but not the root copy in /Library, so an old helper
+    // answers with a protocol this build refuses and every command to it fails. Replace it
+    // with this build's helper (the same one administrator prompt) instead of refusing the
+    // redirect: nothing else can fix a protocol mismatch.
+    let upgraded = match helper::status() {
+        helper::State::Running { .. } => None,
+        helper::State::Outdated { version, protocol } => Some(
+            helper::upgrade_if_outdated()
+                .map_err(|error| {
+                    format!(
+                        "The installed helper is version {version} (protocol {protocol}), and this \
+                         build could not replace it: {error} Nothing was changed."
+                    )
+                })?
+                .unwrap_or_default(),
+        ),
         other => {
             return Err(format!(
                 "The helper is {}. Install it under Hosts redirect helper first; nothing was \
@@ -171,7 +185,7 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
                 other.label()
             ))
         }
-    }
+    };
     let current = file().read()?;
     if let hosts::Planted::Malformed { reason } = hosts::inspect(&current) {
         return Err(format!(
@@ -221,7 +235,10 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
         }
     };
     ARMED.store(true, Ordering::Relaxed);
-    Ok(planted)
+    Ok(match upgraded {
+        Some(note) if !note.is_empty() => format!("{note} {planted}"),
+        _ => planted,
+    })
 }
 
 /// Hands the listener the captured addresses and plants the block, then reads the file back.

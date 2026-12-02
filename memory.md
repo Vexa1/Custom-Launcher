@@ -768,3 +768,21 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     address, stop closes the port, refusing a target on its own port), 5 assetmap unit tests,
     2 routing-mode tests. Real 443 binding, the helper's root relay and a real launch still need
     a Mac. Replace/strip rules come next.
+
+15. **0.5.116 the crash path and old helpers.** The helper watchdog (`DaemonActions::arm`) now
+    calls `helper::stand_down(&file, &relay_slot)` when the app has been silent for
+    `HEARTBEAT_GAP`: it unplants the block **and** takes the relay out of
+    `Arc<Mutex<Option<Relay>>>`, so a crashed CREBLOX closes `127.0.0.1:443` as well. `relay
+    start/stop` use the same `take_relay` slot, so the two paths cannot leak a listener, and the
+    watchdog keeps ticking until the file reads back absent. `helper::status` is
+    `State::from_ping`; a `ping` answered with another `PROTOCOL_VERSION` becomes
+    `State::Outdated { version, protocol }` (label ends "reinstall it") instead of Stopped, while
+    `ask` still refuses every command from a mismatched helper. `helper::upgrade_if_outdated()`
+    runs the normal `install()` and verifies the new answer; `redirect::enable` calls it and
+    prefixes its note, so an app update replaces the root helper instead of the redirect
+    refusing. The Settings card says "Reinstall helper..." and allows Enable while outdated; the
+    quit path never installs anything. Tests: `vm-tests/tests/helper_watchdog.rs` (stand-down
+    removes the block and stops a port-0 relay, idempotent) and the `from_ping` case in
+    `helper_control.rs` (6 tests there). Watching the real 12-second watchdog, the launchd reload
+    after a reinstall and the administrator prompt still need a Mac. Replace/strip rules come
+    next.

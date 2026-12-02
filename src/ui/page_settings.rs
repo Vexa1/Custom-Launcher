@@ -3029,6 +3029,10 @@ impl Creblox {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Hosts redirect helper").size(13.0).strong());
                 let helper = status.as_ref().map(|status| status.helper.clone());
+                let helper_outdated = matches!(
+                    helper.as_ref(),
+                    Some(crate::helper::State::Outdated { .. })
+                );
                 small_text(
                     ui,
                     match helper.as_ref() {
@@ -3040,8 +3044,8 @@ impl Creblox {
                     ui,
                     "A root launchd service, installed only after macOS asks for an administrator \
                      password. It listens on /var/run/com.creblox.helper.sock, answers only your \
-                     user account, and can only ping, report status, and — stubbed in this build — \
-                     change /etc/hosts or relay port 443."
+                     user account, and can only ping, report status, change /etc/hosts and relay \
+                     port 443."
                         .to_string(),
                 );
                 ui.horizontal_wrapped(|ui| {
@@ -3049,7 +3053,11 @@ impl Creblox {
                         && ui
                             .add_enabled(
                                 !self.assets.proxy_busy,
-                                egui::Button::new("Install helper..."),
+                                egui::Button::new(if helper_outdated {
+                                    "Reinstall helper..."
+                                } else {
+                                    "Install helper..."
+                                }),
                             )
                             .clicked()
                     {
@@ -3120,9 +3128,14 @@ impl Creblox {
                      touched, and the startup, auth and login hosts are never redirected."
                         .to_string(),
                 );
+                // An outdated helper can still be used here: enabling asks to reinstall it
+                // first, which is the one way out of a protocol mismatch.
                 let helper_running = matches!(
                     status.as_ref().map(|status| &status.helper),
-                    Some(crate::helper::State::Running { .. })
+                    Some(
+                        crate::helper::State::Running { .. }
+                            | crate::helper::State::Outdated { .. }
+                    )
                 );
                 ui.horizontal_wrapped(|ui| {
                     if !self.assets.proxy_confirm_redirect
@@ -3164,6 +3177,13 @@ impl Creblox {
                     small_text(
                         ui,
                         "The redirect needs the helper running; install it above first."
+                            .to_string(),
+                    );
+                } else if helper_outdated {
+                    small_text(
+                        ui,
+                        "That helper is from an older build. Enabling reinstalls it first; \
+                         Reinstall helper above does the same."
                             .to_string(),
                     );
                 }

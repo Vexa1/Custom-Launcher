@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.115
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.116
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -798,6 +798,28 @@ refusal paths are covered by `vm-tests/tests/helper_relay.rs`; the batch-answer 
 unit tests (numeric and quoted ids, wrapped answers, junk, bounded list, no queries kept); the
 routing mode by two unit tests. Binding 443 as root, the real 443 handoff, and whether a real
 Roblox launch reaches gamejoin and the asset hosts still need a Mac.
+
+### 2.8m The crash path and old helpers (0.5.116)
+
+**The watchdog closes 443.** While a block is planted the app pings the helper every two seconds;
+twelve silent seconds mean a quit, a crash or a `kill -9`. The helper then takes the block out
+and, from this release, also stops the relay, so a dead CREBLOX leaves nothing answering on
+`127.0.0.1:443`. The relay sits in a mutex shared with the watchdog: `relay stop` and the crash
+path close the same listener through `helper::stand_down` (`vm-tests/tests/helper_watchdog.rs`),
+and the watchdog keeps ticking until the file reads back without the block.
+
+**An updated app replaces an old helper.** Updating the app does not update the root copy in
+`/Library/PrivilegedHelperTools`, so the old helper keeps answering — in protocol 1, which every
+command is refused for. `helper::status` now reports that as `outdated — helper <version> speaks
+protocol <n> … reinstall it` instead of "not answering", and **Enable hosts redirect** replaces
+the binary with the same one-prompt install, verifies the new helper answers on protocol 2, and
+only then plants the block. Settings → Assets offers **Reinstall helper...** and lets Enable run
+while outdated. The quit path never installs anything: no administrator prompt with nothing left
+to do behind it.
+
+**Not verified here:** no Mac in this VM. The stand-down is covered on a temp hosts file and a
+port-0 relay, and the protocol state by a unit test; the watchdog's real timing, the launchd
+reload after a reinstall and the administrator prompt still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 

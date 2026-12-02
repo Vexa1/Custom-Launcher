@@ -6,13 +6,17 @@
 //! anywhere in this module, so the helper is not reachable from another machine.
 //!
 //! This build accepts `ping`, `status`, `hosts add/remove` and `relay start/stop`. `hosts` writes
-//! the marked redirect block through [`crate::helper::apply`], or removes it. `relay` is still
-//! **stubbed**: binding port 443 is a later step, and nothing here listens on a network address.
+//! the marked redirect block through [`crate::helper::apply`], or removes it; `relay` binds
+//! 127.0.0.1:443 and forwards to the proxy. Nothing in this module listens on a network address.
+//!
+//! [`PROTOCOL_VERSION`] is checked by the app, not here: a helper from an older build still
+//! answers, and the app recognises the mismatch and replaces the binary instead of refusing the
+//! redirect.
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped when the request or response shape changes; the app refuses a helper that answers
-/// with a different number.
+/// Bumped when the request or response shape changes. The app refuses every command from a
+/// helper that answers with a different number, reports it as outdated, and reinstalls it.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What the app may ask for. Only these four shapes parse; anything else is answered with
@@ -111,9 +115,9 @@ impl Response {
     }
 }
 
-/// What the daemon can actually do. The shipping implementation is [`StubActions`]; the relay
-/// step supplies a real one. A test can supply its own, which is how the routing is checked
-/// without a privileged process.
+/// What the daemon can actually do. The shipping implementation is `DaemonActions` in
+/// [`crate::helper`]; [`StubActions`] changes nothing and exists for the protocol tests. A test
+/// can supply its own, which is how the routing is checked without a privileged process.
 pub trait Actions {
     fn status(&mut self) -> Response;
     fn hosts(&mut self, action: Side) -> Response;

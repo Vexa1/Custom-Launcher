@@ -1,13 +1,18 @@
 //! The privileged hosts-redirect helper: install, remove, state, and the daemon entry point.
 //!
 //! The helper exists because pointing Roblox's asset hosts at this Mac needs root: `/etc/hosts`
-//! and, later, a listener on port 443. This build installs a launchd daemon that **only answers
-//! the control protocol** — `ping`, `status`, and stubbed `hosts`/`relay` commands. It does not
-//! edit `/etc/hosts`, does not bind 443, and is not running at all until the user approves the
-//! administrator prompt in Settings → Assets → Asset proxy.
+//! and a listener on port 443. It installs a launchd daemon that answers the control protocol
+//! (`ping`, `status`, `hosts add/remove`, `relay start/stop`), writes only the marked hosts block,
+//! and forwards 443 to the proxy without decrypting anything. It is not running at all until the
+//! user approves the administrator prompt in Settings → Assets → Asset proxy.
 //!
 //! Costs nothing when it is not installed: [`status`] checks two paths and, only if both exist,
-//! asks the socket one short question.
+//! asks the socket one short question. A helper left behind by an older build answers in another
+//! protocol and is reported as [`State::Outdated`]; [`upgrade_if_outdated`] puts this build's
+//! binary over it.
+//!
+//! When the app goes silent while a block is planted, the watchdog takes the block out **and**
+//! closes 443, so a crashed CREBLOX leaves neither a redirect nor a listener behind.
 
 pub mod apply;
 pub mod control;
@@ -30,6 +35,12 @@ pub enum State {
     Running {
         version: String,
     },
+    /// Installed and answering, but in a protocol this build does not speak: the root copy is
+    /// from an older CREBLOX. Every command to it is refused until it is replaced.
+    Outdated {
+        version: String,
+        protocol: u32,
+    },
     /// Installed, but the daemon did not answer: not loaded, crashed, or the socket is stale.
     Stopped {
         reason: String,
@@ -45,6 +56,11 @@ impl State {
         match self {
             State::NotInstalled => "not installed".to_string(),
             State::Running { version } => format!("running, helper {version}"),
+            State::Outdated { version, protocol } => format!(
+                "outdated — helper {version} speaks protocol {protocol} and this build needs {}; \
+                 reinstall it",
+                control::PROTOCOL_VERSION
+            ),
             State::Stopped { reason } => format!("installed, not answering — {reason}"),
             State::Unavailable { reason } => format!("unavailable — {reason}"),
         }
@@ -54,6 +70,25 @@ impl State {
         match self {
             State::Running { version } => Some(version.as_str()),
             _ => None,
+        }
+    }
+
+    /// What one `ping` answer means. A helper that answers in another protocol is `Outdated`,
+    /// never `Running`: none of its commands may be trusted, but it is the same install and the
+    /// same fix (put this build's binary over it).
+    pub fn from_ping(answer: Result<control::Response, String>) -> State {
+        match answer {
+            Ok(response) if response.protocol != control::PROTOCOL_VERSION => State::Outdated {
+                version: response.version,
+                protocol: response.protocol,
+            },
+            Ok(response) if response.ok => State::Running {
+                version: response.version,
+            },
+            Ok(response) => State::Stopped {
+                reason: response.detail,
+            },
+            Err(reason) => State::Stopped { reason },
         }
     }
 }
@@ -83,21 +118,28 @@ pub fn status() -> State {
                 ),
             };
         }
-        match ask(control::Request::Ping) {
-            Ok(response) if response.ok => State::Running {
-                version: response.version,
-            },
-            Ok(response) => State::Stopped {
-                reason: response.detail,
-            },
-            Err(reason) => State::Stopped { reason },
-        }
+        State::from_ping(ask_unchecked(control::Request::Ping))
     }
 }
 
 /// One request over the socket, answered or not.
 #[cfg(unix)]
 pub fn ask(request: control::Request) -> Result<control::Response, String> {
+    let response = ask_unchecked(request)?;
+    if response.protocol != control::PROTOCOL_VERSION {
+        return Err(format!(
+            "the helper speaks protocol {} and this build expects {}; reinstall the helper",
+            response.protocol,
+            control::PROTOCOL_VERSION
+        ));
+    }
+    Ok(response)
+}
+
+/// The socket exchange without the protocol check, so `status` can recognise an old helper
+/// instead of calling it a stranger. Never use this to decide whether a command is safe.
+#[cfg(unix)]
+fn ask_unchecked(request: control::Request) -> Result<control::Response, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::time::Duration;
 
@@ -115,16 +157,8 @@ pub fn ask(request: control::Request) -> Result<control::Response, String> {
     BufReader::new(stream)
         .read_line(&mut line)
         .map_err(|e| format!("the helper did not answer: {e}"))?;
-    let response: control::Response = serde_json::from_str(line.trim())
-        .map_err(|_| "the helper answered something that is not a CREBLOX answer".to_string())?;
-    if response.protocol != control::PROTOCOL_VERSION {
-        return Err(format!(
-            "the helper speaks protocol {} and this build expects {}",
-            response.protocol,
-            control::PROTOCOL_VERSION
-        ));
-    }
-    Ok(response)
+    serde_json::from_str(line.trim())
+        .map_err(|_| "the helper answered something that is not a CREBLOX answer".to_string())
 }
 
 #[cfg(not(unix))]
@@ -154,6 +188,39 @@ pub fn install() -> Result<String, String> {
             other => Err(format!(
                 "The helper files were installed, but it did not answer: {}. Try Remove helper \
                  and Install helper again.",
+                other.label()
+            )),
+        }
+    }
+}
+
+/// Replaces an installed helper that speaks another protocol with this build's own.
+///
+/// Updating the app replaces its binary, but not the root copy in `/Library`; the old helper
+/// then answers every command with a protocol this build refuses. The only fix is the binary,
+/// so this runs the same one-prompt install rather than leaving the redirect refusing.
+///
+/// Only a user action calls this — never the quit path, where an administrator prompt would
+/// appear with nothing left to do about it.
+pub fn upgrade_if_outdated() -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("the helper is macOS only".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let State::Outdated { version, protocol } = status() else {
+            return Ok(None);
+        };
+        let note = install()?;
+        match status() {
+            State::Running { version: now } => Ok(Some(format!(
+                "The installed helper was version {version} (protocol {protocol}); it was \
+                 replaced with this build's helper ({now}). {note}"
+            ))),
+            other => Err(format!(
+                "The old helper ({version}) was replaced, but the new one is {}. Try Remove \
+                 helper and Install helper again.",
                 other.label()
             )),
         }
@@ -363,8 +430,39 @@ pub struct DaemonActions {
     last_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     started: std::time::Instant,
     watchdog: Option<std::thread::JoinHandle<()>>,
-    /// The root relay, while it is up. Dropping it closes port 443.
-    root_relay: Option<relay::Relay>,
+    /// The root relay, while it is up. Shared with the watchdog, so the crash path closes port
+    /// 443 too: a listener the app asked for must not outlive the app.
+    root_relay: std::sync::Arc<std::sync::Mutex<Option<relay::Relay>>>,
+}
+
+/// The relay slot, whether or not a panic left the mutex poisoned. A panic elsewhere in this
+/// daemon must not take port 443's control away.
+fn lock_relay(
+    shared: &std::sync::Mutex<Option<relay::Relay>>,
+) -> std::sync::MutexGuard<'_, Option<relay::Relay>> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Takes the relay out of its slot, closing port 443 if it was up. `true` if one was running,
+/// so a `stop` can say whether it did anything.
+pub fn take_relay(shared: &std::sync::Mutex<Option<relay::Relay>>) -> bool {
+    let taken = lock_relay(shared).take();
+    let had = taken.is_some();
+    drop(taken);
+    had
+}
+
+/// The crash path: the app has stopped answering, so the block comes out and the root listener
+/// that answered it is closed. Splitting this from the watchdog thread is what lets a test drive
+/// both steps without waiting out [`HEARTBEAT_GAP`].
+///
+/// Best effort, and idempotent: it runs on every watchdog tick until the block reads back
+/// absent, and a second call with nothing planted simply closes nothing.
+pub fn stand_down(file: &apply::HostsFile, shared: &std::sync::Mutex<Option<relay::Relay>>) {
+    let _ = file.unplant();
+    take_relay(shared);
 }
 
 impl DaemonActions {
@@ -378,7 +476,19 @@ impl DaemonActions {
             last_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: std::time::Instant::now(),
             watchdog: None,
-            root_relay: None,
+            root_relay: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// What the relay is doing, for the `status` answer.
+    fn relay_line(&self) -> String {
+        match lock_relay(&self.root_relay).as_ref() {
+            Some(relay) => format!(
+                "listening on 127.0.0.1:{} and forwarding to 127.0.0.1:{}",
+                relay.port(),
+                relay.target()
+            ),
+            None => "not running, so the block points at nothing".to_string(),
         }
     }
 
@@ -396,6 +506,7 @@ impl DaemonActions {
         }
         let file = self.file.clone();
         let last_seen = std::sync::Arc::clone(&self.last_seen);
+        let relay = std::sync::Arc::clone(&self.root_relay);
         let started = self.started;
         self.watchdog = std::thread::Builder::new()
             .name("creblox-helper-watchdog".to_string())
@@ -406,8 +517,8 @@ impl DaemonActions {
                 if now.saturating_sub(seen) > HEARTBEAT_GAP.as_secs() {
                     // The app stopped talking: a quit, a crash or a kill. Best effort every tick;
                     // a failed write is retried rather than reported, because nobody is left to
-                    // read the answer.
-                    let _ = file.unplant();
+                    // read the answer. The listener goes with the block.
+                    stand_down(&file, &relay);
                 }
                 if matches!(file.state(), Ok(hosts::Planted::Absent)) {
                     return;
@@ -434,14 +545,7 @@ impl control::Actions for DaemonActions {
                     } else {
                         String::new()
                     },
-                    match self.root_relay.as_ref() {
-                        Some(relay) => format!(
-                            "listening on 127.0.0.1:{} and forwarding to 127.0.0.1:{}",
-                            relay.port(),
-                            relay.target()
-                        ),
-                        None => "not running, so the block points at nothing".to_string(),
-                    },
+                    self.relay_line(),
                 ),
             ),
             Ok(hosts::Planted::Absent) => control::Response::status(
@@ -492,9 +596,7 @@ impl control::Actions for DaemonActions {
                 let Some(port) = port else {
                     return control::Response::error("relay start needs the proxy port");
                 };
-                if let Some(mut old) = self.root_relay.take() {
-                    old.stop();
-                }
+                take_relay(&self.root_relay);
                 match relay::Relay::start(relay::PORT, port) {
                     Ok(relay) => {
                         let line = format!(
@@ -503,25 +605,22 @@ impl control::Actions for DaemonActions {
                              here.",
                             relay.port()
                         );
-                        self.root_relay = Some(relay);
+                        *lock_relay(&self.root_relay) = Some(relay);
                         control::Response::done("relay", line)
                     }
                     Err(error) => control::Response::error(error),
                 }
             }
-            control::Side::Stop => match self.root_relay.take() {
-                Some(mut relay) => {
-                    relay.stop();
+            control::Side::Stop => {
+                if take_relay(&self.root_relay) {
                     control::Response::done(
                         "relay",
                         "The relay is stopped and port 443 is closed.".to_string(),
                     )
+                } else {
+                    control::Response::done("relay", "The relay was not running.".to_string())
                 }
-                None => control::Response::done(
-                    "relay",
-                    "The relay was not running.".to_string(),
-                ),
-            },
+            }
             other => control::Response::error(format!(
                 "relay takes start or stop, not {}",
                 other.label()
