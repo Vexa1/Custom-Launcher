@@ -370,6 +370,149 @@ fn upstream_leaf(dir: &Path, host: &str) -> (CertificateDer<'static>, PrivateKey
     (leaf.chain[0].clone(), key, authority.cert_der())
 }
 
+/// One DER element: its tag, its value, and the bytes after it.
+fn der_item(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *input.first()?;
+    let first = *input.get(1)? as usize;
+    let (len, header) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let count = first & 0x7f;
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for index in 0..count {
+            len = (len << 8) | *input.get(2 + index)? as usize;
+        }
+        (len, 2 + count)
+    };
+    let value = input.get(header..header + len)?;
+    Some((tag, value, input.get(header + len..)?))
+}
+
+/// The full DER encoding (tag, length and value) of the first element of `input`.
+fn der_raw(input: &[u8]) -> Option<&[u8]> {
+    let (_, _, rest) = der_item(input)?;
+    Some(&input[..input.len() - rest.len()])
+}
+
+/// The subject name, issuer name and SubjectPublicKeyInfo of a certificate, DER-encoded.
+fn cert_parts(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (_, certificate, _) = der_item(der)?;
+    let (_, tbs, _) = der_item(certificate)?;
+    let mut rest = tbs;
+    if *rest.first()? == 0xa0 {
+        // [0] EXPLICIT version, present in every certificate v3.
+        let (_, _, after) = der_item(rest)?;
+        rest = after;
+    }
+    let (_, _, after) = der_item(rest)?; // serialNumber
+    let (_, _, after) = der_item(after)?; // signature AlgorithmIdentifier
+    let issuer = der_raw(after)?;
+    let (_, _, after) = der_item(after)?; // issuer
+    let (_, _, after) = der_item(after)?; // validity
+    let subject = der_raw(after)?;
+    let (_, _, after) = der_item(after)?; // subject
+    let spki = der_raw(after)?;
+    Some((subject, issuer, spki))
+}
+
+/// The subject and issuer names of an X.509 certificate, DER-encoded.
+fn cert_names(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    cert_parts(der).map(|(subject, issuer, _)| (subject, issuer))
+}
+
+/// The modulus size of the RSA public key in a SubjectPublicKeyInfo.
+fn rsa_bits(spki: &[u8]) -> Option<usize> {
+    let (_, value, _) = der_item(spki)?;
+    let (_, _, after_algorithm) = der_item(value)?; // AlgorithmIdentifier
+    let (tag, bits, _) = der_item(after_algorithm)?;
+    if tag != 0x03 {
+        return None;
+    }
+    let key = bits.get(1..)?; // skip the unused-bits count
+    let (_, sequence, _) = der_item(key)?;
+    let (_, modulus, _) = der_item(sequence)?;
+    let modulus = modulus.strip_prefix(&[0u8]).unwrap_or(modulus);
+    Some(modulus.len() * 8)
+}
+
+/// Whether a DER blob contains an encoded OID.
+fn has_der_oid(der: &[u8], oid: &[u8]) -> bool {
+    der.windows(oid.len()).any(|window| window == oid)
+}
+
+/// Whether a DER blob names an RSA key (`1.2.840.113549.1.1.1`, rsaEncryption).
+fn has_rsa_oid(der: &[u8]) -> bool {
+    const OID: [u8; 11] = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+    ];
+    der.windows(OID.len()).any(|window| window == OID)
+}
+
+/// Whether the extension `2.5.29.<arc>` is present, and whether it is marked critical.
+///
+/// A critical extension writes `BOOLEAN TRUE` straight after its OID; a non-critical one goes
+/// straight to the `extnValue` OCTET STRING.
+fn extension_critical(der: &[u8], arc: u8) -> Option<bool> {
+    let oid = [0x06, 0x03, 0x55, 0x1d, arc];
+    let index = der.windows(oid.len()).position(|window| window == oid)?;
+    Some(der.get(index + oid.len()) == Some(&0x01))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Seconds since the epoch for one DER UTCTime (0x17) or GeneralizedTime (0x18), UTC only.
+fn der_seconds(input: &[u8]) -> Option<i64> {
+    let (tag, value, _) = der_item(input)?;
+    let text = std::str::from_utf8(value).ok()?.strip_suffix('Z')?;
+    let (year, rest) = match tag {
+        0x17 => {
+            let year: i64 = text.get(0..2)?.parse().ok()?;
+            (
+                if year >= 50 { 1900 + year } else { 2000 + year },
+                text.get(2..)?,
+            )
+        }
+        0x18 => (text.get(0..4)?.parse().ok()?, text.get(4..)?),
+        _ => return None,
+    };
+    let month: i64 = rest.get(0..2)?.parse().ok()?;
+    let day: i64 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let minute: i64 = rest.get(6..8)?.parse().ok()?;
+    let second: i64 = rest.get(8..10)?.parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The notBefore and notAfter of a certificate, as seconds since the epoch.
+fn cert_validity(der: &[u8]) -> Option<(i64, i64)> {
+    let (_, certificate, _) = der_item(der)?;
+    let (_, tbs, _) = der_item(certificate)?;
+    let mut rest = tbs;
+    if *rest.first()? == 0xa0 {
+        let (_, _, after) = der_item(rest)?;
+        rest = after;
+    }
+    let (_, _, after) = der_item(rest)?; // serialNumber
+    let (_, _, after) = der_item(after)?; // signature
+    let (_, _, after) = der_item(after)?; // issuer
+    let (_, validity, _) = der_item(after)?; // validity
+    let not_before = der_seconds(validity)?;
+    let (_, _, second_time) = der_item(validity)?;
+    let not_after = der_seconds(second_time)?;
+    Some((not_before, not_after))
+}
+
 #[test]
 fn tunnels_a_connection_it_does_not_inspect() {
     let echo = EchoServer::start();
@@ -1011,6 +1154,24 @@ fn routing_methods_round_trip() {
     assert_eq!(RoutingMethod::default(), RoutingMethod::EnvProxy);
 }
 
+/// The connection log is written when a session ends, which is a moment after the client has its
+/// answer, so a test waits for the record instead of reading the log once.
+fn wait_for_connection(
+    proxy: &TestProxy,
+    want: impl Fn(&server::ConnRecord) -> bool,
+) -> server::ConnRecord {
+    for _ in 0..60 {
+        if let Some(found) = proxy.shared.connections().into_iter().find(|conn| want(conn)) {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "no matching connection was logged: {:?}",
+        proxy.shared.connections()
+    );
+}
+
 #[test]
 fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
     let dir = unique_dir("tls-probe");
@@ -1032,7 +1193,44 @@ fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
     .expect("handshake");
     assert!(success.contains("assetdelivery.roblox.com"));
     assert!(success.contains("succeeded"));
+    assert!(
+        success.contains("TLSv1_2"),
+        "the client-facing listener is capped at TLS 1.2: {success}"
+    );
+    assert!(
+        success.contains("ALPN http/1.1"),
+        "the listener answers a client that also offers h2 with http/1.1 only: {success}"
+    );
     assert_eq!(proxy.stats().intercepted, 1);
+
+    // The per-connection log: one record, allowlisted host, plaintext counted after the
+    // handshake, and the side that ended it named.
+    let first = wait_for_connection(&proxy, |conn| conn.requests == 0);
+    assert_eq!(first.host, "assetdelivery.roblox.com");
+    assert_eq!(first.sni, "assetdelivery.roblox.com");
+    assert_eq!(first.handshake, "ok");
+    assert_eq!(first.version, "TLSv1_2");
+    assert_eq!(first.alpn, "http/1.1");
+    assert!(
+        matches!(first.closed_by, "client" | "upstream" | "timeout" | "proxy"),
+        "unexpected closer: {first:?}"
+    );
+
+    // The built-in self-test: a real request through the listener, trusting only our root.
+    let self_test = server::self_test(
+        proxy.port,
+        "assetdelivery.roblox.com",
+        authority.cert_der(),
+    )
+    .expect("self-test");
+    assert!(self_test.contains("HTTP 200"), "{self_test}");
+    assert!(self_test.contains("TLSv1_2"), "{self_test}");
+    assert!(self_test.contains("ALPN http/1.1"), "{self_test}");
+
+    // Its record is pushed when the session ends, just after the client has its answer.
+    let record = wait_for_connection(&proxy, |conn| conn.requests >= 1);
+    assert!(record.bytes_in > 0, "the request went out: {record:?}");
+    assert!(record.bytes_out > 0, "an answer came back: {record:?}");
 
     // A listener that is not there is reported as the exact connection failure.
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("temp listener");
@@ -1056,6 +1254,23 @@ fn leaf_certificates_match_their_host_have_a_chain_and_a_short_life() {
     let leaf = authority
         .leaf("assetdelivery.roblox.com")
         .expect("leaf");
+    let der = leaf.chain[0].as_ref();
+    let (subject, issuer) = cert_names(der).expect("certificate names");
+    assert_ne!(
+        subject, issuer,
+        "a leaf that repeats the authority's subject is read as self-signed by OpenSSL"
+    );
+    assert!(
+        subject
+            .windows("assetdelivery.roblox.com".len())
+            .any(|window| window == b"assetdelivery.roblox.com"),
+        "the leaf subject names the host"
+    );
+    assert!(has_rsa_oid(der), "the leaf key is RSA");
+    assert!(
+        has_rsa_oid(authority.cert_der().as_ref()),
+        "the root key is RSA"
+    );
     let mut roots = RootCertStore::empty();
     roots.add(authority.cert_der()).expect("root");
     let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
@@ -1082,6 +1297,224 @@ fn leaf_certificates_match_their_host_have_a_chain_and_a_short_life() {
             .is_err(),
         "the leaf must expire after its short validity window"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_connection_log_keeps_the_newest_twenty_only() {
+    let dir = unique_dir("conn-log");
+    let echo = EchoServer::start();
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "unused.test",
+        echo.addr_for_test(),
+    );
+    for index in 0..25u32 {
+        proxy.shared.note_connection(server::ConnRecord {
+            at: std::time::SystemTime::now(),
+            host: format!("host{index}.rbxcdn.com"),
+            sni: format!("host{index}.rbxcdn.com"),
+            handshake: "ok".to_string(),
+            version: "TLSv1_2".to_string(),
+            alpn: "http/1.1".to_string(),
+            requests: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            closed_by: "client",
+        });
+    }
+    let log = proxy.shared.connections();
+    assert_eq!(log.len(), server::CONNECTION_LOG_CAP);
+    assert_eq!(log.first().map(|conn| conn.host.as_str()), Some("host5.rbxcdn.com"));
+    assert_eq!(log.last().map(|conn| conn.host.as_str()), Some("host24.rbxcdn.com"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_asset_allowlist_covers_content_delivery_and_the_fts_cdn() {
+    assert!(rules::intercepts("contentdelivery.roblox.com"));
+    assert!(rules::intercepts("fts.rbxcdn.com"));
+    assert!(rules::intercepts("c3.rbxcdn.com"));
+    // Signing in, the home page and a join stay blind tunnels even while interception is ready.
+    assert!(!rules::intercepts("auth.roblox.com"));
+    assert!(!rules::intercepts("login.roblox.com"));
+    assert!(!rules::intercepts("www.roblox.com"));
+    assert!(!rules::intercepts("apis.roblox.com"));
+    assert!(!rules::intercepts("clientsettings.roblox.com"));
+}
+
+#[test]
+fn the_max_tls_setting_changes_what_the_listener_offers() {
+    let dir = unique_dir("tls-max");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"probe"));
+    let mut config = Config::default();
+    assert_eq!(
+        config.max_tls,
+        server::MaxTls::V1_2,
+        "TLS 1.2 is the ceiling unless it is changed"
+    );
+    config.max_tls = server::MaxTls::V1_3;
+    let proxy = TestProxy::start(
+        &dir,
+        config,
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let authority = Authority::load_or_create(&dir).expect("authority");
+    let line = server::tls_probe(
+        proxy.port,
+        "assetdelivery.roblox.com",
+        authority.cert_der(),
+    )
+    .expect("handshake");
+    assert!(
+        line.contains("TLSv1_3"),
+        "the setting is what the handshake honours: {line}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_certificates_follow_the_shipped_profile() {
+    let dir = unique_dir("cert-profile");
+    let authority = Authority::load_or_create(&dir).expect("authority");
+    let root = authority.cert_der().as_ref().to_vec();
+    let leaf = authority.leaf("assetdelivery.roblox.com").expect("leaf");
+    let leaf_der = leaf.chain[0].as_ref().to_vec();
+
+    // RSA-2048 at both ends, and a leaf subject that is its host, not the authority's name.
+    assert!(has_rsa_oid(&root), "the root key is RSA");
+    assert!(has_rsa_oid(&leaf_der), "the leaf key is RSA");
+    let (subject, issuer) = cert_names(&leaf_der).expect("names");
+    assert_ne!(
+        subject, issuer,
+        "the leaf must not repeat the authority's subject"
+    );
+    assert!(subject
+        .windows("assetdelivery.roblox.com".len())
+        .any(|window| window == b"assetdelivery.roblox.com"));
+
+    // The chain itself: the leaf's issuer is the root's exact subject, and both keys are
+    // RSA-2048 rather than a same-sized OID path.
+    let (root_subject, _, root_spki) = cert_parts(&root).expect("root parts");
+    let (_, leaf_issuer, leaf_spki) = cert_parts(&leaf_der).expect("leaf parts");
+    assert_eq!(
+        leaf_issuer, root_subject,
+        "the leaf's issuer is the root's exact subject"
+    );
+    assert_eq!(rsa_bits(leaf_spki), Some(2048), "the leaf key is RSA-2048");
+    assert_eq!(rsa_bits(root_spki), Some(2048), "the root key is RSA-2048");
+
+    // serverAuth in the EKU, and the host in the subjectAltName as a DNS name.
+    const SERVER_AUTH: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    assert!(has_der_oid(&leaf_der, &SERVER_AUTH), "the leaf allows serverAuth");
+    let host = "assetdelivery.roblox.com";
+    assert!(
+        leaf_der
+            .windows(host.len() + 2)
+            .any(|window| window[0] == 0x82
+                && window[1] == host.len() as u8
+                && &window[2..] == host.as_bytes()),
+        "the leaf's SAN names the host"
+    );
+
+    // Every extension the client's verifier looks at, with its criticality.
+    for (label, der, arc, critical) in [
+        ("root basicConstraints", &root, 0x13, true),
+        ("root keyUsage", &root, 0x0f, true),
+        ("root subjectKeyIdentifier", &root, 0x0e, false),
+        ("leaf basicConstraints", &leaf_der, 0x13, true),
+        ("leaf keyUsage", &leaf_der, 0x0f, true),
+        ("leaf subjectAltName", &leaf_der, 0x11, false),
+        ("leaf extendedKeyUsage", &leaf_der, 0x25, false),
+        ("leaf subjectKeyIdentifier", &leaf_der, 0x0e, false),
+        ("leaf authorityKeyIdentifier", &leaf_der, 0x23, false),
+    ] {
+        assert_eq!(extension_critical(der, arc), Some(critical), "{label}");
+    }
+    assert_eq!(
+        extension_critical(&root, 0x23),
+        None,
+        "a self-signed root carries no authority key identifier"
+    );
+
+    // 825 days for a leaf, ten years for the root, both starting a few minutes in the past.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for (label, der, days) in [
+        ("leaf", &leaf_der, ca::LEAF_VALIDITY_DAYS),
+        ("root", &root, 3650),
+    ] {
+        let (not_before, not_after) = cert_validity(der).expect("validity");
+        let span = (not_after - not_before).div_euclid(86_400);
+        assert!(
+            (days - 1..=days + 1).contains(&span),
+            "{label} lasts {span} days, not {days}"
+        );
+        let backdate = now - not_before;
+        assert!(
+            (0..=900).contains(&backdate),
+            "{label} starts {backdate}s from now, not a few minutes in the past"
+        );
+    }
+
+    // The same host reuses its cached leaf rather than issuing a second one.
+    let again = authority
+        .leaf("assetdelivery.roblox.com")
+        .expect("cached leaf");
+    assert!(Arc::ptr_eq(&leaf, &again));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_root_loses_its_trust_before_it_is_replaced() {
+    let dir = unique_dir("ca-retire");
+    let _ = Authority::load_or_create(&dir).expect("authority");
+    let keychain = FakeKeychain::default();
+    ca::trust(&dir, &keychain).expect("trust");
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Trusted);
+
+    // The current root is left alone.
+    ca::retire_stale_root(&dir, &keychain);
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Trusted);
+
+    // A root from an older build is dropped from trust, then replaced by the next start.
+    std::fs::write(dir.join(ca::CA_META_FILE), r#"{"version":1,"created_at":0}"#).expect("meta");
+    assert!(ca::root_is_stale(&dir));
+    ca::retire_stale_root(&dir, &keychain);
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Untrusted);
+    let rotated = Authority::load_or_create(&dir).expect("rotated");
+    assert!(!ca::root_is_stale(&dir));
+    assert!(has_rsa_oid(rotated.cert_der().as_ref()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_older_root_is_replaced_on_the_next_start() {
+    let dir = unique_dir("ca-rotate");
+    let first = Authority::load_or_create(&dir).expect("authority");
+    let before = first.cert_der().as_ref().to_vec();
+    // A root written by 0.5.110 and earlier: ECDSA, no host-named leaves.
+    std::fs::write(
+        dir.join(ca::CA_META_FILE),
+        r#"{"version":1,"created_at":1700000000}"#,
+    )
+    .expect("meta");
+    let second = Authority::load_or_create(&dir).expect("rotated");
+    assert_ne!(
+        before,
+        second.cert_der().as_ref().to_vec(),
+        "a version 1 root must not be reused"
+    );
+    assert!(has_rsa_oid(second.cert_der().as_ref()));
+    let meta = std::fs::read_to_string(dir.join(ca::CA_META_FILE)).expect("meta read");
+    assert!(meta.contains("\"version\":2"), "the new root is recorded: {meta}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

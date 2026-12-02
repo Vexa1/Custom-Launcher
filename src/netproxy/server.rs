@@ -13,6 +13,7 @@
 //! The listener only exists while the master switch is on: [`start`] is called from
 //! `Controller::ensure_running`, which nothing calls when the feature is off.
 
+use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -35,6 +36,45 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(12);
 /// Response bodies larger than this are streamed but not copied into the capture list.
 const CAPTURE_COPY_CAP: usize = 2 * 1024 * 1024;
 
+/// The highest TLS version the interception listener offers a client.
+///
+/// TLS 1.2 is the default because that is what the Roblox client's bundled TLS stack negotiates;
+/// the ceiling is a setting rather than a literal so a future client can be met without editing
+/// the handshake, and Copy diagnostics reports the value actually in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaxTls {
+    #[default]
+    V1_2,
+    V1_3,
+}
+
+impl MaxTls {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V1_2 => "TLS 1.2",
+            Self::V1_3 => "TLS 1.3",
+        }
+    }
+
+    /// The value stored in `settings.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::V1_2 => "1.2",
+            Self::V1_3 => "1.3",
+        }
+    }
+
+    /// Reads that value. Anything unrecognised is TLS 1.2, so a hand-edited settings file can
+    /// never raise the ceiling by accident.
+    pub fn from_key(key: &str) -> Self {
+        if key.trim() == Self::V1_3.key() {
+            Self::V1_3
+        } else {
+            Self::V1_2
+        }
+    }
+}
+
 /// What the user turned on. Changing any of these restarts the listener from the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -42,6 +82,8 @@ pub struct Config {
     pub telemetry_block: bool,
     pub capture_memory: bool,
     pub capture_disk: bool,
+    /// The highest TLS version offered on the client-facing side of an intercepted connection.
+    pub max_tls: MaxTls,
     /// Roblox's own CA files carry the CREBLOX root. Without that, an intercepted handshake is
     /// rejected by the client, so the listener tunnels everything instead of breaking startup.
     /// The loopback tests set this explicitly; the app computes it from the bundle status.
@@ -55,6 +97,7 @@ impl Default for Config {
             telemetry_block: false,
             capture_memory: false,
             capture_disk: false,
+            max_tls: MaxTls::default(),
             intercept_ready: true,
         }
     }
@@ -88,6 +131,107 @@ pub struct Stats {
     /// Capped at 16 hosts; counts keep going.
     pub tls_failures: Vec<TlsFailure>,
 }
+
+/// How many intercepted connections Copy diagnostics keeps. Recent ones only: the point is to
+/// see the last launch, not to build a history of the machine's traffic.
+pub const CONNECTION_LOG_CAP: usize = 20;
+
+/// One intercepted connection, for Copy diagnostics.
+///
+/// Everything here is a number or a name from the interception allowlist. No address, URI, query
+/// string, cookie or body is ever copied into a record, and rustls' error text passes through
+/// [`redact`] like every other diagnostic string.
+#[derive(Clone, Debug)]
+pub struct ConnRecord {
+    pub at: SystemTime,
+    /// The `CONNECT` target, recorded only when it is an allowlisted host.
+    pub host: String,
+    /// The name in the client's ClientHello, under the same rule.
+    pub sni: String,
+    /// `ok`, or the rustls error with the alert it carries.
+    pub handshake: String,
+    pub version: String,
+    pub alpn: String,
+    pub requests: u64,
+    /// Plaintext moved after the handshake finished.
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    /// The side that ended the session: `client`, `upstream`, `timeout` or `proxy`.
+    pub closed_by: &'static str,
+}
+
+/// What one served connection did, filled in by [`serve`].
+#[derive(Clone, Debug)]
+pub struct SessionOutcome {
+    pub requests: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub closed_by: &'static str,
+}
+
+impl Default for SessionOutcome {
+    fn default() -> Self {
+        Self {
+            requests: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            closed_by: "client",
+        }
+    }
+}
+
+/// The name a diagnostic may print: an allowlisted host, or a placeholder for anything else.
+fn loggable(host: &str) -> String {
+    let host = host.trim_end_matches('.');
+    if rules::intercepts(host) {
+        host.to_ascii_lowercase()
+    } else {
+        "(not allowlisted)".to_string()
+    }
+}
+
+/// The client half of one intercepted connection, counting the plaintext that passes.
+///
+/// The counters start at zero when the handshake has finished, which is what Copy diagnostics
+/// reports as "bytes after handshake": evidence that a connection carried traffic rather than
+/// only completing a handshake and stopping.
+struct ClientStream {
+    tls: rustls::StreamOwned<ServerConnection, TcpStream>,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl ClientStream {
+    fn new(tls: rustls::StreamOwned<ServerConnection, TcpStream>) -> Self {
+        Self {
+            tls,
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.tls.read(buf)?;
+        self.bytes_in = self.bytes_in.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.tls.write(buf)?;
+        self.bytes_out = self.bytes_out.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tls.flush()
+    }
+}
+
+type ClientReader = BufReader<ClientStream>;
 
 /// The next hop. A trait so the loopback tests can point a Roblox host at a local TLS server,
 /// and so a future Fleasion hand-off has one place to change the next hop.
@@ -123,6 +267,9 @@ pub struct Shared {
     pub capture: Mutex<capture::Capture>,
     pub rules: Mutex<rules::RuleSet>,
     pub telemetry: Mutex<Vec<TelemetryHit>>,
+    /// The newest [`CONNECTION_LOG_CAP`] intercepted connections. Replaced wholesale on a start,
+    /// so the counters and the log always describe the same run.
+    pub connections: Mutex<VecDeque<ConnRecord>>,
     pub stop: AtomicBool,
 }
 
@@ -164,6 +311,7 @@ impl Shared {
             capture: Mutex::new(capture),
             rules: Mutex::new(rules),
             telemetry: Mutex::new(Vec::new()),
+            connections: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
         }
     }
@@ -187,6 +335,23 @@ impl Shared {
 
     pub fn stats(&self) -> Stats {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Keeps the newest [`CONNECTION_LOG_CAP`] connections for Copy diagnostics.
+    pub fn note_connection(&self, record: ConnRecord) {
+        if let Ok(mut log) = self.connections.lock() {
+            while log.len() >= CONNECTION_LOG_CAP {
+                log.pop_front();
+            }
+            log.push_back(record);
+        }
+    }
+
+    pub fn connections(&self) -> Vec<ConnRecord> {
+        self.connections
+            .lock()
+            .map(|log| log.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Whether this listener may decrypt anything right now. Passthrough is the safe default:
@@ -259,16 +424,8 @@ impl Shared {
 /// The one host Test connection asks the proxy for.
 pub const TEST_HOST: &str = "assetdelivery.roblox.com";
 
-/// Runs a real TLS handshake through the listener and reports the exact failure when it breaks.
-///
-/// The certificate the proxy presents is verified against `root` with the same rules Roblox uses:
-/// SAN matching the host, serverAuth EKU, a chain to the root and a current validity window. A
-/// handshake that fails here is the failure the game would see, including the alert type.
-pub fn tls_probe(
-    port: u16,
-    host: &str,
-    root: rustls::pki_types::CertificateDer<'static>,
-) -> Result<String, String> {
+/// Opens a `CONNECT` tunnel and hands back the raw socket once the listener answered `200`.
+fn open_tunnel(port: u16, host: &str) -> Result<TcpStream, String> {
     use std::io::{BufRead, Write};
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
@@ -302,14 +459,30 @@ pub fn tls_probe(
             Err(e) => return Err(format!("the listener's answer was cut off: {e}")),
         }
     }
-    let stream = reader.into_inner();
+    Ok(reader.into_inner())
+}
+
+/// Runs a real TLS handshake through the listener and reports the exact failure when it breaks.
+///
+/// The certificate the proxy presents is verified against `root` with the same rules Roblox uses:
+/// SAN matching the host, serverAuth EKU, a chain to the root and a current validity window. A
+/// handshake that fails here is the failure the game would see, including the alert type.
+pub fn tls_probe(
+    port: u16,
+    host: &str,
+    root: rustls::pki_types::CertificateDer<'static>,
+) -> Result<String, String> {
+    let stream = open_tunnel(port, host)?;
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(root)
         .map_err(|e| format!("could not trust the proxy certificate: {e}"))?;
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // Offer both what a browser-shaped client would and the one this listener promises, so the
+    // probe proves which the listener actually selected.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("{host} is not a valid TLS name: {e}"))?;
     let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
@@ -323,8 +496,18 @@ pub fn tls_probe(
                 .and_then(|chain| chain.first())
                 .map(|cert| cert.len())
                 .unwrap_or(0);
+            let version = tls
+                .conn
+                .protocol_version()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_else(|| "version unknown".to_string());
+            let alpn = tls
+                .conn
+                .alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).to_string())
+                .unwrap_or_else(|| "none".to_string());
             Ok(format!(
-                "TLS handshake with {host} succeeded (leaf {bytes} bytes, chain trusted for the host)."
+                "TLS handshake with {host} succeeded ({version}, ALPN {alpn}, leaf {bytes} bytes, chain trusted for the host)."
             ))
         }
         Err(e) => {
@@ -332,6 +515,74 @@ pub fn tls_probe(
             Err(format!("TLS handshake with {host} failed: {e} [{detail}]"))
         }
     }
+}
+
+/// A real request through the listener, from a client that trusts **only** this machine's root.
+///
+/// The `CONNECT`, the handshake, the leaf and one `GET /` all have to work for this to pass, so
+/// the line Copy diagnostics prints is evidence about the whole path rather than about a
+/// certificate alone. Nothing from the answer is stored, and the request carries no identity.
+pub fn self_test(port: u16, host: &str, root: rustls::pki_types::CertificateDer<'static>) -> Result<String, String> {
+    use std::io::Write;
+    let stream = open_tunnel(port, host)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(root)
+        .map_err(|e| format!("could not trust the proxy certificate: {e}"))?;
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|e| format!("{host} is not a valid TLS name: {e}"))?;
+    let conn = ClientConnection::new(std::sync::Arc::new(config), name)
+        .map_err(|e| format!("could not start TLS: {e}"))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    tls.conn
+        .complete_io(&mut tls.sock)
+        .map_err(|e| format!("TLS handshake failed: {e} [{e:?}]"))?;
+    let version = tls
+        .conn
+        .protocol_version()
+        .map(|v| format!("{v:?}"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let alpn = tls
+        .conn
+        .alpn_protocol()
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .unwrap_or_else(|| "none".to_string());
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes())
+        .map_err(|e| format!("could not send the request: {e}"))?;
+    tls.flush().ok();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    while response.len() < 64 * 1024 {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                break
+            }
+            Err(e) => return Err(format!("the answer ended early: {e}")),
+        }
+    }
+    let head = String::from_utf8_lossy(&response);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "no HTTP status line came back".to_string())?;
+    Ok(format!(
+        "HTTP {status} from {host} over {version}, ALPN {alpn}, {} bytes back",
+        response.len()
+    ))
 }
 
 /// Replaces anything that looks like an address with a placeholder, so `log.txt` never holds
@@ -465,7 +716,28 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
             return;
         }
     };
-    let config = match ServerConfig::builder()
+    // One version to reason about: the client half of this hop is capped at the configured
+    // maximum (TLS 1.2 by default), which is what the Roblox client's bundled TLS stack
+    // negotiates, so a handshake cannot land on a version that stack has not been exercised
+    // against. Copy diagnostics reports the value in force.
+    let max_tls = shared.config().max_tls;
+    let versions: &[&rustls::SupportedProtocolVersion] = match max_tls {
+        MaxTls::V1_2 => &[&rustls::version::TLS12],
+        MaxTls::V1_3 => &[&rustls::version::TLS13],
+    };
+    let builder = match ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    {
+        Ok(builder) => builder,
+        Err(e) => {
+            shared.error(format!("could not cap TLS at {}: {e}", max_tls.label()));
+            pass_through(stream, &host, port, shared);
+            return;
+        }
+    };
+    let mut config = match builder
         .with_no_client_auth()
         .with_single_cert(leaf.chain.clone(), leaf.key.clone_key())
     {
@@ -476,6 +748,9 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
             return;
         }
     };
+    // HTTP/1.1 only. The client speaks HTTP/1.1 through these hosts, and advertising h2 would
+    // promise a framing this listener does not implement.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let Ok(conn) = ServerConnection::new(Arc::new(config)) else {
         pass_through(stream, &host, port, shared);
         return;
@@ -490,10 +765,71 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
     // Finish the handshake here so a rejection is recorded with its alert type instead of
     // surfacing later as a generic HTTP read error.
     if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
-        shared.note_tls_failure(&host, &format!("{error}"));
+        let text = format!("{error}");
+        shared.note_tls_failure(&host, &text);
+        shared.note_connection(ConnRecord {
+            at: SystemTime::now(),
+            host: loggable(&host),
+            sni: tls
+                .conn
+                .server_name()
+                .map(loggable)
+                .unwrap_or_else(|| "(none)".to_string()),
+            handshake: redact(&format!("{error} [{error:?}]")),
+            version: tls
+                .conn
+                .protocol_version()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_else(|| "none".to_string()),
+            alpn: "none".to_string(),
+            requests: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            closed_by: if text.contains("timed out") {
+                "timeout"
+            } else {
+                "client"
+            },
+        });
         return;
     }
-    let _ = serve(&host, port, tls, Some(upstream), shared);
+    let mut record = ConnRecord {
+        at: SystemTime::now(),
+        host: loggable(&host),
+        sni: tls
+            .conn
+            .server_name()
+            .map(loggable)
+            .unwrap_or_else(|| "(none)".to_string()),
+        handshake: "ok".to_string(),
+        version: tls
+            .conn
+            .protocol_version()
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_else(|| "none".to_string()),
+        alpn: tls
+            .conn
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_else(|| "none".to_string()),
+        requests: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        closed_by: "client",
+    };
+    if let Ok(outcome) = serve(
+        &host,
+        port,
+        ClientStream::new(tls),
+        Some(upstream),
+        shared,
+    ) {
+        record.requests = outcome.requests;
+        record.bytes_in = outcome.bytes_in;
+        record.bytes_out = outcome.bytes_out;
+        record.closed_by = outcome.closed_by;
+    }
+    shared.note_connection(record);
 }
 
 /// A blind tunnel: dial the real host, answer `200`, and copy bytes both ways untouched.
@@ -521,22 +857,27 @@ fn pass_through(mut stream: TcpStream, host: &str, port: u16, shared: &Arc<Share
 fn serve(
     host: &str,
     port: u16,
-    client: rustls::StreamOwned<ServerConnection, TcpStream>,
+    client: ClientStream,
     mut prepared_upstream: Option<rustls::StreamOwned<ClientConnection, TcpStream>>,
     shared: &Arc<Shared>,
-) -> io::Result<()> {
+) -> io::Result<SessionOutcome> {
     let mut client = BufReader::new(client);
     let mut rules_snapshot = shared.rules.lock().map(|r| r.clone()).unwrap_or_default();
+    let mut outcome = SessionOutcome::default();
 
     loop {
         let head = match http::read_head(&mut client) {
             Ok(Some(head)) => head,
-            Ok(None) => return Ok(()),
+            Ok(None) => break,
             Err(e) => {
+                if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                    outcome.closed_by = "timeout";
+                }
                 shared.error(format!("proxy: bad request from the game: {e}"));
-                return Ok(());
+                break;
             }
         };
+        outcome.requests = outcome.requests.saturating_add(1);
         if let Ok(mut stats) = shared.stats.lock() {
             stats.requests = stats.requests.saturating_add(1);
         }
@@ -546,11 +887,8 @@ fn serve(
 
         if let Some(rule) = asset_id.and_then(|id| rules_snapshot.rule_for(id)).cloned() {
             let served = serve_rule(&mut client, &head, &rule, shared);
-            if served.is_err() {
-                return Ok(());
-            }
-            if !keep_alive {
-                return Ok(());
+            if served.is_err() || !keep_alive {
+                break;
             }
             continue;
         }
@@ -566,7 +904,7 @@ fn serve(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
             );
             if !keep_alive {
-                return Ok(());
+                break;
             }
             continue;
         }
@@ -578,26 +916,47 @@ fn serve(
             None => match upstream_tls(host, port, shared) {
                 Ok(upstream) => upstream,
                 Err(reason) => {
+                    outcome.closed_by = "upstream";
                     shared.error(format!("proxy: could not reach {host}: {reason}"));
                     let _ = respond_via_client(&mut client, 502, "Bad Gateway", b"");
-                    return Ok(());
+                    break;
                 }
             },
         };
-        let ok = forward(&mut client, &mut upstream, &head, host, shared, keep_alive);
+        let forwarded = forward(&mut client, &mut upstream, &head, host, shared, keep_alive);
         let _ = upstream.conn.send_close_notify();
-        if ok.is_err() || !keep_alive {
-            return Ok(());
+        match forwarded {
+            Ok(()) if keep_alive => {}
+            Ok(()) => {
+                // The client asked for the connection to end.
+                outcome.closed_by = "client";
+                break;
+            }
+            Err((error, who)) => {
+                outcome.closed_by = if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    "timeout"
+                } else {
+                    who
+                };
+                break;
+            }
         }
         if let Ok(rules) = shared.rules.lock() {
             rules_snapshot = rules.clone();
         }
     }
+    let stream = client.get_ref();
+    outcome.bytes_in = stream.bytes_in;
+    outcome.bytes_out = stream.bytes_out;
+    Ok(outcome)
 }
 
 /// Serves a replace or strip rule without touching the network.
 fn serve_rule(
-    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    client: &mut ClientReader,
     head: &http::Head,
     rule: &rules::Rule,
     shared: &Arc<Shared>,
@@ -655,13 +1014,13 @@ fn serve_rule(
 }
 
 fn forward(
-    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    client: &mut ClientReader,
     upstream: &mut rustls::StreamOwned<ClientConnection, TcpStream>,
     head: &http::Head,
     host: &str,
     shared: &Arc<Shared>,
     keep_alive: bool,
-) -> io::Result<()> {
+) -> Result<(), (io::Error, &'static str)> {
     // Request: origin form, a single Host, and one request per upstream connection.
     let mut out = head.clone();
     let target = head.target().to_string();
@@ -672,10 +1031,11 @@ fn forward(
         None => host.to_string(),
     };
     out.set_header("Host", &host_header);
-    write_all(upstream, &out.serialize(&[], false))?;
+    write_all(upstream, &out.serialize(&[], false)).map_err(|e| (e, "upstream"))?;
     if http::has_body(head) {
         let mut tee = Tee::new(upstream, 0);
-        let copied = http::copy_body(&mut *client, &mut tee, head, http::MAX_REQUEST_BODY_BYTES)?;
+        let copied = http::copy_body(&mut *client, &mut tee, head, http::MAX_REQUEST_BODY_BYTES)
+            .map_err(|e| (e, "client"))?;
         if let Ok(mut stats) = shared.stats.lock() {
             stats.bytes_in = stats.bytes_in.saturating_add(copied);
         }
@@ -686,11 +1046,13 @@ fn forward(
         Ok(Some(response)) => response,
         Ok(None) => {
             shared.error(format!("proxy: {host} closed before answering"));
-            return respond_via_client(client, 502, "Bad Gateway", b"");
+            return respond_via_client(client, 502, "Bad Gateway", b"")
+                .map_err(|e| (e, "client"));
         }
         Err(e) => {
             shared.error(format!("proxy: bad answer from {host}: {e}"));
-            return respond_via_client(client, 502, "Bad Gateway", b"");
+            return respond_via_client(client, 502, "Bad Gateway", b"")
+                .map_err(|e| (e, "client"));
         }
     };
     let status = response.status().unwrap_or(0);
@@ -699,7 +1061,8 @@ fn forward(
     let client_keep = keep_alive && framing_known;
     let mut response_out = response.clone();
     response_out.remove_header("proxy-connection");
-    write_all(client.get_mut(), &response_out.serialize(&[], client_keep))?;
+    write_all(client.get_mut(), &response_out.serialize(&[], client_keep))
+        .map_err(|e| (e, "client"))?;
 
     let capture_on = shared.config().capture_memory;
     let cap = if capture_on { CAPTURE_COPY_CAP } else { 0 };
@@ -711,9 +1074,9 @@ fn forward(
     if let Ok(mut stats) = shared.stats.lock() {
         stats.bytes_out = stats.bytes_out.saturating_add(copied);
     }
-    if body_result.is_err() {
+    if let Err(error) = body_result {
         shared.error(format!("proxy: the answer from {host} ended early"));
-        return Ok(());
+        return Err((error, "upstream"));
     }
 
     if capture_on {
@@ -735,14 +1098,18 @@ fn forward(
         }
     }
     if !client_keep {
-        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "closed"));
+        // Framing or the request itself said the connection ends here, so this proxy closed it.
+        return Err((
+            io::Error::new(io::ErrorKind::ConnectionAborted, "closed"),
+            "proxy",
+        ));
     }
     Ok(())
 }
 
 /// Writes an error response the client can understand, then reports whether it was sent.
 fn respond_via_client(
-    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    client: &mut ClientReader,
     status: u16,
     reason: &str,
     body: &[u8],

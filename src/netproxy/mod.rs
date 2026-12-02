@@ -163,6 +163,8 @@ pub struct TrustBundleStatus {
 pub struct Status {
     pub running: bool,
     pub port: u16,
+    /// The highest TLS version the listener offers the client; TLS 1.2 while it is off.
+    pub max_tls: server::MaxTls,
     pub method: RoutingMethod,
     pub stats: server::Stats,
     pub ca: ca::CaStatus,
@@ -185,6 +187,10 @@ pub struct Status {
     pub roblox_running: bool,
     pub fleasion: bool,
     pub notice: Option<String>,
+    /// The newest intercepted connections, allowlisted host names only.
+    pub connections: Vec<server::ConnRecord>,
+    /// The last self-test line: a real request through the listener, trusting only our root.
+    pub self_test: Option<String>,
 }
 
 impl Status {
@@ -220,9 +226,13 @@ struct Run {
 pub struct Controller {
     run: Mutex<Option<Run>>,
     data_dir: Mutex<PathBuf>,
+    /// The last configuration a start or reconfigure applied, so diagnostics can report the
+    /// TLS ceiling even while the listener is off.
+    last_config: Mutex<server::Config>,
     ca_status: Mutex<ca::CaStatus>,
     system: Mutex<route::SystemState>,
     notice: Mutex<Option<String>>,
+    self_test: Mutex<Option<String>>,
     last_ca: Mutex<Option<crate::roblox_bundle::CaStepRecord>>,
     roblox_running: AtomicBool,
     fleasion: AtomicBool,
@@ -235,9 +245,11 @@ impl Controller {
         Self {
             run: Mutex::new(None),
             data_dir: Mutex::new(data_dir),
+            last_config: Mutex::new(server::Config::default()),
             ca_status: Mutex::new(ca::CaStatus::default()),
             system: Mutex::new(route::SystemState::default()),
             notice: Mutex::new(None),
+            self_test: Mutex::new(None),
             last_ca: Mutex::new(last_ca),
             roblox_running: AtomicBool::new(false),
             fleasion: AtomicBool::new(false),
@@ -277,6 +289,12 @@ impl Controller {
         }
     }
 
+    pub fn set_self_test(&self, line: Option<String>) {
+        if let Ok(mut slot) = self.self_test.lock() {
+            *slot = line;
+        }
+    }
+
     /// Starts the listener, or updates a running one in place.
     ///
     /// Called from a worker thread: binding is immediate, the certificate work is not.
@@ -286,6 +304,9 @@ impl Controller {
         // home page, so the listener starts as a pure tunnel instead.
         let mut config = config;
         config.intercept_ready = self.bundle_ca_status().installed();
+        if let Ok(mut slot) = self.last_config.lock() {
+            *slot = config.clone();
+        }
         let mut run = self.run.lock().map_err(|_| "proxy state is poisoned".to_string())?;
         if let Some(existing) = run.as_ref() {
             if existing.port == config.port {
@@ -298,6 +319,14 @@ impl Controller {
             let _ = old.handle.join();
         }
         let dir = self.dir();
+        // A root written by an older build is replaced on this start. Its trust is dropped first,
+        // while the certificate on disk is still the one the keychain was asked to trust.
+        ca::retire_stale_root(
+            &dir,
+            &ca::SystemKeychain {
+                cert_path: dir.join(ca::CA_CERT_FILE),
+            },
+        );
         let ca = std::sync::Arc::new(ca::Authority::load_or_create(&dir)?);
         let listener = server::bind(config.port)?;
         let rule_set = rules::RuleSet::load(&dir);
@@ -315,6 +344,21 @@ impl Controller {
             .name("creblox-proxy-accept".to_string())
             .spawn(move || server::accept_loop(listener, accept_shared))
             .map_err(|e| format!("could not start the proxy thread: {e}"))?;
+        // A real request through the listener, from a client that trusts only our root. It runs
+        // in its own thread so turning the proxy on never waits on the network, and its one line
+        // is what Copy diagnostics prints.
+        let probe = std::sync::Arc::clone(&shared);
+        let probe_port = config.port;
+        let _ = thread::Builder::new()
+            .name("creblox-proxy-selftest".to_string())
+            .spawn(move || {
+                let line = match server::self_test(probe_port, server::TEST_HOST, probe.ca.cert_der())
+                {
+                    Ok(line) => format!("passed — {line}"),
+                    Err(e) => format!("failed — {e}"),
+                };
+                crate::netproxy::controller().set_self_test(Some(line));
+            });
         *run = Some(Run {
             shared,
             handle,
@@ -746,6 +790,7 @@ impl Controller {
             status.running = true;
             status.port = port;
             status.stats = shared.stats();
+            status.connections = shared.connections();
             if let Ok(capture) = shared.capture.lock() {
                 status.capture_entries = capture.len();
                 status.capture_preview_bytes = capture.preview_bytes();
@@ -757,6 +802,7 @@ impl Controller {
             }
             status.telemetry = shared.telemetry_hits();
             let config = shared.config();
+            status.max_tls = config.max_tls;
             if !config.intercept_ready {
                 status.passthrough = true;
                 status.passthrough_reason = Some(
@@ -765,6 +811,11 @@ impl Controller {
             }
         } else {
             // Rules are editable while the listener is off; they take effect on the next start.
+            status.max_tls = self
+                .last_config
+                .lock()
+                .map(|config| config.max_tls)
+                .unwrap_or_default();
             let set = self.rules();
             status.rules = set.rules.len();
             status.rules_enabled = set.enabled_count();
@@ -778,6 +829,7 @@ impl Controller {
             .ok()
             .and_then(|record| record.clone());
         status.roblox_running = self.roblox_running.load(Ordering::Relaxed);
+        status.self_test = self.self_test.lock().ok().and_then(|line| line.clone());
         status.launch = launch_record();
         status
     }
@@ -995,8 +1047,17 @@ impl Controller {
             return None;
         }
         let version = status.version.clone().unwrap_or_default();
+        // A new Roblox version and a new CREBLOX root both land here. Only the first is a version
+        // change; the second replaces a block written for a root this build no longer serves.
+        let new_roblox = recorded.as_deref() != status.version.as_deref();
         let result = self.install_bundle_ca().map(|details| {
-            format!("Roblox is now {version}; the CREBLOX CA was added to its new CA files.\n{details}")
+            if new_roblox {
+                format!("Roblox is now {version}; the CREBLOX CA was added to its new CA files.\n{details}")
+            } else {
+                format!(
+                    "The CREBLOX CA inside Roblox was refreshed for this build's certificate.\n{details}"
+                )
+            }
         });
         self.record_ca_step("re-apply after Roblox update", &result);
         Some(result)
@@ -1083,6 +1144,41 @@ impl Controller {
                 "missing"
             }
         ));
+        out.push_str(&format!(
+            "TLS: max {}, ALPN http/1.1 only\n",
+            status.max_tls.label()
+        ));
+        out.push_str(&format!(
+            "Self-test: {}\n",
+            status
+                .self_test
+                .as_deref()
+                .unwrap_or("not run — the proxy has not been started since this build began")
+        ));
+        out.push_str(&format!(
+            "Connections (last {}, newest last, allowlisted host names only):\n",
+            status.connections.len()
+        ));
+        if status.connections.is_empty() {
+            out.push_str("  none\n");
+        }
+        for (index, conn) in status.connections.iter().enumerate() {
+            let age = conn.at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            out.push_str(&format!(
+                "  #{} -{}s host={} sni={} {} {} {} requests={} in={} out={} closed={}\n",
+                index + 1,
+                age,
+                conn.host,
+                conn.sni,
+                conn.handshake.replace('\n', " | "),
+                conn.version,
+                conn.alpn,
+                conn.requests,
+                conn.bytes_in,
+                conn.bytes_out,
+                conn.closed_by
+            ));
+        }
         out.push_str(&format!(
             "Requests: {} total, {} intercepted, {} tunnelled, {} blocked, {} replaced, {} stripped\n",
             status.stats.requests,
@@ -1514,6 +1610,7 @@ pub fn config_from(settings: &crate::settings::Settings) -> (server::Config, Rou
             telemetry_block: settings.proxy_telemetry_block,
             capture_memory: settings.proxy_capture,
             capture_disk: settings.proxy_capture_disk,
+            max_tls: server::MaxTls::from_key(&settings.proxy_tls_max),
             intercept_ready: true,
         },
         RoutingMethod::from_key(&settings.proxy_method),

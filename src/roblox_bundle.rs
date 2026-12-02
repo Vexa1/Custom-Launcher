@@ -514,8 +514,10 @@ pub struct CaBundleStatus {
 }
 
 impl CaBundleStatus {
+    /// Every CA file carries *this machine's* root, not merely a CREBLOX marker: a block left by
+    /// an older root says nothing about the certificate the proxy serves now.
     pub fn installed(&self) -> bool {
-        !self.files.is_empty() && self.files.iter().all(|f| f.present)
+        !self.files.is_empty() && self.files.iter().all(|f| f.root_present)
     }
 
     pub fn any_present(&self) -> bool {
@@ -526,7 +528,7 @@ impl CaBundleStatus {
         if self.files.is_empty() {
             return "not checked".to_string();
         }
-        let present = self.files.iter().filter(|f| f.present).count();
+        let present = self.files.iter().filter(|f| f.root_present).count();
         if present == self.files.len() {
             format!("yes ({present}/{})", self.files.len())
         } else if present == 0 {
@@ -805,17 +807,13 @@ fn apply_ca_to_file(
     };
     outcome.certs = count_certificates(&text);
     outcome.root_present = ca_root_in_text(ca_pem, &text);
-    if ca_block_present(&text) || outcome.root_present {
+    if outcome.root_present {
+        let marked = ca_block_present(&text);
         outcome.result = CaFileResult::AlreadyPresent;
-        outcome.verified = ca_block_present(&text) && outcome.root_present;
-        outcome.detail = if outcome.verified {
+        outcome.verified = marked;
+        outcome.detail = if marked {
             format!(
                 "already had the CREBLOX root ({} certificates)",
-                outcome.certs
-            )
-        } else if ca_block_present(&text) {
-            format!(
-                "has a CREBLOX marker block but not the current root certificate; remove the CA first ({} certificates)",
                 outcome.certs
             )
         } else {
@@ -826,6 +824,17 @@ fn apply_ca_to_file(
         };
         return outcome;
     }
+    // A marker block without the current root was left by an older CREBLOX: 0.5.110 and earlier
+    // issued a root whose leaf repeated the authority's subject, so the root was replaced.
+    // Leaving that block alone would keep Roblox trusting a certificate this machine no longer
+    // holds the key for, and every intercepted handshake would be reset. The pristine file was
+    // backed up before the block was first added, and `backup` keeps the oldest copy.
+    let replacing = ca_block_present(&text);
+    let text = if replacing {
+        strip_ca_block(&text).0
+    } else {
+        text
+    };
 
     // Back the pristine file up before the first byte changes.
     let backup = match store.backup(app, version, &[relative.to_string()]) {
@@ -868,10 +877,17 @@ fn apply_ca_to_file(
             outcome.verified = ca_block_present(&now) && outcome.root_present;
             if outcome.verified {
                 outcome.result = CaFileResult::Added;
-                outcome.detail = format!(
-                    "added and verified: CREBLOX marker present, {} certificates" ,
-                    outcome.certs
-                );
+                outcome.detail = if replacing {
+                    format!(
+                        "replaced the block from an older root and verified: CREBLOX marker present, {} certificates",
+                        outcome.certs
+                    )
+                } else {
+                    format!(
+                        "added and verified: CREBLOX marker present, {} certificates",
+                        outcome.certs
+                    )
+                };
             } else {
                 outcome.result = CaFileResult::Failed;
                 outcome.detail = format!(

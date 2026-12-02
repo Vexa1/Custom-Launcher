@@ -25,11 +25,16 @@ pub const MAX_REPLACEMENT_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_REPLACEMENT_EDGE: u32 = 4096;
 
 /// Roblox asset delivery, including the CDN hosts textures and decals are fetched from.
+///
+/// `fts.rbxcdn.com` is already inside the `rbxcdn.com` entry below, which covers every subdomain;
+/// it is listed so the host that serves the bulk of a session's assets is visible by name.
 pub const ASSET_HOSTS: &[&str] = &[
     "assetdelivery.roblox.com",
     "assetgame.roblox.com",
+    "contentdelivery.roblox.com",
     "data.roblox.com",
     "rbxcdn.com",
+    "fts.rbxcdn.com",
 ];
 
 /// Hosts Roblox needs to sign in, show its home page and start a join. They are **never**

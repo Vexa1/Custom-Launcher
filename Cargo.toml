@@ -1,6 +1,6 @@
 [package]
 name = "creblox"
-version = "0.5.110"
+version = "0.5.111"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "CREBLOX — a fast native Roblox launcher with an in-game HUD overlay for macOS"
@@ -51,6 +51,14 @@ vp8-decoder = "0.1.1"
 # extra runtime requirement on macOS 10.15.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+# RSA-2048 keys for that CA. ring signs with RSA but cannot generate one, and aws-lc-rs (the
+# only rcgen backend that can) would need to compile C for the macOS target. So key generation is
+# `rsa`'s, and the PKCS#8 it writes is loaded straight back into rcgen; `rand` is only entropy.
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+# Certificate validity windows need minute precision (a five-minute backdate); rcgen already
+# depends on `time`, so this adds no build of its own.
+time = "0.3"
 # Upstream verification for intercepted requests. The public web PKI roots are enough: a host
 # this build cannot verify is tunnelled untouched instead of decrypted, which is the safe
 # direction for a corporate proxy or a pinned endpoint.

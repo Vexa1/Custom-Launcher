@@ -346,6 +346,52 @@ fn installing_twice_keeps_the_original_backups_and_reports_already() {
 }
 
 #[test]
+fn a_block_from_an_older_root_is_replaced_not_reported_as_present() {
+    let root = temp_dir("ca-old-root");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    let pristine = "# Roblox bundled roots\nsystem-root\n";
+    let relatives: Vec<String> = CA_BUNDLE_FILES.iter().map(|p| p.to_string()).collect();
+    // The real 0.5.110 tree: a pristine backup already exists, then its block was added.
+    store.backup(&app, VERSION, &relatives).expect("pristine backup");
+    const OLD_PEM: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBold-ecdsa-root\n-----END CERTIFICATE-----\n";
+    for relative in CA_BUNDLE_FILES {
+        fs::write(
+            app.join(relative),
+            format!("{pristine}\n{CA_BLOCK_BEGIN}\n{OLD_PEM}{CA_BLOCK_END}\n"),
+        )
+        .unwrap();
+    }
+    let status = ca_bundle_status(&app, Some(VERSION), &store, CA_PEM);
+    assert!(!status.installed(), "an older root is not this machine's root");
+    assert!(
+        status.files.iter().all(|f| f.present && !f.root_present),
+        "the marker is there, the current root is not"
+    );
+
+    let report = install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign)
+        .expect("replace");
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.added, 2, "a replacement counts as a write");
+    assert_eq!(report.already, 0);
+    assert!(report.resign.is_some(), "the bundle is re-signed");
+    for relative in CA_BUNDLE_FILES {
+        let text = fs::read_to_string(app.join(relative)).unwrap();
+        assert_eq!(text.matches(CA_BLOCK_BEGIN).count(), 1, "one block only");
+        assert!(!text.contains("MIIBold-ecdsa-root"), "the old root is gone");
+        assert!(ca_root_in_text(CA_PEM, &text));
+        assert_eq!(text.matches("system-root").count(), 1, "the rest is untouched");
+        assert_eq!(
+            fs::read_to_string(backup_path(&store, relative)).unwrap(),
+            pristine,
+            "the oldest backup is never overwritten"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn refuses_to_edit_while_roblox_is_running() {
     let root = temp_dir("ca-running");
     let app = fake_ca_bundle(&root);

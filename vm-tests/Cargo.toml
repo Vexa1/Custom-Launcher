@@ -25,6 +25,10 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # issuance are the shipping code, exercised over loopback in `tests/netproxy.rs`.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+# The real `src/netproxy/ca.rs` generates RSA-2048 keys with these two; ring cannot.
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+time = "0.3"
 webpki-roots = "1"
 # `src/ui/icons.rs` is compiled here too; it embeds and rasterizes the same official Lucide
 # SVGs the launcher ships, so the screenshots and icon coverage test exercise the real path.

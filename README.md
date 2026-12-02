@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.110
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.111
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -635,6 +635,30 @@ while tunnelled connections worked and the keychain said trusted).
 | **Launch without proxy** | A second button under **Play** on Game Details, shown whenever the proxy master switch is on. It asks for exactly one launch to skip routing, keyed to that place id and valid for two minutes; a normal Play clears any pending bypass. The routing is not changed in Settings. |
 | **Copy diagnostics** | Adds `Launch: place <id> — <method> (<proxy|no proxy>) — in-game: <yes|not seen> — closed: <reason> (<state>)` and the interception mode with its reason. Only the place id is recorded: never the URI, ticket, cookie or any address. |
 | **Not verified here** | This VM has no Mac and no Roblox client, so the actual join, `open --env` availability on 10.15.7, `launchctl` inheritance and the watcher against a real client are **not** proven by the build. The loopback tests prove the tunnelling and interception decisions; the release notes say what needs a real Mac. |
+
+### 2.8h A chain Roblox accepts (0.5.111)
+
+The listener presented a leaf whose subject was the authority's own name, so the OpenSSL inside
+the Roblox client read the depth-zero certificate as **self-signed** (error 18) before it ever
+looked at the chain: the handshake verified against the CA, then the client dropped it, and every
+intercepted connection ended with *peer closed connection without sending TLS close_notify*.
+
+| Piece | Behaviour |
+|---|---|
+| **Leaf subject** | `CN=<host>` plus `O=CREBLOX`, never the authority's `CN=CREBLOX Asset Proxy CA`. The issuer is still the authority, so the chain is unchanged and only the name that confused OpenSSL moved. |
+| **Keys** | RSA-2048 for the root and for every leaf. ring signs with RSA but cannot generate a key, and `aws-lc-rs` would have to compile C for the macOS target, so key generation is `rsa`'s and the PKCS#8 it writes is loaded back into rcgen/rustls through the same ring backend. One leaf key serves every host; the certificate binds the host, not its key. |
+| **Profile** | Root: `CN=CREBLOX Asset Proxy CA`, `O=CREBLOX`, `CA:TRUE` critical, `keyUsage` keyCertSign + cRLSign + digitalSignature critical, a subject key identifier, ten years. Leaf: `CN=<host>`, `O=CREBLOX`, issuer the root's exact subject, `CA:FALSE` critical, `keyUsage` digitalSignature + keyEncipherment critical, EKU serverAuth, its own subject key identifier and an authority key identifier naming the root's, 825 days. Both start five minutes in the past, so a Mac whose clock is slightly behind still sees them as valid. |
+| **Leaf reuse** | One leaf is cached per host and reused only while its CN, issuer and key identifiers still belong to the root this process serves; replacing the root drops the whole cache with it. |
+| **Version** | The client-facing side is capped at **TLS 1.2** by default, the version the Roblox client's bundled stack negotiates, so a handshake cannot land on a 1.3 path it has not been exercised against. The ceiling is the `proxy_tls_max` setting (`1.2` or `1.3`), and **Copy diagnostics** prints the value in force: `TLS: max TLS 1.2, ALPN http/1.1 only`. |
+| **ALPN** | `http/1.1` only. A client that also offers `h2` is answered with `http/1.1`, never with a framing this listener does not implement. |
+| **Allowlist** | `assetdelivery`, `assetgame`, `contentdelivery`, `data` and the `rbxcdn.com` CDN (including `fts.rbxcdn.com`) are decrypted; telemetry hosts are decrypted only to be blocked. Sign-in, `www`, `apis`, settings, games, users, avatar and every other startup host stay blind tunnels. |
+| **Root rotation** | The root's metadata is version 2, so a version 1 (ECDSA) root from 0.5.110 or earlier is replaced on the next start. Its keychain trust is dropped first, and trusting the new certificate removes any CREBLOX certificate already there, so exactly one root remains. **One approval is needed again:** Settings → Assets shows *Not trusted* until **Trust certificate** is pressed. The block inside Roblox's own CA files is refreshed on the next start while that switch is on (or with **Add CA to Roblox**). |
+| **Trust check** | Trust means the keychain holds *this machine's* certificate, compared by bytes, not merely one with the CREBLOX common name: an older root left in the keychain can no longer make the card say "Trusted". |
+| **Roblox CA files** | A CREBLOX block written for an older root is **replaced** by the current root (pristine backup kept, bundle re-signed, read back and verified) instead of being reported as already present, and interception stays pass-through until the root inside both files is this machine's. |
+| **Copy diagnostics: connection log** | The last 20 intercepted connections, newest last, each one line: the allowlisted `CONNECT` host and SNI, the handshake result (rustls' error and alert when it failed), TLS version, ALPN, requests served, plaintext **bytes after the handshake** in each direction, and who closed first (`client`, `upstream`, `timeout`, `proxy`). Only allowlisted host names are recorded — everything else prints `(not allowlisted)` — and no address, URI, query, cookie or body is ever copied. The log and the counters are cleared when the proxy starts. |
+| **Copy diagnostics: self-test** | A rustls client that trusts **only this machine's root** opens the listener, handshakes and sends one `GET /` to `assetdelivery.roblox.com`, so `Self-test: passed — HTTP 200 from assetdelivery.roblox.com over TLSv1_2, ALPN http/1.1, N bytes back` is evidence about the whole path rather than about a certificate. It runs on its own thread after the listener binds, so turning the proxy on never waits on the network, and the line stays in diagnostics while the proxy is off. |
+| **Test connection** | Names the negotiated version beside the leaf size: `TLS handshake with <host> succeeded (TLSv1_2, leaf N bytes, chain trusted for the host).` |
+| **Not verified here** | No Mac and no Roblox client in this VM, so the real handshake through the game's own TLS stack, the keychain approval and the bundle re-sign are **not** proven by the build. The loopback tests prove the leaf names, the RSA-2048 keys (modulus parsed from the SPKI), issuer-equals-root-subject, `CA:FALSE`, serverAuth and the SAN, the 1.2 negotiation, the rotation, the stale-block replacement, the connection log and the self-test. |
 
 ### 2.9 Shell, menu bar and integrations
 

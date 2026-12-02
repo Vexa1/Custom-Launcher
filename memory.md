@@ -647,4 +647,37 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    while a CREBLOX Play has neither reached `Playing` nor returned `AppAfterPlay`, and every close
    logs its reason and state to `log.txt`. Game Details gains **Launch without proxy** (one
    launch, keyed by place id, two-minute expiry) and diagnostics gained the launch method, place
-   id, in-game flag, close reason and interception mode. Real-Mac verification is still required.
+   id, in-game flag, close reason and interception mode.    Real-Mac verification is still required.
+
+10. **0.5.111 the chain Roblox accepts.** The leaf repeated the authority's subject
+    (`CN=CREBLOX Asset Proxy CA`), which OpenSSL reads as a self-signed depth-zero certificate
+    (error 18) before it builds the chain; interception ended with *peer closed connection
+    without sending TLS close_notify* while 110 connections had already been counted. Leaves are
+    now named after the host, every key is RSA-2048 (`rsa` generates, ring signs; `aws-lc-rs` is
+    not an option because it compiles C for the macOS target), and the client-facing listener is
+    capped at TLS 1.2 (`proxy_tls_max` in `settings.json` raises it to `1.3`; Copy diagnostics
+    prints the value in force) and offers ALPN `http/1.1` only. The asset allowlist gained
+    `contentdelivery.roblox.com` and an explicit `fts.rbxcdn.com` entry (the `rbxcdn.com` suffix
+    already covered it); every startup host stays a blind tunnel. The profile is the one a working local proxy uses: ten-year root with
+    `CA:TRUE`, keyCertSign/cRLSign/digitalSignature and a subject key identifier; 825-day leaves
+    with `CA:FALSE`, digitalSignature/keyEncipherment, serverAuth, a subject key identifier and
+    an authority key identifier naming the root; both backdated five minutes. The CA metadata is version 2, so a 0.5.110 root is replaced on the next
+    start: the old root's keychain trust is dropped before the new one is written, trusting the
+    new certificate removes any CREBLOX certificate already in the keychain, the user approves it
+    once, and the block inside Roblox's CA files is refreshed on the next start while the switch
+    is on (always exactly one CREBLOX block per file).
+    Trust is compared by certificate bytes rather than by common name, a CREBLOX block from an
+    older root is replaced instead of reported as present, `intercept_ready` requires the current
+    root in both files, and `Test connection` prints the negotiated version.
+    Interception is now observable in Copy diagnostics. A per-connection log keeps the last 20
+    sessions, newest last: the allowlisted `CONNECT` host and SNI (`(not allowlisted)` stands in
+    for anything else, so no address is ever written), the handshake result with rustls' error
+    and alert, the TLS version, ALPN, requests served, the plaintext bytes that moved *after*
+    the handshake in each direction, and who closed first (`client`, `upstream`, `timeout`,
+    `proxy`). The same block prints a built-in self-test: a rustls client trusting only this
+    machine's root opens the listener, handshakes and sends one `GET /`, so `Self-test: passed —
+    HTTP 200 from assetdelivery.roblox.com over TLSv1_2, ALPN http/1.1, N bytes back` is evidence
+    about the whole path. Both are reset when the proxy starts, and the self-test runs on its own
+    thread so enabling the proxy never waits on the network. A Linux `cargo check --target
+    x86_64-apple-darwin` also needs an Apple SDK header: a two-declaration `CommonCrypto` stub on
+    the include path plus zig's clang is enough for the type-check.

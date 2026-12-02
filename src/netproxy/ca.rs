@@ -21,8 +21,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, date_time_ymd,
+    ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
 };
+use rsa::RsaPrivateKey;
+use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+use time::{Duration as TimeSpan, OffsetDateTime};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 /// Common name macOS shows next to the certificate in Keychain Access.
@@ -31,13 +34,25 @@ pub const CA_CERT_FILE: &str = "creblox-proxy-ca.pem";
 pub const CA_KEY_FILE: &str = "creblox-proxy-ca.key";
 pub const CA_META_FILE: &str = "creblox-proxy-ca.json";
 
-/// Root lifetime. macOS rejects certificates valid for longer than 398 days.
-const CA_VALIDITY_DAYS: i64 = 397;
-/// Leaf lifetime. Short enough that a leaked leaf key stops being useful quickly, and well
-/// under the 398-day cap every Apple TLS stack enforces.
-pub const LEAF_VALIDITY_DAYS: i64 = 90;
-/// Replace the root before it expires, so the user is never surprised mid-session.
-const ROTATE_AFTER_SECS: u64 = 300 * 24 * 60 * 60;
+/// Root lifetime: ten years. Apple's 398-day cap applies to certificates issued under the roots
+/// macOS ships, not to a root the user installs, and a long root life is what keeps the one-time
+/// administrator approval from becoming an annual one.
+const CA_VALIDITY_DAYS: i64 = 3650;
+/// Leaf lifetime, 825 days: Roblox validates against its own CA file rather than Apple's policy,
+/// and this is the shape a working local proxy uses.
+pub const LEAF_VALIDITY_DAYS: i64 = 825;
+/// Every certificate starts a few minutes in the past, so a Mac whose clock is slightly behind
+/// still sees it as already valid.
+const BACKDATE_MINUTES: i64 = 5;
+/// Replace the root long before it expires, so the user is never surprised mid-session.
+const ROTATE_AFTER_SECS: u64 = 1_825 * 24 * 60 * 60;
+/// Bumped when the shape of what this module writes changes, so a root from an older program is
+/// replaced instead of reused. Version 2 (0.5.111) is RSA-2048, and its leaves name the host
+/// instead of repeating the authority's subject.
+const META_VERSION: u32 = 2;
+/// Every key this module writes is RSA-2048: the shortest key both ring and the TLS stack inside
+/// the Roblox client accept, and the one the intercepted handshakes were tested against.
+const RSA_BITS: usize = 2048;
 /// One entry per intercepted host; a real session touches a few dozen.
 const LEAF_CACHE_CAP: usize = 96;
 
@@ -78,6 +93,14 @@ pub struct CaStatus {
 
 /// One leaf certificate and its key, ready for rustls.
 pub struct Leaf {
+    /// The name the certificate was issued for: its CN and its only SAN.
+    host: String,
+    /// The root certificate it was signed under, byte for byte.
+    ///
+    /// A cached leaf is reused only while it was issued by the root this process serves. A root
+    /// replacement drops the whole cache with the old authority, and this check makes that
+    /// explicit: the leaf's CN, issuer and key identifiers all belong to that one root.
+    issuer: Vec<u8>,
     pub chain: Vec<CertificateDer<'static>>,
     pub key: PrivateKeyDer<'static>,
 }
@@ -98,6 +121,11 @@ pub struct Authority {
     key: KeyPair,
     /// Host to leaf, so one handshake per host is signed instead of one per connection.
     leaves: Mutex<HashMap<String, Arc<Leaf>>>,
+    /// One key for every leaf, made the first time a host is signed.
+    ///
+    /// A certificate, not its key, binds the host, so a shared key is enough; generating an
+    /// RSA key per host would put a keygen in the handshake path for every new host.
+    leaf_key: Mutex<Option<KeyPair>>,
 }
 
 impl std::fmt::Debug for Authority {
@@ -113,48 +141,14 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Civil date `days_from_now` days from today, as rcgen's `date_time_ymd` takes it.
-fn ymd(days_from_now: i64) -> (i32, u8, u8) {
-    let mut days = (now_secs() / 86_400) as i64 + days_from_now;
-    let mut year = 1970i32;
-    loop {
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let len = if leap { 366 } else { 365 };
-        if days < len {
-            break;
-        }
-        days -= len;
-        year += 1;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let months = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1u8;
-    for len in months {
-        if days < len {
-            break;
-        }
-        days -= len;
-        month = month.saturating_add(1);
-    }
-    (year, month, days as u8 + 1)
-}
-
-/// The validity window every certificate this module issues gets.
-fn validity(days: i64) -> ((i32, u8, u8), (i32, u8, u8)) {
-    (ymd(-1), ymd(days))
+/// The validity window every certificate this module issues gets: a few minutes in the past, so
+/// a slow clock cannot make it "not yet valid", and `days` into the future.
+fn validity(days: i64) -> (OffsetDateTime, OffsetDateTime) {
+    let now = OffsetDateTime::now_utc();
+    (
+        now - TimeSpan::minutes(BACKDATE_MINUTES),
+        now + TimeSpan::days(days),
+    )
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -170,14 +164,51 @@ fn dn() -> DistinguishedName {
     dn
 }
 
+/// The subject of a host leaf: the host itself.
+///
+/// This must never repeat the authority's subject. A depth-zero certificate whose subject equals
+/// its issuer is treated as self-signed by OpenSSL (error 18) before the chain is ever built,
+/// which is the `self-signed certificate` Roblox's bundled TLS stack reported while the chain
+/// itself was fine. The key that signs the leaf is the authority's; only the name is the host's.
+fn leaf_dn(host: &str) -> DistinguishedName {
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, host);
+    dn.push(DnType::OrganizationName, "CREBLOX");
+    dn
+}
+
+/// A fresh RSA-2048 key as PKCS#8, ready for rcgen to sign with.
+///
+/// ring can sign with RSA but cannot generate a key, and building aws-lc-rs for a macOS target
+/// from another host is not an option here, so the key is generated by `rsa` and loaded back
+/// through rcgen: RFC 5958 version 1, exactly the form ring accepts.
+fn rsa_key() -> Result<KeyPair, String> {
+    let mut rng = rand::rngs::OsRng;
+    let private =
+        RsaPrivateKey::new(&mut rng, RSA_BITS).map_err(|e| format!("RSA-{RSA_BITS} key: {e}"))?;
+    let pem = private
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| format!("RSA key encoding: {e}"))?;
+    KeyPair::from_pem(pem.as_str()).map_err(|e| format!("RSA key: {e}"))
+}
+
 fn ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     params.distinguished_name = dn();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    // digitalSignature beside the signing usages: the TLSA/OSCP style verifiers that demand it
+    // accept the root, and it costs nothing for a certificate that only ever signs.
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    // rcgen always writes a SubjectKeyIdentifier, derived with this method. The leaf's
+    // AuthorityKeyIdentifier is derived from the same key, so the two point at each other.
+    params.key_identifier_method = KeyIdMethod::Sha256;
     let (from, until) = validity(CA_VALIDITY_DAYS);
-    params.not_before = date_time_ymd(from.0, from.1, from.2);
-    params.not_after = date_time_ymd(until.0, until.1, until.2);
+    params.not_before = from;
+    params.not_after = until;
     params
 }
 
@@ -195,7 +226,7 @@ impl Authority {
         ) {
             let fresh = serde_json::from_str::<Meta>(&meta_text)
                 .ok()
-                .filter(|m| m.version == 1)
+                .filter(|m| m.version == META_VERSION)
                 .map(|m| now_secs().saturating_sub(m.created_at) < ROTATE_AFTER_SECS)
                 .unwrap_or(false);
             if fresh {
@@ -210,7 +241,7 @@ impl Authority {
         }
         let authority = Self::create(dir)?;
         let meta = Meta {
-            version: 1,
+            version: META_VERSION,
             created_at: now_secs(),
         };
         if let Ok(text) = serde_json::to_string(&meta) {
@@ -238,11 +269,12 @@ impl Authority {
             issuer,
             key,
             leaves: Mutex::new(HashMap::new()),
+            leaf_key: Mutex::new(None),
         })
     }
 
     fn create(dir: &Path) -> Result<Self, String> {
-        let key = KeyPair::generate().map_err(|e| format!("root key: {e}"))?;
+        let key = rsa_key()?;
         let key_pem = key.serialize_pem();
         let cert = ca_params()
             .self_signed(&key)
@@ -256,39 +288,56 @@ impl Authority {
             issuer: cert,
             key,
             leaves: Mutex::new(HashMap::new()),
+            leaf_key: Mutex::new(None),
         })
     }
 
     /// A leaf for one host, signed by this root. Cached per host.
     pub fn leaf(&self, host: &str) -> Result<Arc<Leaf>, String> {
-        if let Ok(cache) = self.leaves.lock() {
-            if let Some(leaf) = cache.get(host) {
+        let mut cache = self.leaves.lock().map_err(|_| "leaf cache".to_string())?;
+        if let Some(leaf) = cache.get(host) {
+            if leaf.host == host && leaf.issuer.as_slice() == self.cert_der.as_ref() {
                 return Ok(Arc::clone(leaf));
             }
         }
-        let key = KeyPair::generate().map_err(|e| format!("leaf key: {e}"))?;
+        let mut slot = self.leaf_key.lock().map_err(|_| "leaf key".to_string())?;
+        if slot.is_none() {
+            *slot = Some(rsa_key()?);
+        }
+        let key = slot.as_ref().ok_or("leaf key")?;
         let mut params =
             CertificateParams::new(vec![host.to_string()]).map_err(|e| format!("leaf: {e}"))?;
-        params.distinguished_name = dn();
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.distinguished_name = leaf_dn(host);
+        // CA:FALSE, written explicitly and critical, rather than omitted entirely.
+        params.is_ca = IsCa::ExplicitNoCa;
+        // digitalSignature for ECDHE_RSA and keyEncipherment for the RSA key exchange: the two
+        // usages a TLS server certificate is expected to carry.
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_identifier_method = KeyIdMethod::Sha256;
+        // An AuthorityKeyIdentifier naming the root's key identifier, which is what lets a
+        // verifier pick the right issuer out of a CA file holding hundreds of roots.
+        params.use_authority_key_identifier_extension = true;
         let (from, until) = validity(LEAF_VALIDITY_DAYS);
-        params.not_before = date_time_ymd(from.0, from.1, from.2);
-        params.not_after = date_time_ymd(until.0, until.1, until.2);
+        params.not_before = from;
+        params.not_after = until;
         let cert = params
-            .signed_by(&key, &self.issuer, &self.key)
+            .signed_by(key, &self.issuer, &self.key)
             .map_err(|e| format!("leaf: {e}"))?;
         let leaf = Arc::new(Leaf {
+            host: host.to_string(),
+            issuer: self.cert_der.as_ref().to_vec(),
             chain: vec![cert.der().clone(), self.cert_der.clone()],
             key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
         });
-        if let Ok(mut cache) = self.leaves.lock() {
-            if cache.len() >= LEAF_CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(host.to_string(), Arc::clone(&leaf));
+        drop(slot);
+        if cache.len() >= LEAF_CACHE_CAP {
+            cache.clear();
         }
+        cache.insert(host.to_string(), Arc::clone(&leaf));
         Ok(leaf)
     }
 
@@ -311,6 +360,36 @@ fn pem_certificate_der(pem: &str) -> Option<CertificateDer<'static>> {
         .collect();
     let der = base64_decode(&bytes)?;
     Some(CertificateDer::from(der))
+}
+
+/// Every certificate body in a PEM document, whitespace removed, so a saved file and a
+/// `security find-certificate -p` listing (which wraps at 64 columns) compare equal.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pem_block_bodies(pem: &str) -> Vec<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let Some(end) = after.find(END) else { break };
+        let body: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        if !body.is_empty() {
+            out.push(body);
+        }
+        rest = &after[end + END.len()..];
+    }
+    out
+}
+
+/// Whether a `security find-certificate -p` listing holds the certificate in `cert_pem` itself,
+/// rather than another certificate that happens to share the same common name.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn listing_holds(cert_pem: &str, listing: &str) -> bool {
+    let Some(ours) = pem_block_bodies(cert_pem).into_iter().next() else {
+        return false;
+    };
+    pem_block_bodies(listing).iter().any(|body| *body == ours)
 }
 
 /// Standard base64, kept here so the app does not need a crate only for a PEM header.
@@ -398,21 +477,36 @@ pub struct SystemKeychain {
 #[cfg(target_os = "macos")]
 impl Keychain for SystemKeychain {
     fn trusted(&self) -> Result<bool, String> {
+        // The keychain can hold more than one certificate with our common name: a root from an
+        // older build stays behind when the root is replaced. Presence is therefore not proof,
+        // and reporting it as trust is how a card says "Trusted" for a certificate that is not
+        // the one being served. The certificate macOS holds has to be this machine's current one.
+        let Ok(saved) = fs::read_to_string(&self.cert_path) else {
+            return Ok(false);
+        };
         let out = std::process::Command::new("/usr/bin/security")
             .args([
                 "find-certificate",
                 "-c",
                 CA_COMMON_NAME,
+                "-p",
                 "/Library/Keychains/System.keychain",
             ])
             .output()
             .map_err(|e| format!("security could not run: {e}"))?;
-        Ok(out.status.success())
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let listing = String::from_utf8_lossy(&out.stdout);
+        Ok(listing_holds(&saved, &listing))
     }
 
     fn install(&self, cert_path: &Path) -> Result<(), String> {
+        // Any CREBLOX root already in the keychain is removed first, so the keychain ends up with
+        // exactly the certificate this build serves: after a root replacement the old one would
+        // otherwise stay trusted beside the new one, and only the new one has a key on this Mac.
         let script = "on run argv
-do shell script \"/usr/bin/security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain \" & quoted form of item 1 of argv with administrator privileges
+do shell script \"for i in 1 2 3 4; do /usr/bin/security delete-certificate -c 'CREBLOX Asset Proxy CA' /Library/Keychains/System.keychain >/dev/null 2>&1 || break; done; /usr/bin/security add-trusted-cert -d -r trustRoot -p ssl -k /Library/Keychains/System.keychain \" & quoted form of item 1 of argv with administrator privileges
 end run";
         let out = std::process::Command::new("/usr/bin/osascript")
             .args(["-e", script, &cert_path.display().to_string()])
@@ -496,6 +590,35 @@ pub fn status(data_dir: &Path, keychain: &dyn Keychain) -> CaStatus {
             removal_failed: false,
             error: Some(e),
         },
+    }
+}
+
+/// Whether the saved root was written by an older program, so the next
+/// [`Authority::load_or_create`] will replace it.
+pub fn root_is_stale(dir: &Path) -> bool {
+    if !dir.join(CA_CERT_FILE).is_file() {
+        return false;
+    }
+    match fs::read_to_string(dir.join(CA_META_FILE)) {
+        Ok(text) => serde_json::from_str::<Meta>(&text)
+            .map(|meta| meta.version != META_VERSION)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// Removes a trusted root that this build is about to replace.
+///
+/// Once the new root is written the old private key is gone, so a certificate still trusted in the
+/// keychain can never sign again and only makes the trust state ambiguous. Call this before
+/// [`Authority::load_or_create`], while the old certificate is still the one on disk. A refused or
+/// failed removal is not fatal: installing the new certificate removes the old one as well.
+pub fn retire_stale_root(dir: &Path, keychain: &dyn Keychain) {
+    if !root_is_stale(dir) {
+        return;
+    }
+    if keychain.trusted().unwrap_or(false) {
+        let _ = keychain.remove();
     }
 }
 
