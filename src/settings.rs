@@ -177,6 +177,18 @@ pub struct Settings {
     /// Scheduling priority requested for the Roblox game process. The exact nice value in
     /// `process_priority` is applied; a refusal is shown, never replaced with another value.
     pub roblox_priority: crate::process_priority::ProcessPriority,
+    /// Master switch for the asset proxy. Off means no listener, no thread and no socket.
+    pub proxy_enabled: bool,
+    /// `env` (launch variables, the default) or `system` (networksetup fallback).
+    pub proxy_method: String,
+    /// Loopback port. 58444 on purpose: Fleasion uses 58443, and both may run.
+    pub proxy_port: u16,
+    /// Block Roblox telemetry hosts while the proxy is on.
+    pub proxy_telemetry_block: bool,
+    /// Keep the bounded in-memory capture list.
+    pub proxy_capture: bool,
+    /// Also write captured assets to a capped disk cache (off by default).
+    pub proxy_capture_disk: bool,
 }
 
 impl Settings {
@@ -316,6 +328,12 @@ impl Default for Settings {
             matchmaker_max_ping: None,
             matchmaker_skip: Vec::new(),
             roblox_priority: crate::process_priority::ProcessPriority::Default,
+            proxy_enabled: false,
+            proxy_method: "env".to_string(),
+            proxy_port: crate::netproxy::DEFAULT_PORT,
+            proxy_telemetry_block: false,
+            proxy_capture: false,
+            proxy_capture_disk: false,
         }
     }
 }

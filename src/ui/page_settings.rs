@@ -1102,6 +1102,16 @@ impl Creblox {
                 if !self.assets.loaded && !self.assets.busy {
                     self.refresh_bundle_state();
                 }
+                if !self.assets.proxy_loaded {
+                    self.assets.proxy_loaded = true;
+                    if self.settings.proxy_enabled {
+                        self.proxy_apply();
+                    } else {
+                        self.refresh_proxy_status(true);
+                    }
+                } else {
+                    self.refresh_proxy_status(false);
+                }
                 self.settings_assets_card(ui);
             }
             });
@@ -2180,7 +2190,341 @@ impl Creblox {
     /// Settings -> Assets -> Roblox bundle safety. This is the inspection and repair surface
     /// for the backup service: it shows the detected bundle, its signature and the backups
     /// for the installed version, and can restore or re-sign. It never edits the bundle.
+    /// Settings -> Assets -> Asset proxy.
+    ///
+    /// The master switch, the routing method, the certificate lifecycle and the diagnostics
+    /// card all live here. Every button hands its work to a worker thread; this function only
+    /// draws the last snapshot and sends one message.
+    fn settings_asset_proxy_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut save = false;
+        let mut apply = false;
+        let mut action: Option<(crate::netproxy::Action, &'static str)> = None;
+        let mut copy_diagnostics = false;
+        let status = self.assets.proxy.clone();
+        let method = crate::netproxy::RoutingMethod::from_key(&self.settings.proxy_method);
+
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Asset proxy").size(17.0).strong());
+            small_text(
+                ui,
+                "Routes Roblox's asset and telemetry hosts through 127.0.0.1 so a later release \
+                 can inspect or replace them. This release passes them through untouched and \
+                 counts them; every other connection is tunnelled byte for byte. Off by \
+                 default: no listener, no thread, no open socket."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+
+            let toggle = ui.checkbox(
+                &mut self.settings.proxy_enabled,
+                "Enable the asset proxy",
+            );
+            if toggle.changed() {
+                save = true;
+                apply = true;
+            }
+
+            if self.settings.proxy_enabled {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Routing").size(13.0).strong());
+                small_text(
+                    ui,
+                    "How Roblox is pointed at the listener. The default changes nothing \
+                     outside the launched game."
+                        .to_string(),
+                );
+                for option in [
+                    crate::netproxy::RoutingMethod::EnvProxy,
+                    crate::netproxy::RoutingMethod::SystemProxy,
+                ] {
+                    if ui
+                        .radio(method == option, option.label())
+                        .on_hover_text(option.hint())
+                        .clicked()
+                        && method != option
+                    {
+                        self.settings.proxy_method = option.key().to_string();
+                        save = true;
+                    }
+                }
+                small_text(ui, method.hint().to_string());
+                small_text(
+                    ui,
+                    format!(
+                        "Listener: 127.0.0.1:{} (loopback only)",
+                        self.settings.proxy_port
+                    ),
+                );
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Certificate").size(13.0).strong());
+                if method == crate::netproxy::RoutingMethod::SystemProxy {
+                    small_text(
+                        ui,
+                        "The system proxy is only changed while Roblox launches or runs. The \
+                         previous settings are saved first and put back when it exits, when \
+                         CREBLOX quits, and at the next start if CREBLOX crashed."
+                            .to_string(),
+                    );
+                }
+                let ca = status.as_ref().map(|s| s.ca.clone()).unwrap_or_default();
+                let trust_color = match ca.trust {
+                    crate::netproxy::ca::Trust::Trusted => GREEN,
+                    crate::netproxy::ca::Trust::Untrusted | crate::netproxy::ca::Trust::Unknown => {
+                        ORANGE
+                    }
+                    crate::netproxy::ca::Trust::Absent => p.muted,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Certificate: {}", ca.trust.label()))
+                            .size(12.5)
+                            .strong()
+                            .color(crate::theme::text_ink(ui, trust_color)),
+                    );
+                    if let Some(error) = ca.error.as_ref() {
+                        ui.label(
+                            RichText::new(error)
+                                .size(11.5)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                        );
+                    }
+                });
+                small_text(
+                    ui,
+                    "A root certificate is generated on this Mac and its key never leaves \
+                     the CREBLOX folder. Trusting it needs your administrator password because \
+                     macOS stores that trust in the System keychain."
+                        .to_string(),
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    let trusted = ca.trust == crate::netproxy::ca::Trust::Trusted;
+                    if !trusted
+                        && ui
+                            .add_enabled(!self.assets.proxy_busy, egui::Button::new("Trust certificate..."))
+                            .clicked()
+                    {
+                        self.assets.proxy_confirm_cert = true;
+                    }
+                    if ca.cert_path.is_some()
+                        && ui
+                            .add_enabled(
+                                !self.assets.proxy_busy,
+                                egui::Button::new("Remove certificate"),
+                            )
+                            .clicked()
+                    {
+                        action = Some((
+                            crate::netproxy::Action::RemoveCertificate,
+                            "remove certificate",
+                        ));
+                    }
+                });
+
+                if self.assets.proxy_confirm_cert {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.surface_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            crate::theme::text_ink(ui, ORANGE).gamma_multiply(0.55),
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "Let macOS trust the CREBLOX certificate for SSL?",
+                                )
+                                .size(12.5)
+                                .strong(),
+                            );
+                            small_text(
+                                ui,
+                                "macOS will ask for your administrator password and add \
+                                 'CREBLOX Asset Proxy CA' to the System keychain, trusted for \
+                                 SSL only. Continue only if you started this yourself. The \
+                                 certificate is removed when you turn the proxy off."
+                                    .to_string(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Continue to the admin prompt").clicked() {
+                                    self.assets.proxy_confirm_cert = false;
+                                    action = Some((
+                                        crate::netproxy::Action::TrustCertificate,
+                                        "trust certificate",
+                                    ));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.assets.proxy_confirm_cert = false;
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Diagnostics").size(13.0).strong());
+                match status.as_ref() {
+                    Some(status) => {
+                        let state = if status.running {
+                            ("running", GREEN)
+                        } else {
+                            ("off", p.muted)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Listener {}: {}",
+                                if status.port == 0 {
+                                    self.settings.proxy_port.to_string()
+                                } else {
+                                    status.port.to_string()
+                                },
+                                state.0
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(crate::theme::text_ink(ui, state.1)),
+                        );
+                        small_text(ui, status.traffic_line());
+                        small_text(
+                            ui,
+                            format!(
+                                "System proxy: {}",
+                                if status.system.applied {
+                                    format!(
+                                        "changed for {} service(s), listener {}",
+                                        status.system.services,
+                                        if status.system.reachable {
+                                            "reachable"
+                                        } else {
+                                            "NOT reachable"
+                                        }
+                                    )
+                                } else {
+                                    "unchanged".to_string()
+                                }
+                            ),
+                        );
+                        if status.fleasion {
+                            ui.label(
+                                RichText::new(
+                                    "Fleasion is running. CREBLOX leaves the routing alone so \
+                                     the two do not fight over it.",
+                                )
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                            );
+                        }
+                        if let Some(error) = status.stats.last_error.as_ref() {
+                            ui.label(
+                                RichText::new(format!("Last error: {error}"))
+                                    .size(12.0)
+                                    .color(crate::theme::text_ink(ui, RED)),
+                            );
+                        }
+                        if let Some(note) = status.notice.as_ref() {
+                            ui.label(
+                                RichText::new(note)
+                                    .size(12.0)
+                                    .color(crate::theme::text_ink(ui, ORANGE)),
+                            );
+                        }
+                    }
+                    None => {
+                        small_text(
+                            ui,
+                            if self.assets.proxy_busy {
+                                "Reading the listener and certificate...".to_string()
+                            } else {
+                                "No reading yet. This card refreshes itself when the section \
+                                 opens and after every action."
+                                    .to_string()
+                            },
+                        );
+                    }
+                }
+
+                if self.assets.proxy_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        small_text(ui, "Working off the UI thread...".to_string());
+                    });
+                }
+                if let Some(error) = self.assets.proxy_error.as_ref() {
+                    ui.label(
+                        RichText::new(error)
+                            .size(12.0)
+                            .color(crate::theme::text_ink(ui, RED)),
+                    );
+                }
+                if let Some(result) = self.assets.proxy_result.as_ref() {
+                    ui.label(
+                        RichText::new(result)
+                            .size(12.0)
+                            .color(crate::theme::text_ink(ui, GREEN)),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.assets.proxy_busy && status.as_ref().is_some_and(|s| s.running),
+                            egui::Button::new("Test connection"),
+                        )
+                        .clicked()
+                    {
+                        action = Some((crate::netproxy::Action::TestConnection, "test"));
+                    }
+                    if ui
+                        .add_enabled(!self.assets.proxy_busy, egui::Button::new("Copy diagnostics"))
+                        .clicked()
+                    {
+                        copy_diagnostics = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.assets.proxy_busy,
+                            egui::Button::new("Repair network settings"),
+                        )
+                        .clicked()
+                    {
+                        action = Some((crate::netproxy::Action::RepairNetwork, "repair"));
+                    }
+                });
+                small_text(
+                    ui,
+                    "If the diagnostics say no Roblox traffic was seen, the game ignored the \
+                     launch variables: switch Routing to System proxy and launch again."
+                        .to_string(),
+                );
+            }
+        });
+
+        if save {
+            save_settings(&self.settings);
+        }
+        if apply {
+            self.proxy_apply();
+        }
+        if copy_diagnostics {
+            let text = crate::netproxy::controller().diagnostics(method);
+            ui.ctx().copy_text(text);
+            self.assets.proxy_result =
+                Some("Diagnostics copied to the clipboard (addresses redacted).".to_string());
+        }
+        if let Some((action, label)) = action {
+            self.proxy_action(action, label);
+        }
+    }
+
     fn settings_assets_card(&mut self, ui: &mut egui::Ui) {
+        self.settings_asset_proxy_card(ui);
+        ui.add_space(12.0);
         let p = pal(ui);
         let mut refresh = false;
         let mut restore = false;

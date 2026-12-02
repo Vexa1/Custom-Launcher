@@ -851,6 +851,10 @@ pub enum Msg {
         crate::roblox_bundle::BundleAction,
         Result<crate::roblox_bundle::BundleOutcome, String>,
     ),
+    /// The asset proxy card was read: listener, certificate and counters.
+    ProxyStatus(Box<crate::netproxy::Status>),
+    /// A proxy button finished on the worker thread. The label names what was done.
+    ProxyActionDone(&'static str, Result<String, String>),
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),

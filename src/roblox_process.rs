@@ -3,6 +3,7 @@ use crate::api::{enc, post_csrf};
 use crate::auth::data_dir;
 use crate::auth::load_settings;
 use crate::log_tail::TailFollower;
+use crate::settings::Settings;
 use crate::types::Msg;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -917,6 +918,24 @@ pub fn close_tray_roblox_processes() -> usize {
     closed
 }
 
+/// A cheap existence check for the proxy watchdog: one `pgrep`, no log parsing.
+///
+/// Used only while a system-proxy route is applied, to decide whether Roblox actually started.
+pub fn roblox_running_quick() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "RobloxPlayer"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn kill_all_roblox_processes() -> usize {
     let (procs, _) = enumerate_roblox_processes();
     let mut closed = 0;
@@ -993,6 +1012,7 @@ pub fn start_roblox_watcher(
                 if last_sent_procs != Some(false) {
                     last_sent_procs = Some(false);
                     let _ = tx.send(Msg::RobloxProcesses(false));
+                    crate::netproxy::roblox_running(false);
                     ctx.request_repaint();
                 }
                 // Nothing is running: poll once a second to keep idle CPU low. A launch
@@ -1208,6 +1228,7 @@ pub fn start_roblox_watcher(
                         if notified_kill_pids.insert(p.pid) {
                             let _ = tx.send(Msg::RobloxBackgroundKilled { pid: p.pid });
                             let _ = tx.send(Msg::RobloxAppClosed);
+                            crate::netproxy::roblox_running(false);
                             ctx.request_repaint();
                         }
                     }
@@ -1278,6 +1299,7 @@ pub fn start_roblox_watcher(
             if last_sent_procs != Some(true) {
                 last_sent_procs = Some(true);
                 let _ = tx.send(Msg::RobloxProcesses(true));
+                crate::netproxy::roblox_running(true);
                 ctx.request_repaint();
             }
             if last_sent_session != Some(active_playing_place) {
@@ -1312,18 +1334,25 @@ pub fn launch_from_uri(uri: &str, preclean_tray: bool) -> Result<(), String> {
     }
     let player =
         find_player().ok_or("Roblox is not installed. Install it once from roblox.com first.")?;
-    spawn_player(&player, uri, settings.multi_instance).map_err(|e| e.to_string())?;
+    spawn_player(&player, uri, settings.multi_instance, &settings).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_player(player: &Path, uri: &str, multi_instance: bool) -> std::io::Result<()> {
-    // Hand the roblox-player: URL to the official Roblox app through
-    // LaunchServices. Target the app explicitly when possible so a browser
-    // that grabbed the URL scheme cannot intercept the launch.
+fn spawn_player(
+    player: &Path,
+    uri: &str,
+    multi_instance: bool,
+    settings: &Settings,
+) -> std::io::Result<()> {
+    // Hand the roblox-player: URL to the official Roblox app through LaunchServices. `open -n`
+    // asks for a second copy instead of raising the running one.
     //
-    // `open -n` asks LaunchServices for a second copy of the app instead of raising the
-    // running one, which is what makes a second account possible.
+    // When the asset proxy is on, the variables go with the launch (`open --env`, which is how
+    // Fleasion routes on macOS too). If this macOS cannot pass them, the player binary is
+    // started directly, which inherits them; if that fails, a plain launch still works and the
+    // proxy simply sees no traffic.
+    let routing = crate::netproxy::prepare_launch(settings);
     let discovered = player
         .parent()
         .and_then(|p| p.parent())
@@ -1336,6 +1365,9 @@ fn spawn_player(player: &Path, uri: &str, multi_instance: bool) -> std::io::Resu
         if multi_instance {
             cmd.arg("-n");
         }
+        for (key, value) in &routing.env {
+            cmd.arg("--env").arg(format!("{key}={value}"));
+        }
         let ok = cmd
             .arg("-a")
             .arg(&app)
@@ -1347,6 +1379,16 @@ fn spawn_player(player: &Path, uri: &str, multi_instance: bool) -> std::io::Resu
             return Ok(());
         }
     }
+    if !routing.env.is_empty() {
+        let mut cmd = Command::new(player);
+        cmd.arg(uri)
+            .envs(routing.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    // Nothing was started: put a system-proxy route back before returning the error.
+    crate::netproxy::roblox_running(false);
     let mut cmd = Command::new("/usr/bin/open");
     if multi_instance {
         cmd.arg("-n");
@@ -1355,10 +1397,21 @@ fn spawn_player(player: &Path, uri: &str, multi_instance: bool) -> std::io::Resu
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_player(player: &Path, uri: &str, _multi_instance: bool) -> std::io::Result<()> {
-    // Windows already allows a new player process per spawn; Roblox's own singleton
-    // check is inside the client, so there is nothing else to do here.
-    Command::new(player).arg(uri).spawn().map(|_| ())
+fn spawn_player(
+    player: &Path,
+    uri: &str,
+    _multi_instance: bool,
+    settings: &Settings,
+) -> std::io::Result<()> {
+    // Windows already allows a new player process per spawn; Roblox's own singleton check is
+    // inside the client, so there is nothing else to do here. The proxy variables are inherited
+    // by the child when the asset proxy is on.
+    let routing = crate::netproxy::prepare_launch(settings);
+    Command::new(player)
+        .arg(uri)
+        .envs(routing.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .spawn()
+        .map(|_| ())
 }
 
 pub fn build_place_launcher_url(

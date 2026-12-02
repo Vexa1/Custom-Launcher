@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.102
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.103
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -579,6 +579,25 @@ No content override ships in 0.5.102. The card shows the detected bundle, its si
 backups for the current Roblox version and the integrity report, and offers **Restore backups**
 and **Re-sign Roblox.app** when there is something to do. The opt-in local content browser with
 preview follows in the next release and calls this service before writing.
+
+### 2.8e Asset proxy (Settings → Assets)
+
+**Settings → Assets → Asset proxy** is the first card in the Assets section, above **Roblox
+bundle safety**. It is off by default: while the master switch is off there is no listener, no
+proxy thread and no open socket.
+
+| Piece | Behaviour |
+|---|---|
+| **Routing** | **Launch with proxy** is the default: Roblox is started once with the conventional proxy variables aimed at `127.0.0.1:58444`, the same method Fleasion v2.4 made its macOS default. Nothing outside that process changes, so there is no system state to restore. **System proxy** is the fallback: `networksetup` points every enabled service at the listener, but only while Roblox launches or runs. |
+| **Save and restore** | Before the first `networksetup` change the previous values for every service are written to `asset-proxy/system-proxy-restore.json`. They go back when Roblox exits, when the proxy is turned off, when CREBLOX quits, and at the next start if CREBLOX crashed. A watchdog restores them at once if the listener stops answering, or if Roblox never starts. **Repair network settings** also turns off a loopback proxy left behind by another tool when its port is closed. |
+| **Certificate** | One root certificate per machine (`CREBLOX Asset Proxy CA`) plus a leaf issued on demand for each host. The key lives at `~/Library/Application Support/CREBLOX/asset-proxy/creblox-proxy-ca.key` with mode 0600 and never leaves the Mac. Trusting it is a separate, explicit step: the card warns first, then macOS asks for an administrator password and stores the root in the System keychain, trusted for SSL only. **Remove certificate** runs on request and when the proxy is turned off; if macOS still trusts it afterwards, the card says so. |
+| **Scope** | Only Roblox asset and telemetry hosts are decrypted. Every other `CONNECT` is a blind tunnel. For a Roblox host the upstream TLS handshake is completed before anything is decrypted; if it fails (a pinned certificate, a corporate proxy, an unexpected protocol) the connection is tunnelled once, with no retry and no downgrade. |
+| **Diagnostics** | The card shows the listener, routing method, system-proxy state, certificate state, requests seen (intercepted vs tunnelled vs blocked), the last error and a note. **Test connection** asks the listener for a Roblox asset host; **Copy diagnostics** copies a redacted report (no addresses, no query strings, no tokens) and says "no Roblox traffic seen yet" until a launch reaches it. |
+| **Not in this release** | No telemetry blocking, no capture list and no replace/strip rules yet; those are the next releases. 0.5.103 does not modify `Roblox.app` at all. |
+
+`open --env` is the launch path; if a particular macOS build refuses that flag, the player
+binary is started directly so it still inherits the variables. If Roblox ignores the variables
+entirely, the diagnostics say no traffic was seen and **System proxy** is the fallback.
 
 ### 2.9 Shell, menu bar and integrations
 

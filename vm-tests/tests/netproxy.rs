@@ -1,0 +1,949 @@
+//! Loopback tests for the real asset-proxy code in `src/netproxy/`.
+//!
+//! Everything here runs on the build host: the listener binds `127.0.0.1`, the next hop is a
+//! local TLS server the test starts, and the certificate authority is the same code the app
+//! ships. That covers the CONNECT tunnel, the decision to decrypt or tunnel, the pinned/failed
+//! handshake fallback, certificate issuance, the replace/strip rules and the system-proxy
+//! save/restore logic (against a fake network backend, because no VM has `networksetup`).
+
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use creblox_vm_tests::netproxy::ca::{self, Authority, FakeKeychain};
+use creblox_vm_tests::netproxy::capture;
+use creblox_vm_tests::netproxy::http;
+use creblox_vm_tests::netproxy::route::{self, Backend, Endpoint, Saved};
+use creblox_vm_tests::netproxy::rules::{self, Action, AssetKind, Rule, RuleSet};
+use creblox_vm_tests::netproxy::server::{self, Config, Dialer, Shared};
+use creblox_vm_tests::netproxy::RoutingMethod;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+
+fn unique_dir(name: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("creblox-netproxy-{name}-{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// A TLS server that answers one request per connection with fixed bytes and counts how many
+/// times it was actually asked.
+struct TlsUpstream {
+    port: u16,
+    asks: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TlsUpstream {
+    fn start(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>, response: Vec<u8>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("upstream bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("upstream addr").port();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("upstream tls config");
+        let config = Arc::new(config);
+        let response = Arc::new(response);
+        let asks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_asks = Arc::clone(&asks);
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let config = Arc::clone(&config);
+                        let response = Arc::clone(&response);
+                        let asks = Arc::clone(&thread_asks);
+                        thread::spawn(move || {
+                            let Ok(conn) = ServerConnection::new(config) else {
+                                return;
+                            };
+                            let mut tls = rustls::StreamOwned::new(conn, stream);
+                            let mut reader = BufReader::new(&mut tls);
+                            if http::read_head(&mut reader).ok().flatten().is_some() {
+                                asks.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = tls.write_all(&response);
+                            let _ = tls.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            asks,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn asks(&self) -> usize {
+        self.asks.load(Ordering::Relaxed)
+    }
+
+    fn addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+}
+
+impl Drop for TlsUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A plain TCP echo server, for the tunnel test.
+struct EchoServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl EchoServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("echo bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("echo addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 64];
+                            if let Ok(n) = stream.read(&mut buf) {
+                                let _ = stream.write_all(&buf[..n]);
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for EchoServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Points every host at one local address. The listener cannot resolve the real asset hosts in
+/// a CI sandbox, and a test must never reach the network anyway.
+struct FixedDialer {
+    host: String,
+    addr: SocketAddr,
+}
+
+impl Dialer for FixedDialer {
+    fn dial(&self, host: &str, _port: u16) -> std::io::Result<TcpStream> {
+        if host != self.host {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the test dialer only knows one host",
+            ));
+        }
+        TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+    }
+}
+
+struct TestProxy {
+    port: u16,
+    shared: Arc<Shared>,
+}
+
+impl TestProxy {
+    fn start(
+        dir: &Path,
+        config: Config,
+        rule_set: RuleSet,
+        host: &str,
+        upstream: SocketAddr,
+    ) -> Self {
+        let ca = Arc::new(Authority::load_or_create(dir).expect("test ca"));
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.cert_der()).expect("trust the test upstream");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("proxy bind");
+        let port = listener.local_addr().expect("proxy addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let shared = Arc::new(Shared::with_network(
+            ca,
+            dir.to_path_buf(),
+            config,
+            rule_set,
+            Arc::new(roots),
+            Arc::new(FixedDialer {
+                host: host.to_string(),
+                addr: upstream,
+            }),
+        ));
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.listening = true;
+        }
+        let accept = Arc::clone(&shared);
+        thread::spawn(move || server::accept_loop(listener, accept));
+        Self { port, shared }
+    }
+
+    fn stats(&self) -> server::Stats {
+        self.shared.stats()
+    }
+}
+
+impl Drop for TestProxy {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Sends `CONNECT`, then completes TLS with the proxy's own certificate.
+fn connect_through_proxy(
+    proxy_port: u16,
+    authority: &str,
+    sni: &str,
+    roots: &RootCertStore,
+) -> Option<rustls::StreamOwned<ClientConnection, TcpStream>> {
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port)).ok()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
+    write!(
+        tcp,
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+    )
+    .ok()?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if tcp.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        head.push(byte[0]);
+        if head.len() > 512 {
+            return None;
+        }
+    }
+    if !String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let conn = ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from(sni.to_string()).ok()?,
+    )
+    .ok()?;
+    Some(rustls::StreamOwned::new(conn, tcp))
+}
+
+/// Reads a whole HTTP/1 response: status and body.
+fn read_response(stream: &mut rustls::StreamOwned<ClientConnection, TcpStream>) -> (u16, Vec<u8>) {
+    let mut all = Vec::new();
+    let _ = stream.read_to_end(&mut all);
+    let split = all
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(all.len());
+    let head = String::from_utf8_lossy(&all[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, all[split..].to_vec())
+}
+
+fn client_roots(dir: &Path) -> RootCertStore {
+    let ca_pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE)).expect("ca pem");
+    let pem_bytes = ca_pem.into_bytes();
+    let mut roots = RootCertStore::empty();
+    let mut cursor = std::io::Cursor::new(pem_bytes);
+    for der in rustls_pem_certificates(&mut cursor) {
+        roots.add(der).expect("add root");
+    }
+    assert!(!roots.is_empty(), "the test client needs the proxy CA");
+    roots
+}
+
+/// Minimal PEM certificate reader for the test client (no extra crate).
+fn rustls_pem_certificates(cursor: &mut std::io::Cursor<Vec<u8>>) -> Vec<CertificateDer<'static>> {
+    let mut text = String::new();
+    cursor.read_to_string(&mut text).expect("pem text");
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[start + 27..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            break;
+        };
+        let body: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(der) = base64(&body) {
+            out.push(CertificateDer::from(der));
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+fn base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut accum = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        accum = (accum << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accum >> bits) as u8);
+            accum &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn png_server_response(body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn upstream_leaf(dir: &Path, host: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, CertificateDer<'static>) {
+    let authority = Authority::load_or_create(dir).expect("authority");
+    let leaf = authority.leaf(host).expect("leaf");
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(match &leaf.key {
+        PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+        _ => Vec::new(),
+    }));
+    (leaf.chain[0].clone(), key, authority.cert_der())
+}
+
+#[test]
+fn tunnels_a_connection_it_does_not_inspect() {
+    let echo = EchoServer::start();
+    let dir = unique_dir("tunnel");
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "unused.test",
+        echo.addr_for_test(),
+    );
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy.port)).expect("connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    write!(
+        tcp,
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        echo.port
+    )
+    .expect("connect request");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(tcp.read(&mut byte).expect("head") > 0);
+        head.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    tcp.write_all(b"ping").expect("write");
+    let mut echoed = [0u8; 4];
+    tcp.read_exact(&mut echoed).expect("echo");
+    assert_eq!(&echoed, b"ping");
+    let stats = proxy.stats();
+    assert_eq!(stats.tunnelled, 1);
+    assert_eq!(stats.intercepted, 0, "a loopback host is never decrypted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+trait EchoAddr {
+    fn addr_for_test(&self) -> SocketAddr;
+}
+
+impl EchoAddr for EchoServer {
+    fn addr_for_test(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+}
+
+#[test]
+fn intercepts_an_asset_host_and_returns_the_upstream_body() {
+    let dir = unique_dir("intercept");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let body = b"hello-from-upstream";
+    let upstream = TlsUpstream::start(cert, key, png_server_response(body));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+    let mut tls = connect_through_proxy(proxy.port, "assetdelivery.roblox.com:443", "assetdelivery.roblox.com", &roots)
+        .expect("tls through the proxy");
+    write!(
+        tls,
+        "GET /v1/asset/?id=42 HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("request");
+    let (status, got) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    assert_eq!(got, body);
+    assert_eq!(upstream.asks(), 1);
+    let stats = proxy.stats();
+    assert_eq!(stats.intercepted, 1);
+    assert_eq!(stats.tunnelled, 0);
+    assert_eq!(stats.requests, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_host_outside_the_roblox_list_is_tunnelled_not_decrypted() {
+    let dir = unique_dir("outside");
+    let other_dir = unique_dir("outside-other");
+    let (cert, key, _ca) = upstream_leaf(&other_dir, "example.test");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"other"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "example.test",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+    let authority = format!("localhost:{}", upstream.port);
+    let mut tls = connect_through_proxy(proxy.port, &authority, "example.test", &roots)
+        .expect("tunnel established");
+    // The client only trusts the CREBLOX root; the tunnelled certificate belongs to another
+    // authority, so the handshake must fail. A decrypted connection would have succeeded.
+    let wrote = write!(
+        tls,
+        "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+    );
+    assert!(wrote.is_err(), "a tunnelled host presents its own certificate");
+        assert_eq!(proxy.stats().tunnelled, 1);
+    assert_eq!(proxy.stats().intercepted, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[test]
+fn a_failed_upstream_handshake_is_tunnelled_and_never_retried() {
+    let dir = unique_dir("pinned");
+    let other_dir = unique_dir("pinned-other");
+    // The upstream presents a certificate from an authority the proxy does not trust, which is
+    // what a pinned endpoint looks like from here.
+    let (cert, key, _ca) = upstream_leaf(&other_dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"pinned"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+    let mut tls = connect_through_proxy(proxy.port, "assetdelivery.roblox.com:443", "assetdelivery.roblox.com", &roots)
+        .expect("the proxy still answers 200 for the tunnel");
+    // The upstream certificate is not one the proxy trusts, so the connection is a tunnel and
+    // the client sees that certificate instead of one signed by CREBLOX.
+    let wrote = write!(
+        tls,
+        "GET /v1/asset/?id=1 HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    );
+    assert!(wrote.is_err());
+    let mut all = Vec::new();
+    let _ = tls.read_to_end(&mut all);
+    let stats = proxy.stats();
+    assert_eq!(stats.intercepted, 0, "nothing was decrypted");
+    assert_eq!(stats.tunnelled, 1);
+    assert!(
+        upstream.asks() <= 1,
+        "the failed handshake is not retried"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[test]
+fn telemetry_is_blocked_before_it_reaches_the_network() {
+    let dir = unique_dir("telemetry");
+    let (cert, key, _ca) = upstream_leaf(&dir, "ecsv2.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"should-not-arrive"));
+    let mut config = Config::default();
+    config.telemetry_block = true;
+    let proxy = TestProxy::start(
+        &dir,
+        config,
+        RuleSet::default(),
+        "ecsv2.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+    let mut tls = connect_through_proxy(proxy.port, "ecsv2.roblox.com:443", "ecsv2.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "POST /v1/events HTTP/1.1\r\nHost: ecsv2.roblox.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "hi"
+    )
+    .expect("request");
+    let (status, body) = read_response(&mut tls);
+    assert_eq!(status, 403);
+    assert!(body.is_empty());
+    assert_eq!(proxy.stats().blocked, 1);
+    assert_eq!(proxy.stats().telemetry_hits, 1);
+    assert_eq!(upstream.asks(), 0, "the request never left the Mac");
+    let hits = proxy.shared.telemetry_hits();
+    assert_eq!(hits.first().map(|h| h.host.as_str()), Some("ecsv2.roblox.com"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replacement_and_a_strip_are_served_without_the_network() {
+    let dir = unique_dir("rules");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"network"));
+    let replacement = dir.join("mine.png");
+    std::fs::write(&replacement, rules::EMPTY_PNG).expect("replacement file");
+    let mut set = RuleSet::default();
+    set.upsert(Rule {
+        asset_id: 111,
+        action: Action::Replace {
+            path: replacement.clone(),
+        },
+        enabled: true,
+        note: String::new(),
+    })
+    .expect("replace rule");
+    set.upsert(Rule {
+        asset_id: 222,
+        action: Action::Strip {
+            category: AssetKind::Texture,
+        },
+        enabled: true,
+        note: String::new(),
+    })
+    .expect("strip rule");
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        set,
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+
+    let mut tls = connect_through_proxy(proxy.port, "assetdelivery.roblox.com:443", "assetdelivery.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "GET /v1/asset/?id=111 HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("replace request");
+    let (status, body) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    assert_eq!(body, rules::EMPTY_PNG);
+
+    let mut tls = connect_through_proxy(proxy.port, "assetdelivery.roblox.com:443", "assetdelivery.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "GET /v1/asset/?id=222 HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("strip request");
+    let (status, body) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    assert_eq!(body, rules::EMPTY_PNG, "a texture strip is a valid 1x1 PNG");
+    assert_eq!(upstream.asks(), 0, "a rule answers before the network");
+    assert_eq!(proxy.stats().replaced, 1);
+    assert_eq!(proxy.stats().stripped, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_capture_keeps_the_preview_and_never_the_query() {
+    let dir = unique_dir("capture");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(rules::EMPTY_PNG));
+    let mut config = Config::default();
+    config.capture_memory = true;
+    let proxy = TestProxy::start(
+        &dir,
+        config,
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+    let mut tls = connect_through_proxy(proxy.port, "assetdelivery.roblox.com:443", "assetdelivery.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "GET /v1/asset/?id=99&signature=do-not-store HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("request");
+    let (status, _) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    let page = proxy
+        .shared
+        .capture
+        .lock()
+        .expect("capture")
+        .page("", None);
+    assert_eq!(page.len(), 1);
+    let entry = &page[0];
+    assert!(!entry.path.contains("signature"), "{}", entry.path);
+    assert!(!entry.path.contains('?'), "{}", entry.path);
+    assert_eq!(entry.kind, AssetKind::Texture);
+    assert!(entry.preview.is_some(), "a PNG is decoded for the list");
+    assert_eq!(entry.bytes, rules::EMPTY_PNG.len() as u64);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_capture_list_is_bounded_and_filterable() {
+    let mut capture = capture::Capture::new(true);
+    for i in 0..(capture::MAX_ENTRIES + 40) {
+        capture.record(
+            "tr.rbxcdn.com",
+            &format!("/v1/asset/?id={i}"),
+            200,
+            "image/png",
+            4,
+            Some(rules::EMPTY_PNG),
+        );
+    }
+    assert_eq!(capture.len(), capture::MAX_ENTRIES);
+    assert!(capture.dropped >= 40);
+    let page = capture.page("texture", Some(AssetKind::Texture));
+    assert_eq!(page.len(), capture::MAX_ENTRIES);
+    let none = capture.page("nothing-matches-this", None);
+    assert!(none.is_empty());
+    capture.set_enabled(false);
+    assert!(capture.is_empty());
+}
+
+#[test]
+fn rules_round_trip_and_a_bad_replacement_is_refused() {
+    let dir = unique_dir("rule-json");
+    let good = dir.join("good.png");
+    std::fs::write(&good, rules::EMPTY_PNG).expect("png");
+    let checked = rules::check_replacement(&good).expect("valid png");
+    assert_eq!((checked.width, checked.height), (1, 1));
+    assert_eq!(checked.content_type, "image/png");
+
+    let bad = dir.join("bad.png");
+    std::fs::write(&bad, b"not an image").expect("bad file");
+    assert!(rules::check_replacement(&bad).is_err());
+
+    let huge = dir.join("huge.png");
+    let mut bytes = rules::EMPTY_PNG.to_vec();
+    bytes[16..20].copy_from_slice(&9000u32.to_be_bytes());
+    std::fs::write(&huge, &bytes).expect("huge png");
+    assert!(rules::check_replacement(&huge).is_err());
+
+    let mut set = RuleSet::default();
+    set.upsert(Rule {
+        asset_id: 7,
+        action: Action::Replace { path: good.clone() },
+        enabled: true,
+        note: "mine".to_string(),
+    })
+    .expect("rule");
+    set.upsert(Rule {
+        asset_id: 8,
+        action: Action::Strip {
+            category: AssetKind::Texture,
+        },
+        enabled: true,
+        note: String::new(),
+    })
+    .expect("rule");
+    set.save(&dir).expect("save");
+    let loaded = RuleSet::load(&dir);
+    assert_eq!(loaded.rules.len(), 2);
+    assert_eq!(loaded.rules[0].action, Action::Replace { path: good });
+    assert!(loaded.rule_for(7).is_some());
+    let mut loaded = loaded;
+    loaded.set_all_enabled(false);
+    assert!(loaded.rule_for(7).is_none());
+    assert!(loaded.remove(8));
+    assert_eq!(loaded.rules.len(), 1);
+}
+
+#[test]
+fn asset_ids_and_hosts_are_recognised() {
+    assert_eq!(rules::asset_id("/v1/asset/?id=12345"), Some(12345));
+    assert_eq!(rules::asset_id("https://assetdelivery.roblox.com/v1/asset/777"), Some(777));
+    assert_eq!(rules::asset_id("/asset/?assetId=42"), Some(42));
+    assert_eq!(rules::asset_id("/nothing"), None);
+    assert!(rules::is_asset_host("assetdelivery.roblox.com"));
+    assert!(rules::is_asset_host("tr.rbxcdn.com"));
+    assert!(rules::is_telemetry_host("ecsv2.roblox.com"));
+    assert!(!rules::is_asset_host("www.roblox.com"));
+    assert!(!rules::intercepts("example.test"));
+    assert!(rules::intercepts("assetdelivery.roblox.com"));
+}
+
+// ---------------------------------------------------------------------------------------
+// The system proxy: a fake `networksetup` proves the save/restore logic on any host.
+// ---------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeBackend {
+    services: Vec<String>,
+    values: Mutex<HashMap<(String, bool), Endpoint>>,
+    sets: Mutex<usize>,
+    fail_at: Mutex<Option<usize>>,
+}
+
+impl FakeBackend {
+    fn new(services: &[&str]) -> Self {
+        Self {
+            services: services.iter().map(|s| s.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn preset(&self, service: &str, secure: bool, endpoint: Endpoint) {
+        self.values
+            .lock()
+            .expect("values")
+            .insert((service.to_string(), secure), endpoint);
+    }
+
+    fn value(&self, service: &str, secure: bool) -> Endpoint {
+        self.values
+            .lock()
+            .expect("values")
+            .get(&(service.to_string(), secure))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl Backend for FakeBackend {
+    fn services(&self) -> Result<Vec<String>, String> {
+        Ok(self.services.clone())
+    }
+
+    fn endpoint(&self, service: &str, secure: bool) -> Result<Endpoint, String> {
+        Ok(self.value(service, secure))
+    }
+
+    fn set(&self, service: &str, secure: bool, endpoint: &Endpoint) -> Result<(), String> {
+        let mut sets = self.sets.lock().map_err(|_| "sets".to_string())?;
+        *sets += 1;
+        if *self.fail_at.lock().map_err(|_| "fail".to_string())? == Some(*sets) {
+            return Err("the fake networksetup refused".to_string());
+        }
+        self.values
+            .lock()
+            .map_err(|_| "values".to_string())?
+            .insert((service.to_string(), secure), endpoint.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn the_system_proxy_is_saved_before_it_is_changed_and_restored_after() {
+    let dir = unique_dir("route");
+    let save = dir.join(route::RESTORE_FILE);
+    let backend = FakeBackend::new(&["Wi-Fi", "Ethernet"]);
+    backend.preset(
+        "Wi-Fi",
+        false,
+        Endpoint {
+            enabled: true,
+            host: "10.0.0.2".to_string(),
+            port: 8080,
+        },
+    );
+    let saved = route::apply(&backend, 58444, &save).expect("apply");
+    assert_eq!(saved.count(), 2);
+    assert!(save.is_file(), "the undo file exists before any restore");
+    assert_eq!(backend.value("Wi-Fi", false).port, 58444);
+    assert!(backend.value("Ethernet", true).enabled);
+    assert_eq!(route::restore(&backend, &save).expect("restore"), 2);
+    assert_eq!(backend.value("Wi-Fi", false).port, 8080);
+    assert!(!save.exists());
+}
+
+#[test]
+fn a_failed_apply_puts_every_value_back() {
+    let dir = unique_dir("route-fail");
+    let save = dir.join(route::RESTORE_FILE);
+    let backend = FakeBackend::new(&["Wi-Fi"]);
+    backend.preset(
+        "Wi-Fi",
+        true,
+        Endpoint {
+            enabled: true,
+            host: "proxy.corp".to_string(),
+            port: 3128,
+        },
+    );
+    *backend.fail_at.lock().expect("fail") = Some(2);
+    assert!(route::apply(&backend, 58444, &save).is_err());
+    assert!(!save.exists(), "a failed apply leaves no stale undo file");
+    assert_eq!(backend.value("Wi-Fi", true).port, 3128);
+}
+
+#[test]
+fn a_stale_file_is_restored_at_start_unless_our_listener_still_answers() {
+    let dir = unique_dir("route-stale");
+    let save = dir.join(route::RESTORE_FILE);
+    let backend = FakeBackend::new(&["Wi-Fi"]);
+    backend.preset(
+        "Wi-Fi",
+        false,
+        Endpoint {
+            enabled: true,
+            host: "10.0.0.9".to_string(),
+            port: 8888,
+        },
+    );
+    // A saved route from a process that is gone.
+    let saved = Saved {
+        version: route::RESTORE_VERSION,
+        port: 1,
+        created_at: 0,
+        services: vec![route::ServiceSnapshot {
+            service: "Wi-Fi".to_string(),
+            web: Endpoint {
+                enabled: true,
+                host: "10.0.0.9".to_string(),
+                port: 8888,
+            },
+            secure: Endpoint::default(),
+        }],
+    };
+    std::fs::write(&save, serde_json::to_string(&saved).expect("json")).expect("write");
+    backend.preset(
+        "Wi-Fi",
+        false,
+        Endpoint {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+        },
+    );
+    let line = route::recover_on_start(&backend, &save).expect("recovery ran");
+    assert!(line.contains("restored"), "{line}");
+    assert_eq!(backend.value("Wi-Fi", false).port, 8888);
+    assert!(!save.exists());
+}
+
+#[test]
+fn repair_turns_off_a_dead_loopback_proxy_but_never_a_live_or_remote_one() {
+    let dir = unique_dir("repair");
+    let backend = FakeBackend::new(&["Wi-Fi"]);
+    // A dead local port on the HTTP setting.
+    backend.preset(
+        "Wi-Fi",
+        false,
+        Endpoint {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+        },
+    );
+    // A remote proxy that must be left alone.
+    backend.preset(
+        "Wi-Fi",
+        true,
+        Endpoint {
+            enabled: true,
+            host: "10.1.1.1".to_string(),
+            port: 3128,
+        },
+    );
+    let changed = route::repair_dead_loopback(&backend).expect("repair");
+    assert_eq!(changed, 1);
+    assert!(!backend.value("Wi-Fi", false).enabled);
+    assert!(backend.value("Wi-Fi", true).enabled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// Certificate lifecycle, against a fake keychain.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_certificate_is_trusted_removed_and_kept_when_removal_fails() {
+    let dir = unique_dir("cert");
+    Authority::load_or_create(&dir).expect("ca");
+    let keychain = FakeKeychain::default();
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Untrusted);
+    ca::trust(&dir, &keychain).expect("trust");
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Trusted);
+    *keychain.fail_remove.lock().expect("fail") = true;
+    assert!(ca::remove(&dir, &keychain).is_err());
+    assert_eq!(
+        ca::status(&dir, &keychain).trust,
+        ca::Trust::Trusted,
+        "a refused removal leaves the status honest"
+    );
+    assert!(dir.join(ca::CA_KEY_FILE).is_file());
+    *keychain.fail_remove.lock().expect("fail") = false;
+    ca::remove(&dir, &keychain).expect("remove");
+    assert_eq!(ca::status(&dir, &keychain).trust, ca::Trust::Absent);
+    assert!(!dir.join(ca::CA_CERT_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn routing_methods_round_trip() {
+    assert_eq!(RoutingMethod::from_key("system"), RoutingMethod::SystemProxy);
+    assert_eq!(RoutingMethod::from_key("env"), RoutingMethod::EnvProxy);
+    assert_eq!(RoutingMethod::from_key("nonsense"), RoutingMethod::EnvProxy);
+    assert_eq!(RoutingMethod::default(), RoutingMethod::EnvProxy);
+}

@@ -1,0 +1,859 @@
+//! The Roblox asset proxy: routing, certificates, the listener and its diagnostics.
+//!
+//! This is the whole feature's control surface. The Settings -> Assets card owns one
+//! [`Controller`]; everything else (launching, the process watcher, quitting) only calls the
+//! small free functions at the bottom, so no code path can forget to undo a system proxy.
+//!
+//! Rules that hold everywhere in this module:
+//!
+//! * The master switch is off by default. Off means no listener, no thread and no socket.
+//! * The listener binds `127.0.0.1` only; nothing is reachable from the network.
+//! * Only Roblox asset and telemetry hosts are decrypted. Every other connection is a blind
+//!   tunnel, and a Roblox connection that cannot complete its upstream handshake is tunnelled.
+//! * Cookies, tickets and tokens are never copied, logged or stored. Diagnostics are redacted.
+//! * The system proxy (the fallback routing method) is only ever changed while Roblox launches
+//!   or runs, and is restored from disk on exit, on quit and at the next start after a crash.
+
+pub mod ca;
+pub mod capture;
+pub mod http;
+pub mod route;
+pub mod rules;
+pub mod server;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub use rules::DEFAULT_PORT;
+
+/// How Roblox is pointed at the listener.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoutingMethod {
+    /// Start the player with the conventional proxy variables (Fleasion's default since 2.4).
+    /// Scoped to that one process: no system state, nothing to restore.
+    #[default]
+    EnvProxy,
+    /// Point every enabled network service at the listener with `networksetup`. A fallback for
+    /// setups where the game ignores the variables.
+    SystemProxy,
+}
+
+impl RoutingMethod {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::EnvProxy => "env",
+            Self::SystemProxy => "system",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "system" => Self::SystemProxy,
+            _ => Self::EnvProxy,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EnvProxy => "Launch with proxy",
+            Self::SystemProxy => "System proxy",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::EnvProxy => {
+                "Starts Roblox with proxy variables for one launch. Nothing on the Mac changes, \
+                 so there is nothing to restore if CREBLOX quits."
+            }
+            Self::SystemProxy => {
+                "Points every network service at the listener while Roblox runs, and puts the \
+                 previous settings back when it exits. Use this only if the game ignores the \
+                 launch method."
+            }
+        }
+    }
+}
+
+/// The variables a launched player inherits in [`RoutingMethod::EnvProxy`] mode.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchRouting {
+    pub env: Vec<(String, String)>,
+    pub proxied: bool,
+    pub method: RoutingMethod,
+    /// Why the launch is not proxied, when the user asked for it to be.
+    pub notice: Option<String>,
+}
+
+/// One button or switch in the Settings card, run on a worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Enable(server::Config),
+    Disable,
+    TrustCertificate,
+    RemoveCertificate,
+    TestConnection,
+    RepairNetwork,
+    ClearCapture,
+    ClearDiskCache,
+}
+
+/// Everything the Settings card draws, copied out of the locks once.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub running: bool,
+    pub port: u16,
+    pub method: RoutingMethod,
+    pub stats: server::Stats,
+    pub ca: ca::CaStatus,
+    pub system: route::SystemState,
+    pub capture_entries: usize,
+    pub capture_preview_bytes: usize,
+    pub rules: usize,
+    pub rules_enabled: usize,
+    pub telemetry: Vec<server::TelemetryHit>,
+    pub fleasion: bool,
+    pub notice: Option<String>,
+}
+
+impl Status {
+    /// The line that matters most: is Roblox actually using the listener?
+    pub fn traffic_line(&self) -> String {
+        if !self.running {
+            return "The proxy is off.".to_string();
+        }
+        if self.stats.requests == 0 && self.stats.tunnelled == 0 {
+            return "No Roblox traffic seen yet. Launch a game, then come back.".to_string();
+        }
+        format!(
+            "{} request(s): {} intercepted, {} tunnelled, {} blocked.",
+            self.stats.requests, self.stats.intercepted, self.stats.tunnelled, self.stats.blocked
+        )
+    }
+}
+
+struct Run {
+    shared: std::sync::Arc<server::Shared>,
+    handle: JoinHandle<()>,
+    port: u16,
+}
+
+/// Owns at most one listener and the routing lifecycle. One per process.
+pub struct Controller {
+    run: Mutex<Option<Run>>,
+    data_dir: Mutex<PathBuf>,
+    ca_status: Mutex<ca::CaStatus>,
+    system: Mutex<route::SystemState>,
+    notice: Mutex<Option<String>>,
+    fleasion: AtomicBool,
+    recovering: AtomicBool,
+}
+
+impl Controller {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            run: Mutex::new(None),
+            data_dir: Mutex::new(data_dir),
+            ca_status: Mutex::new(ca::CaStatus::default()),
+            system: Mutex::new(route::SystemState::default()),
+            notice: Mutex::new(None),
+            fleasion: AtomicBool::new(false),
+            recovering: AtomicBool::new(false),
+        }
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.data_dir
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    fn keychain(&self) -> ca::SystemKeychain {
+        ca::SystemKeychain {
+            cert_path: self.dir().join(ca::CA_CERT_FILE),
+        }
+    }
+
+    fn restore_path(&self) -> PathBuf {
+        self.dir().join(route::RESTORE_FILE)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run.lock().map(|r| r.is_some()).unwrap_or(false)
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.run.lock().ok().and_then(|r| r.as_ref().map(|run| run.port))
+    }
+
+    fn set_notice(&self, notice: Option<String>) {
+        if let Ok(mut slot) = self.notice.lock() {
+            *slot = notice;
+        }
+    }
+
+    /// Starts the listener, or updates a running one in place.
+    ///
+    /// Called from a worker thread: binding is immediate, the certificate work is not.
+    pub fn start(&self, config: server::Config) -> Result<(), String> {
+        let mut run = self.run.lock().map_err(|_| "proxy state is poisoned".to_string())?;
+        if let Some(existing) = run.as_ref() {
+            if existing.port == config.port {
+                existing.shared.set_config(config);
+                return Ok(());
+            }
+        }
+        if let Some(old) = run.take() {
+            old.shared.stop.store(true, Ordering::Relaxed);
+            let _ = old.handle.join();
+        }
+        let dir = self.dir();
+        let ca = std::sync::Arc::new(ca::Authority::load_or_create(&dir)?);
+        let listener = server::bind(config.port)?;
+        let rule_set = rules::RuleSet::load(&dir);
+        let shared = std::sync::Arc::new(server::Shared::new(
+            ca,
+            dir.clone(),
+            config.clone(),
+            rule_set,
+        ));
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.listening = true;
+        }
+        let accept_shared = std::sync::Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("creblox-proxy-accept".to_string())
+            .spawn(move || server::accept_loop(listener, accept_shared))
+            .map_err(|e| format!("could not start the proxy thread: {e}"))?;
+        *run = Some(Run {
+            shared,
+            handle,
+            port: config.port,
+        });
+        drop(run);
+        self.refresh_checks();
+        Ok(())
+    }
+
+    /// Stops the listener and puts any system proxy back. Blocks briefly on `networksetup`;
+    /// the Settings card calls it from a worker.
+    pub fn stop(&self, remove_certificate: bool) -> Result<(), String> {
+        let taken = self.run.lock().ok().and_then(|mut r| r.take());
+        if let Some(run) = taken {
+            run.shared.stop.store(true, Ordering::Relaxed);
+            let _ = run.handle.join();
+        }
+        let mut errors = Vec::new();
+        if let Err(e) = self.restore_routing() {
+            errors.push(e);
+        }
+        if remove_certificate {
+            if let Err(e) = self.remove_certificate() {
+                errors.push(e);
+            }
+        }
+        self.refresh_checks();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Reaps a listener whose thread ended on its own, so `status()` never reports a ghost.
+    pub fn tick(&self) {
+        let finished = self
+            .run
+            .lock()
+            .map(|r| r.as_ref().is_some_and(|run| run.handle.is_finished()))
+            .unwrap_or(false);
+        if finished {
+            if let Ok(mut run) = self.run.lock() {
+                if let Some(run) = run.take() {
+                    let _ = run.handle.join();
+                }
+            }
+        }
+    }
+
+    /// Starts the listener if it is not up, then applies the selected routing for one launch.
+    pub fn prepare_launch(
+        &self,
+        config: server::Config,
+        method: RoutingMethod,
+    ) -> LaunchRouting {
+        let mut routing = LaunchRouting {
+            env: Vec::new(),
+            proxied: false,
+            method,
+            notice: None,
+        };
+        if self.fleasion.load(Ordering::Relaxed) {
+            routing.notice = Some(
+                "Fleasion is running. CREBLOX left its proxy off so the two do not fight over \
+                 Roblox's routing; quit Fleasion to use this one."
+                    .to_string(),
+            );
+            return routing;
+        }
+        if let Err(e) = self.start(config.clone()) {
+            routing.notice = Some(e);
+            return routing;
+        }
+        if !wait_ready(config.port, Duration::from_millis(900)) {
+            let e = format!(
+                "the proxy did not answer on 127.0.0.1:{}; Roblox was launched normally",
+                config.port
+            );
+            self.set_notice(Some(e.clone()));
+            routing.notice = Some(e);
+            return routing;
+        }
+        match method {
+            RoutingMethod::EnvProxy => {
+                routing.env = launch_env(&self.dir(), config.port);
+                routing.proxied = !routing.env.is_empty();
+            }
+            RoutingMethod::SystemProxy => {
+                match route::apply(&route::MacBackend, config.port, &self.restore_path()) {
+                    Ok(saved) => {
+                        routing.proxied = true;
+                        self.set_notice(Some(format!(
+                            "System proxy applied to {} network service(s); it is restored when \
+                             Roblox exits.",
+                            saved.count()
+                        )));
+                        self.spawn_watchdog(config.port);
+                    }
+                    Err(e) => {
+                        // Nothing was left changed: `apply` restores before returning an error.
+                        let line = format!("the system proxy was not changed: {e}");
+                        self.set_notice(Some(line.clone()));
+                        routing.notice = Some(line);
+                    }
+                }
+            }
+        }
+        self.refresh_checks();
+        routing
+    }
+
+    /// Watches a system-proxy route: if the listener stops answering, or Roblox never starts,
+    /// the previous settings go back without waiting for the user.
+    fn spawn_watchdog(&self, port: u16) {
+        let dir = self.dir();
+        let started = Instant::now();
+        let _ = thread::Builder::new()
+            .name("creblox-proxy-watch".to_string())
+            .spawn(move || {
+                let mut seen = false;
+                loop {
+                    thread::sleep(Duration::from_secs(2));
+                    if !route::probe(port) {
+                        let path = dir.join(route::RESTORE_FILE);
+                        let _ = route::restore(&route::MacBackend, &path);
+                        return;
+                    }
+                    if crate::roblox_process::roblox_running_quick() {
+                        seen = true;
+                    }
+                    if seen {
+                        // Once the game runs, the process watcher owns the restore on exit.
+                        return;
+                    }
+                    if started.elapsed() > Duration::from_secs(45) {
+                        let path = dir.join(route::RESTORE_FILE);
+                        let _ = route::restore(&route::MacBackend, &path);
+                        return;
+                    }
+                }
+            });
+    }
+
+    /// Roblox was seen: the system route stays until it exits.
+    pub fn roblox_started(&self) {
+        // Nothing to do: the watchdog notices the process and stops guarding.
+    }
+
+    /// Roblox exited: undo a system route immediately, keep the listener for the next launch.
+    pub fn roblox_exited(&self) {
+        if let Err(e) = self.restore_routing() {
+            self.set_notice(Some(e));
+        }
+    }
+
+    fn restore_routing(&self) -> Result<(), String> {
+        let path = self.restore_path();
+        if !path.exists() {
+            if let Ok(mut system) = self.system.lock() {
+                *system = route::system_state(&path, 0);
+            }
+            return Ok(());
+        }
+        route::restore(&route::MacBackend, &path)?;
+        if let Ok(mut system) = self.system.lock() {
+            *system = route::system_state(&path, 0);
+        }
+        Ok(())
+    }
+
+    /// Quit path: stop, restore, never remove the certificate on its own.
+    pub fn shutdown(&self) {
+        let _ = self.stop(false);
+    }
+
+    /// First-run recovery: undo a system proxy a previous process left behind.
+    pub fn recover_stale_route(&self) {
+        if self.recovering.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // Off and never used: no restore file and no certificate means there is nothing to
+        // recover, and startup does not shell out to `security` or `pgrep` for a card nobody
+        // has opened.
+        let untouched = !self.restore_path().exists() && !self.dir().join(ca::CA_CERT_FILE).exists();
+        if untouched {
+            self.recovering.store(false, Ordering::Relaxed);
+            return;
+        }
+        self.fleasion.store(fleasion_running(), Ordering::Relaxed);
+        let line = route::recover_on_start(&route::MacBackend, &self.restore_path());
+        if let Some(line) = line {
+            self.set_notice(Some(line));
+        }
+        self.refresh_checks();
+        self.recovering.store(false, Ordering::Relaxed);
+    }
+
+    /// Runs one card action. Blocking work happens here, on the caller's worker thread.
+    pub fn run(&self, action: Action) -> Result<String, String> {
+        match action {
+            Action::Enable(config) => {
+                let port = config.port;
+                self.start(config)?;
+                self.refresh_checks();
+                Ok(format!("The proxy is listening on 127.0.0.1:{port}."))
+            }
+            Action::Disable => {
+                self.stop(true)?;
+                Ok("The proxy is off. Its certificate was removed from the keychain.".to_string())
+            }
+            Action::TrustCertificate => {
+                self.install_certificate()?;
+                Ok("macOS now trusts the CREBLOX certificate.".to_string())
+            }
+            Action::RemoveCertificate => {
+                self.remove_certificate()?;
+                Ok("The certificate was removed from the keychain.".to_string())
+            }
+            Action::TestConnection => self.test_connection(),
+            Action::RepairNetwork => self.repair_network(),
+            Action::ClearCapture => {
+                self.clear_capture();
+                Ok("The capture list was cleared.".to_string())
+            }
+            Action::ClearDiskCache => {
+                let removed = self.disk_cache().clear();
+                Ok(format!("Deleted {removed} cached file(s)."))
+            }
+        }
+    }
+
+    /// The "Repair network settings" button.
+    pub fn repair_network(&self) -> Result<String, String> {
+        let mut lines = Vec::new();
+        if self.restore_path().exists() {
+            let n = route::restore(&route::MacBackend, &self.restore_path())?;
+            lines.push(format!("restored {n} network service(s) from the saved settings"));
+        }
+        match route::repair_dead_loopback(&route::MacBackend) {
+            Ok(n) if n > 0 => lines.push(format!(
+                "turned off {n} proxy setting(s) that pointed at a closed local port"
+            )),
+            Ok(_) => {}
+            Err(e) => lines.push(format!("the proxy settings could not be checked: {e}")),
+        }
+        self.refresh_checks();
+        if lines.is_empty() {
+            Ok("Network settings already look healthy.".to_string())
+        } else {
+            Ok(lines.join("; "))
+        }
+    }
+
+    /// Trusts the root. The UI has already shown the administrator warning.
+    pub fn install_certificate(&self) -> Result<(), String> {
+        let dir = self.dir();
+        // A certificate that has never been created yet has to exist before it can be trusted.
+        if !dir.join(ca::CA_CERT_FILE).is_file() {
+            ca::Authority::load_or_create(&dir)?;
+        }
+        ca::trust(&dir, &self.keychain())?;
+        self.refresh_checks();
+        Ok(())
+    }
+
+    /// Removes the root from the keychain and deletes its files.
+    pub fn remove_certificate(&self) -> Result<(), String> {
+        let result = ca::remove(&self.dir(), &self.keychain());
+        self.refresh_checks();
+        result
+    }
+
+    /// Recomputes the states that need a child process, off the UI thread.
+    pub fn refresh_checks(&self) {
+        let dir = self.dir();
+        let keychain = self.keychain();
+        let ca_status = ca::status(&dir, &keychain);
+        if let Ok(mut slot) = self.ca_status.lock() {
+            *slot = ca_status;
+        }
+        let system = route::system_state(&self.restore_path(), self.port().unwrap_or(0));
+        if let Ok(mut slot) = self.system.lock() {
+            *slot = system;
+        }
+        self.fleasion
+            .store(fleasion_running(), Ordering::Relaxed);
+    }
+
+    pub fn status(&self, method: RoutingMethod) -> Status {
+        let current = self.run.lock().ok().and_then(|r| {
+            r.as_ref()
+                .map(|run| (std::sync::Arc::clone(&run.shared), run.port))
+        });
+        let mut status = Status {
+            method,
+            ca: self.ca_status.lock().map(|c| c.clone()).unwrap_or_default(),
+            system: self.system.lock().map(|s| s.clone()).unwrap_or_default(),
+            notice: self.notice.lock().ok().and_then(|n| n.clone()),
+            fleasion: self.fleasion.load(Ordering::Relaxed),
+            ..Status::default()
+        };
+        if let Some((shared, port)) = current {
+            status.running = true;
+            status.port = port;
+            status.stats = shared.stats();
+            if let Ok(capture) = shared.capture.lock() {
+                status.capture_entries = capture.len();
+                status.capture_preview_bytes = capture.preview_bytes();
+            }
+            if let Ok(rules) = shared.rules.lock() {
+                status.rules = rules.rules.len();
+                status.rules_enabled = rules.enabled_count();
+            }
+            status.telemetry = shared.telemetry_hits();
+        }
+        status
+    }
+
+    pub fn capture_page(
+        &self,
+        query: &str,
+        kind: Option<rules::AssetKind>,
+    ) -> Vec<capture::EntryView> {
+        let Some(shared) = self.shared() else {
+            return Vec::new();
+        };
+        shared
+            .capture
+            .lock()
+            .map(|c| c.page(query, kind))
+            .unwrap_or_default()
+    }
+
+    pub fn clear_capture(&self) {
+        if let Some(shared) = self.shared() {
+            if let Ok(mut capture) = shared.capture.lock() {
+                capture.clear();
+            }
+        }
+    }
+
+    pub fn disk_cache(&self) -> capture::DiskCache {
+        capture::DiskCache::new(self.dir().join("cache"))
+    }
+
+    pub fn rules(&self) -> rules::RuleSet {
+        match self.shared() {
+            Some(shared) => shared
+                .rules
+                .lock()
+                .map(|r| r.clone())
+                .unwrap_or_default(),
+            None => rules::RuleSet::load(&self.dir()),
+        }
+    }
+
+    /// Persists a rule change and applies it to a running listener.
+    pub fn change_rules(
+        &self,
+        change: impl FnOnce(&mut rules::RuleSet) -> Result<(), String>,
+    ) -> Result<rules::RuleSet, String> {
+        let dir = self.dir();
+        let mut set = self.rules();
+        change(&mut set)?;
+        set.save(&dir)?;
+        if let Some(shared) = self.shared() {
+            if let Ok(mut live) = shared.rules.lock() {
+                *live = set.clone();
+            }
+        }
+        Ok(set)
+    }
+
+    /// A TCP check that exercises routing without trusting anything: connect, ask for a
+    /// Roblox host, and read the status line.
+    pub fn test_connection(&self) -> Result<String, String> {
+        let Some(port) = self.port() else {
+            return Err("the proxy is off".to_string());
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| format!("could not reach the listener: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .ok();
+        stream
+            .write_all(
+                b"CONNECT assetdelivery.roblox.com:443 HTTP/1.1\r\nHost: assetdelivery.roblox.com:443\r\n\r\n",
+            )
+            .map_err(|e| format!("could not ask the listener: {e}"))?;
+        let mut buf = [0u8; 128];
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("the listener did not answer: {e}"))?;
+        let line = String::from_utf8_lossy(&buf[..n]);
+        let first = line.lines().next().unwrap_or("");
+        if first.contains(" 200 ") {
+            Ok("The listener answered and reached Roblox's asset host.".to_string())
+        } else {
+            Err(format!(
+                "The listener answered '{}' instead of 200.",
+                server::redact(first)
+            ))
+        }
+    }
+
+    /// A redacted report for "Copy diagnostics".
+    pub fn diagnostics(&self, method: RoutingMethod) -> String {
+        let status = self.status(method);
+        let mut out = String::new();
+        out.push_str("CREBLOX asset proxy diagnostics\n");
+        out.push_str(&format!("Version: {}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!(
+            "Listener: {}\n",
+            if status.running {
+                format!("127.0.0.1:{}", status.port)
+            } else {
+                "off".to_string()
+            }
+        ));
+        out.push_str(&format!("Routing: {}\n", status.method.label()));
+        out.push_str(&format!(
+            "System proxy: {}\n",
+            if status.system.applied {
+                format!(
+                    "changed for {} service(s), listener {}",
+                    status.system.services,
+                    if status.system.reachable { "reachable" } else { "NOT reachable" }
+                )
+            } else {
+                "unchanged".to_string()
+            }
+        ));
+        out.push_str(&format!(
+            "Certificate: {} ({})\n",
+            status.ca.trust.label(),
+            if status.ca.cert_path.is_some() {
+                "created"
+            } else {
+                "missing"
+            }
+        ));
+        out.push_str(&format!(
+            "Requests: {} total, {} intercepted, {} tunnelled, {} blocked, {} replaced, {} stripped\n",
+            status.stats.requests,
+            status.stats.intercepted,
+            status.stats.tunnelled,
+            status.stats.blocked,
+            status.stats.replaced,
+            status.stats.stripped
+        ));
+        out.push_str(&format!(
+            "Bytes: {} up, {} down\n",
+            status.stats.bytes_in, status.stats.bytes_out
+        ));
+        out.push_str(&format!("Captured entries: {}\n", status.capture_entries));
+        out.push_str(&format!(
+            "Telemetry blocked: {}\n",
+            status
+                .telemetry
+                .iter()
+                .map(|h| format!("{} x{}", h.host, h.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        out.push_str(&format!(
+            "Fleasion: {}\n",
+            if status.fleasion { "running" } else { "not detected" }
+        ));
+        if let Some(error) = status.stats.last_error.as_ref() {
+            out.push_str(&format!("Last error: {error}\n"));
+        }
+        if let Some(error) = status.ca.error.as_ref() {
+            out.push_str(&format!("Certificate error: {error}\n"));
+        }
+        if let Some(notice) = status.notice.as_ref() {
+            out.push_str(&format!("Note: {notice}\n"));
+        }
+        server::redact(&out)
+    }
+
+    fn shared(&self) -> Option<std::sync::Arc<server::Shared>> {
+        self.run
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().map(|run| std::sync::Arc::clone(&run.shared)))
+    }
+}
+
+fn wait_ready(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if route::probe(port) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    route::probe(port)
+}
+
+/// The variables one launched Roblox inherits.
+///
+/// `CURL_CA_BUNDLE` and `SSL_CERT_FILE` point at a bundle that combines the Mac's own roots
+/// with the CREBLOX root: the game then trusts an intercepted asset host and every other TLS
+/// host exactly as before. Nothing in `Roblox.app` is modified for this.
+fn launch_env(dir: &std::path::Path, port: u16) -> Vec<(String, String)> {
+    let url = format!("http://127.0.0.1:{port}");
+    let mut env: Vec<(String, String)> = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .map(|k| (k.to_string(), url.clone()))
+        .collect();
+    for key in ["NO_PROXY", "no_proxy"] {
+        env.push((key.to_string(), "localhost,127.0.0.1,::1".to_string()));
+    }
+    if let Some(bundle) = write_trust_bundle(dir) {
+        env.push(("CURL_CA_BUNDLE".to_string(), bundle.display().to_string()));
+        env.push(("SSL_CERT_FILE".to_string(), bundle.display().to_string()));
+    }
+    env
+}
+
+/// Writes `<data>/asset-proxy/cacert.pem` = the system roots + the CREBLOX root.
+fn write_trust_bundle(dir: &std::path::Path) -> Option<PathBuf> {
+    let ca_pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE)).ok()?;
+    let system = [
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/local/etc/openssl/cert.pem",
+    ]
+    .iter()
+    .find_map(|path| std::fs::read_to_string(path).ok())?;
+    let path = dir.join("cacert.pem");
+    let mut text = String::with_capacity(system.len() + ca_pem.len() + 64);
+    text.push_str(&system);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&ca_pem);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // Only rewrite when the bytes differ: this is read on every launch.
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text.as_bytes()).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
+    }
+    Some(path)
+}
+
+/// `pgrep` for a process with this exact name. Any failure means "not running".
+pub fn fleasion_running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        for name in ["Fleasion", "fleasion", "Fleasion-Proxy"] {
+            if std::process::Command::new("/usr/bin/pgrep")
+                .args(["-x", name])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+static CONTROLLER: OnceLock<Controller> = OnceLock::new();
+
+/// The process-wide controller. One listener, one owner of the system proxy.
+pub fn controller() -> &'static Controller {
+    CONTROLLER.get_or_init(|| {
+        let dir = crate::auth::data_dir().join("asset-proxy");
+        Controller::new(dir)
+    })
+}
+
+/// Settings snapshot the launch path needs, kept here so no caller reads the file twice.
+pub fn config_from(settings: &crate::settings::Settings) -> (server::Config, RoutingMethod) {
+    (
+        server::Config {
+            port: settings.proxy_port,
+            telemetry_block: settings.proxy_telemetry_block,
+            capture_memory: settings.proxy_capture,
+            capture_disk: settings.proxy_capture_disk,
+        },
+        RoutingMethod::from_key(&settings.proxy_method),
+    )
+}
+
+/// Called by every launch path, before Roblox is started.
+pub fn prepare_launch(settings: &crate::settings::Settings) -> LaunchRouting {
+    let (config, method) = config_from(settings);
+    if !settings.proxy_enabled {
+        return LaunchRouting {
+            env: Vec::new(),
+            proxied: false,
+            method,
+            notice: None,
+        };
+    }
+    controller().prepare_launch(config, method)
+}
+
+/// Called once at startup, before any settings UI exists, to undo a crashed run's proxy.
+pub fn startup_recovery() {
+    let _ = thread::Builder::new()
+        .name("creblox-proxy-recover".to_string())
+        .spawn(|| controller().recover_stale_route());
+}
+
+/// Called by the process watcher when Roblox starts or exits.
+pub fn roblox_running(running: bool) {
+    if running {
+        controller().roblox_started();
+    } else {
+        controller().roblox_exited();
+    }
+}

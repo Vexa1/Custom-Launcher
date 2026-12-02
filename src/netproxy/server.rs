@@ -1,0 +1,874 @@
+//! The loopback listener: `CONNECT` tunnels, and TLS termination for Roblox asset hosts only.
+//!
+//! The order of operations is what makes this safe to leave enabled:
+//!
+//! 1. Every `CONNECT` is answered only after the next hop is known to work.
+//! 2. A host this build does not recognise is tunnelled byte for byte; nothing is inspected.
+//! 3. For a Roblox host the upstream TLS handshake is completed *first*. If it fails for any
+//!    reason (a pinned certificate, a corporate proxy, an unexpected protocol) the request is
+//!    tunnelled instead - once, with no retry and no downgrade - so a proxy bug can never break
+//!    a game, only leave it uninspected.
+//! 4. Every read and write has a timeout and a size cap. There is no unbounded buffer.
+//!
+//! The listener only exists while the master switch is on: [`start`] is called from
+//! `Controller::ensure_running`, which nothing calls when the feature is off.
+
+use std::io::{self, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+
+use crate::netproxy::{ca, capture, http, rules};
+
+/// Concurrent client connections. A 2012 MacBook Pro with 8 GB does not need more; extra
+/// connections are closed immediately instead of becoming threads nobody can afford.
+pub const MAX_CONNECTIONS: usize = 24;
+/// Idle tunnel lifetime. Asset traffic is request/response; a tunnel quiet for a minute is dead.
+const TUNNEL_IDLE: Duration = Duration::from_secs(60);
+const HEAD_TIMEOUT: Duration = Duration::from_secs(12);
+/// Response bodies larger than this are streamed but not copied into the capture list.
+const CAPTURE_COPY_CAP: usize = 2 * 1024 * 1024;
+
+/// What the user turned on. Changing any of these restarts the listener from the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub port: u16,
+    pub telemetry_block: bool,
+    pub capture_memory: bool,
+    pub capture_disk: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            port: rules::DEFAULT_PORT,
+            telemetry_block: false,
+            capture_memory: false,
+            capture_disk: false,
+        }
+    }
+}
+
+/// Counters and the last failure. Copied into the Settings card once per frame.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub listening: bool,
+    pub requests: u64,
+    pub tunnelled: u64,
+    pub intercepted: u64,
+    pub blocked: u64,
+    pub replaced: u64,
+    pub stripped: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub telemetry_hits: u64,
+    pub last_traffic: Option<SystemTime>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<SystemTime>,
+}
+
+/// The next hop. A trait so the loopback tests can point a Roblox host at a local TLS server,
+/// and so a future Fleasion hand-off has one place to change the next hop.
+pub trait Dialer: Send + Sync {
+    fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream>;
+}
+
+/// The real network: resolve and connect.
+pub struct SystemDialer;
+
+impl Dialer for SystemDialer {
+    fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+        dial(host, port)
+    }
+}
+
+/// A blocked telemetry host, with how often it was asked for.
+#[derive(Clone, Debug, Default)]
+pub struct TelemetryHit {
+    pub host: String,
+    pub count: u64,
+}
+
+/// Shared by the accept loop, every connection worker and the UI.
+pub struct Shared {
+    pub ca: Arc<ca::Authority>,
+    pub data_dir: PathBuf,
+    /// Public roots for the upstream leg. A test adds its own CA; production trusts the web.
+    pub roots: Arc<RootCertStore>,
+    pub dialer: Arc<dyn Dialer>,
+    pub config: Mutex<Config>,
+    pub stats: Mutex<Stats>,
+    pub capture: Mutex<capture::Capture>,
+    pub rules: Mutex<rules::RuleSet>,
+    pub telemetry: Mutex<Vec<TelemetryHit>>,
+    pub stop: AtomicBool,
+}
+
+impl Shared {
+    pub fn new(
+        ca: Arc<ca::Authority>,
+        data_dir: PathBuf,
+        config: Config,
+        rules: rules::RuleSet,
+    ) -> Self {
+        Self::with_network(
+            ca,
+            data_dir,
+            config,
+            rules,
+            Arc::new(root_store()),
+            Arc::new(SystemDialer),
+        )
+    }
+
+    /// The same listener against an explicit next hop and trust store: used by the loopback
+    /// tests, which cannot resolve or trust the real asset hosts.
+    pub fn with_network(
+        ca: Arc<ca::Authority>,
+        data_dir: PathBuf,
+        config: Config,
+        rules: rules::RuleSet,
+        roots: Arc<RootCertStore>,
+        dialer: Arc<dyn Dialer>,
+    ) -> Self {
+        let capture = capture::Capture::new(config.capture_memory);
+        Self {
+            ca,
+            data_dir,
+            roots,
+            dialer,
+            config: Mutex::new(config),
+            stats: Mutex::new(Stats::default()),
+            capture: Mutex::new(capture),
+            rules: Mutex::new(rules),
+            telemetry: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    /// Live changes that do not need a new listener: the switches and the rule list.
+    pub fn set_config(&self, config: Config) {
+        if let Ok(mut current) = self.config.lock() {
+            *current = config.clone();
+        }
+        if let Ok(mut capture) = self.capture.lock() {
+            capture.set_enabled(config.capture_memory);
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn error(&self, message: impl Into<String>) {
+        let message = redact(&message.into());
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.last_error = Some(message);
+            stats.last_error_at = Some(SystemTime::now());
+        }
+    }
+
+    fn note_traffic(&self) {
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.last_traffic = Some(SystemTime::now());
+        }
+    }
+
+    fn note_telemetry(&self, host: &str) {
+        if let Ok(mut list) = self.telemetry.lock() {
+            if let Some(hit) = list.iter_mut().find(|h| h.host.eq_ignore_ascii_case(host)) {
+                hit.count = hit.count.saturating_add(1);
+            } else if list.len() < 32 {
+                list.push(TelemetryHit {
+                    host: host.to_string(),
+                    count: 1,
+                });
+            }
+            list.sort_by(|a, b| b.count.cmp(&a.count));
+        }
+    }
+
+    pub fn telemetry_hits(&self) -> Vec<TelemetryHit> {
+        self.telemetry
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Replaces anything that looks like an address with a placeholder, so `log.txt` never holds
+/// one, and drops the query from any URL in a message (it can carry a signature).
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(' ') {
+        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace());
+        let trailing = &token[trimmed.len()..];
+        let candidate = trimmed.split(['?', ',', ';', ')']).next().unwrap_or(trimmed);
+        let is_v4 = {
+            let parts: Vec<&str> = candidate.split('.').collect();
+            parts.len() == 4
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+        };
+        if is_v4 {
+            out.push_str("[ip]");
+            out.push_str(trailing);
+        } else if trimmed.contains('?') && trimmed.contains("://") {
+            out.push_str(trimmed.split('?').next().unwrap_or(trimmed));
+            out.push_str(trailing);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Binds the loopback port. Called on the UI thread: a bind is immediate and either works or
+/// reports why, which the Settings card shows instead of a spinner.
+pub fn bind(port: u16) -> Result<TcpListener, String> {
+    if port == 0 {
+        return Err("the proxy port is not set".to_string());
+    }
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+        .map_err(|e| format!("could not listen on 127.0.0.1:{port}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("could not configure the listener: {e}"))?;
+    Ok(listener)
+}
+
+/// Accepts connections until `stop` is set. One thread, no work at all while blocked.
+pub fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    let slots = Arc::new(AtomicUsize::new(0));
+    while !shared.stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                if slots.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    // Closing is the honest answer: a queued connection would only add latency.
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                slots.fetch_add(1, Ordering::Relaxed);
+                let shared = Arc::clone(&shared);
+                let worker_slots = Arc::clone(&slots);
+                let spawned = thread::Builder::new()
+                    .name("creblox-proxy".to_string())
+                    .spawn(move || {
+                        handle(stream, &shared);
+                        worker_slots.fetch_sub(1, Ordering::Relaxed);
+                    });
+                if spawned.is_err() {
+                    slots.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                shared.error(format!("the listener stopped accepting: {e}"));
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    if let Ok(mut stats) = shared.stats.lock() {
+        stats.listening = false;
+    }
+}
+
+fn handle(stream: TcpStream, shared: &Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(HEAD_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HEAD_TIMEOUT));
+    let mut stream = stream;
+    let head = match read_connect_head(&mut stream) {
+        Ok(Some(head)) => head,
+        Ok(None) => return,
+        Err(e) => {
+            shared.error(format!("could not read the proxy request: {e}"));
+            let _ = respond_status(&mut stream, 400, "Bad Request");
+            return;
+        }
+    };
+    if !head.method().eq_ignore_ascii_case("CONNECT") {
+        let _ = respond_status(&mut stream, 501, "Not Implemented");
+        return;
+    }
+    let Some((host, port)) = split_authority(head.target()) else {
+        let _ = respond_status(&mut stream, 400, "Bad Request");
+        return;
+    };
+    shared.note_traffic();
+
+    if !rules::intercepts(&host) {
+        let upstream = match dial(&host, port) {
+            Ok(s) => s,
+            Err(e) => {
+                shared.error(format!("could not reach {host}: {e}"));
+                let _ = respond_status(&mut stream, 502, "Bad Gateway");
+                return;
+            }
+        };
+        if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+            return;
+        }
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.tunnelled = stats.tunnelled.saturating_add(1);
+        }
+        let _ = tunnel(stream, upstream);
+        return;
+    }
+
+    // Roblox hosts only from here on. The upstream has to answer TLS before a single byte is
+    // decrypted; otherwise this is a tunnel and nothing else.
+    let upstream = match upstream_tls(&host, port, shared) {
+        Ok(upstream) => upstream,
+        Err(reason) => {
+            let Ok(fresh) = dial(&host, port) else {
+                shared.error(format!("could not reach {host}: {reason}"));
+                let _ = respond_status(&mut stream, 502, "Bad Gateway");
+                return;
+            };
+            if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+                return;
+            }
+            if let Ok(mut stats) = shared.stats.lock() {
+                stats.tunnelled = stats.tunnelled.saturating_add(1);
+            }
+            let _ = tunnel(stream, fresh);
+            return;
+        }
+    };
+    let leaf = match shared.ca.leaf(&host) {
+        Ok(leaf) => leaf,
+        Err(e) => {
+            shared.error(format!("could not issue a certificate for {host}: {e}"));
+            let _ = respond_status(&mut stream, 502, "Bad Gateway");
+            return;
+        }
+    };
+    let config = match ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(leaf.chain.clone(), leaf.key.clone_key())
+    {
+        Ok(config) => config,
+        Err(e) => {
+            shared.error(format!("could not prepare TLS for {host}: {e}"));
+            let _ = respond_status(&mut stream, 502, "Bad Gateway");
+            return;
+        }
+    };
+    let Ok(conn) = ServerConnection::new(Arc::new(config)) else {
+        let _ = respond_status(&mut stream, 502, "Bad Gateway");
+        return;
+    };
+    if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+        return;
+    }
+    if let Ok(mut stats) = shared.stats.lock() {
+        stats.intercepted = stats.intercepted.saturating_add(1);
+    }
+    let tls = rustls::StreamOwned::new(conn, stream);
+    let _ = serve(&host, port, tls, Some(upstream), shared);
+}
+
+/// One TLS session with the client, one request at a time, each with its own upstream
+/// connection unless the first one was prepared before the `200`.
+fn serve(
+    host: &str,
+    port: u16,
+    client: rustls::StreamOwned<ServerConnection, TcpStream>,
+    mut prepared_upstream: Option<rustls::StreamOwned<ClientConnection, TcpStream>>,
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    let config = shared.config();
+    let mut rules_snapshot = shared.rules.lock().map(|r| r.clone()).unwrap_or_default();
+
+    loop {
+        let head = match http::read_head(&mut client) {
+            Ok(Some(head)) => head,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                shared.error(format!("proxy: bad request from the game: {e}"));
+                return Ok(());
+            }
+        };
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.requests = stats.requests.saturating_add(1);
+        }
+        let keep_alive = !head.wants_close();
+        let target = head.target().to_string();
+        let asset_id = rules::asset_id(&target);
+
+        if let Some(rule) = asset_id.and_then(|id| rules_snapshot.rule_for(id)).cloned() {
+            let served = serve_rule(&mut client, &head, &rule, shared);
+            if served.is_err() {
+                return Ok(());
+            }
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if rules::is_telemetry_host(host) && config.telemetry_block {
+            shared.note_telemetry(host);
+            if let Ok(mut stats) = shared.stats.lock() {
+                stats.blocked = stats.blocked.saturating_add(1);
+                stats.telemetry_hits = stats.telemetry_hits.saturating_add(1);
+            }
+            let _ = write_all(
+                client.get_mut(),
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+            );
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // A fresh upstream per request: the prepared one is only usable once, and reaching the
+        // network here is what keeps a burst of asset requests from sharing a broken socket.
+        let mut upstream = match prepared_upstream.take() {
+            Some(upstream) => upstream,
+            None => match upstream_tls(host, port, shared) {
+                Ok(upstream) => upstream,
+                Err(reason) => {
+                    shared.error(format!("proxy: could not reach {host}: {reason}"));
+                    let _ = respond_via_client(&mut client, 502, "Bad Gateway", b"");
+                    return Ok(());
+                }
+            },
+        };
+        let ok = forward(&mut client, &mut upstream, &head, host, shared, keep_alive);
+        let _ = upstream.conn.send_close_notify();
+        if ok.is_err() || !keep_alive {
+            return Ok(());
+        }
+        if let Ok(rules) = shared.rules.lock() {
+            rules_snapshot = rules.clone();
+        }
+    }
+}
+
+/// Serves a replace or strip rule without touching the network.
+fn serve_rule(
+    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    head: &http::Head,
+    rule: &rules::Rule,
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
+    // A request body still has to be consumed to keep the connection framed.
+    if http::has_body(head) {
+        let mut sink = io::sink();
+        http::copy_body(&mut *client, &mut sink, head, http::MAX_REQUEST_BODY_BYTES)?;
+    }
+    let (status, content_type, body) = match &rule.action {
+        rules::Action::Replace { path } => {
+            let Ok(bytes) = std::fs::read(path) else {
+                shared.error(format!("rule {}: the replacement file is gone", rule.asset_id));
+                return respond_via_client(client, 404, "Not Found", b"");
+            };
+            if bytes.len() as u64 > rules::MAX_REPLACEMENT_BYTES {
+                shared.error(format!("rule {}: the replacement file is too large", rule.asset_id));
+                return respond_via_client(client, 413, "Payload Too Large", b"");
+            }
+            let info = rules::image_info(&bytes).unwrap_or((0, 0, "application/octet-stream"));
+            (200u16, info.2, bytes)
+        }
+        rules::Action::Strip { category } => match category {
+            // A 1x1 transparent PNG is a valid texture and decal that draws nothing.
+            rules::AssetKind::Texture | rules::AssetKind::Decal => {
+                (200u16, "image/png", rules::EMPTY_PNG.to_vec())
+            }
+            // Meshes, animations and audio have no valid empty form; an empty answer makes the
+            // client treat the asset as missing instead of firing a parse error at the player.
+            _ => (204u16, "application/octet-stream", Vec::new()),
+        },
+    };
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    write_all(client.get_mut(), header.as_bytes())?;
+    write_all(client.get_mut(), &body)?;
+    if let Ok(mut stats) = shared.stats.lock() {
+        match rule.action {
+            rules::Action::Replace { .. } => {
+                stats.replaced = stats.replaced.saturating_add(1);
+            }
+            rules::Action::Strip { .. } => {
+                stats.stripped = stats.stripped.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn forward(
+    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    upstream: &mut rustls::StreamOwned<ClientConnection, TcpStream>,
+    head: &http::Head,
+    host: &str,
+    shared: &Arc<Shared>,
+    keep_alive: bool,
+) -> io::Result<()> {
+    // Request: origin form, a single Host, and one request per upstream connection.
+    let mut out = head.clone();
+    let target = head.target().to_string();
+    let path = origin_form(&target);
+    out.set_first(format!("{} {} HTTP/1.1", head.method(), path));
+    let host_header = match head.header("host") {
+        Some(h) => h.to_string(),
+        None => host.to_string(),
+    };
+    out.set_header("Host", &host_header);
+    write_all(upstream, &out.serialize(&[], false))?;
+    if http::has_body(head) {
+        let mut tee = Tee::new(upstream, 0);
+        let copied = http::copy_body(&mut *client, &mut tee, head, http::MAX_REQUEST_BODY_BYTES)?;
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.bytes_in = stats.bytes_in.saturating_add(copied);
+        }
+    }
+
+    let mut upstream_reader = BufReader::new(&mut *upstream);
+    let response = match http::read_head(&mut upstream_reader) {
+        Ok(Some(response)) => response,
+        Ok(None) => {
+            shared.error(format!("proxy: {host} closed before answering"));
+            return respond_via_client(client, 502, "Bad Gateway", b"");
+        }
+        Err(e) => {
+            shared.error(format!("proxy: bad answer from {host}: {e}"));
+            return respond_via_client(client, 502, "Bad Gateway", b"");
+        }
+    };
+    let status = response.status().unwrap_or(0);
+    let content_type = response.header("content-type").unwrap_or("").to_string();
+    let framing_known = response.content_length().is_some() || response.chunked();
+    let client_keep = keep_alive && framing_known;
+    let mut response_out = response.clone();
+    response_out.remove_header("proxy-connection");
+    write_all(client.get_mut(), &response_out.serialize(&[], client_keep))?;
+
+    let capture_on = shared.config().capture_memory;
+    let cap = if capture_on { CAPTURE_COPY_CAP } else { 0 };
+    let mut tee = Tee::new(client.get_mut(), cap);
+    let body_result = http::copy_body(&mut upstream_reader, &mut tee, &response, http::MAX_BODY_BYTES);
+    let copied = body_result.as_ref().map(|n| *n).unwrap_or(0);
+    tee.flush().ok();
+    drop(upstream_reader);
+    if let Ok(mut stats) = shared.stats.lock() {
+        stats.bytes_out = stats.bytes_out.saturating_add(copied);
+    }
+    if body_result.is_err() {
+        shared.error(format!("proxy: the answer from {host} ended early"));
+        return Ok(());
+    }
+
+    if capture_on {
+        if let Ok(mut capture) = shared.capture.lock() {
+            capture.record(
+                host,
+                &target,
+                status,
+                &content_type,
+                copied,
+                tee.collected(),
+            );
+        }
+        if shared.config().capture_disk && rules::is_asset_host(host) {
+            if let (Some(id), Some(bytes)) = (rules::asset_id(&target), tee.collected()) {
+                let cache = capture::DiskCache::new(shared.data_dir.join("cache"));
+                let _ = cache.put(id, &content_type, bytes);
+            }
+        }
+    }
+    if !client_keep {
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "closed"));
+    }
+    Ok(())
+}
+
+/// Writes an error response the client can understand, then reports whether it was sent.
+fn respond_via_client(
+    client: &mut BufReader<rustls::StreamOwned<ServerConnection, TcpStream>>,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_all(client.get_mut(), head.as_bytes())?;
+    write_all(client.get_mut(), body)
+}
+
+/// A writer that forwards everything and keeps a bounded copy for the capture list.
+struct Tee<'a> {
+    inner: &'a mut dyn Write,
+    cap: usize,
+    collected: Vec<u8>,
+    truncated: bool,
+}
+
+impl<'a> Tee<'a> {
+    fn new(inner: &'a mut dyn Write, cap: usize) -> Self {
+        Self {
+            inner,
+            cap,
+            collected: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn collected(&self) -> Option<&[u8]> {
+        if self.truncated {
+            None
+        } else {
+            Some(&self.collected)
+        }
+    }
+}
+
+impl Write for Tee<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if self.collected.len() < self.cap {
+            let room = self.cap - self.collected.len();
+            let take = room.min(n);
+            self.collected.extend_from_slice(&buf[..take]);
+            if take < n {
+                self.truncated = true;
+            }
+        } else if n > 0 {
+            self.truncated = true;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_all(stream: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+fn respond_status(stream: &mut TcpStream, status: u16, reason: &str) -> io::Result<()> {
+    let text = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    write_all(stream, text.as_bytes())
+}
+
+/// Reads the `CONNECT` head without consuming a byte of the TLS that follows it.
+fn read_connect_head(stream: &mut TcpStream) -> io::Result<Option<http::Head>> {
+    let deadline = Instant::now() + HEAD_TIMEOUT;
+    let mut buf = vec![0u8; http::MAX_HEAD_BYTES];
+    loop {
+        match stream.peek(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                if let Some(end) = find_head_end(&buf[..n]) {
+                    let mut raw = vec![0u8; end];
+                    stream.read_exact(&mut raw)?;
+                    return http::Head::parse(&raw)
+                        .map(Some)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+                if n >= buf.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no proxy request"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+/// `host:port`, with the host lowercased and checked for anything that could split a header.
+pub fn split_authority(authority: &str) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.len() > 300 {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 443),
+    };
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+/// The path and query of a target, whether the client sent an absolute URL or not.
+pub fn origin_form(target: &str) -> String {
+    let without_scheme = match target.find("://") {
+        Some(i) => &target[i + 3..],
+        None => target,
+    };
+    match without_scheme.find('/') {
+        Some(i) => without_scheme[i..].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.take(4).collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the host did not resolve",
+        ));
+    }
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn root_store() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+fn upstream_tls(
+    host: &str,
+    port: u16,
+    shared: &Arc<Shared>,
+) -> Result<rustls::StreamOwned<ClientConnection, TcpStream>, String> {
+    let mut config = ClientConfig::builder()
+        .with_root_certificates((*shared.roots).clone())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = ServerName::try_from(host.to_string()).map_err(|_| "bad host name".to_string())?;
+    let conn = ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+    let tcp = shared.dialer.dial(host, port).map_err(|e| e.to_string())?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    while tls.conn.is_handshaking() {
+        if let Err(e) = tls.conn.complete_io(&mut tls.sock) {
+            return Err(format!("TLS handshake failed: {e}"));
+        }
+    }
+    Ok(tls)
+}
+
+/// Copies bytes in both directions until either side is done.
+fn tunnel(client: TcpStream, upstream: TcpStream) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(TUNNEL_IDLE));
+    let _ = client.set_write_timeout(Some(TUNNEL_IDLE));
+    let _ = upstream.set_read_timeout(Some(TUNNEL_IDLE));
+    let _ = upstream.set_write_timeout(Some(TUNNEL_IDLE));
+    let mut client_read = client.try_clone()?;
+    let mut upstream_write = upstream.try_clone()?;
+    let forward = thread::Builder::new()
+        .name("creblox-tunnel".to_string())
+        .spawn(move || {
+            let _ = io::copy(&mut client_read, &mut upstream_write);
+            let _ = upstream_write.shutdown(Shutdown::Write);
+        });
+    let mut client_write = client;
+    let mut upstream_read = upstream;
+    let _ = io::copy(&mut upstream_read, &mut client_write);
+    let _ = client_write.shutdown(Shutdown::Write);
+    if let Ok(handle) = forward {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_an_authority_and_refuses_junk() {
+        assert_eq!(
+            split_authority("assetdelivery.roblox.com:443"),
+            Some(("assetdelivery.roblox.com".to_string(), 443))
+        );
+        assert_eq!(
+            split_authority("tr.rbxcdn.com"),
+            Some(("tr.rbxcdn.com".to_string(), 443))
+        );
+        assert!(split_authority("").is_none());
+        assert!(split_authority("bad host:443").is_none());
+        assert!(split_authority("host:notaport").is_none());
+        assert!(split_authority("host:0").is_none());
+    }
+
+    #[test]
+    fn keeps_the_path_and_drops_the_scheme() {
+        assert_eq!(origin_form("https://host/a/b?c=1"), "/a/b?c=1");
+        assert_eq!(origin_form("/a/b?c=1"), "/a/b?c=1");
+        assert_eq!(origin_form("https://host"), "/");
+    }
+
+    #[test]
+    fn redacts_addresses_and_queries() {
+        let text = redact("connect to 192.168.1.5 failed at https://x.test/a?token=abc");
+        assert!(!text.contains("192.168"), "{text}");
+        assert!(!text.contains("token=abc"), "{text}");
+        assert!(text.contains("https://x.test/a"), "{text}");
+    }
+
+    #[test]
+    fn the_empty_stub_is_a_png_with_a_zero_size_canvas() {
+        assert!(rules::EMPTY_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let info = rules::image_info(rules::EMPTY_PNG).unwrap();
+        assert_eq!(info.0, 1);
+        assert_eq!(info.1, 1);
+    }
+}

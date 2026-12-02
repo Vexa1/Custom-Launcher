@@ -44,6 +44,7 @@ mod memory_pressure;
 #[cfg(target_os = "macos")]
 mod memory_pressure_macos;
 mod net_probe;
+mod netproxy;
 mod overlay_spec;
 mod overlay_window;
 mod party;

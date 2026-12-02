@@ -2908,6 +2908,95 @@ pub fn settings_assets(ui: &mut egui::Ui, probe: &mut Probe) {
         settings_card(
             ui,
             probe,
+            "settings.proxy",
+            "Asset proxy",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.about",
+                    "Decrypts only Roblox asset and telemetry hosts on 127.0.0.1. Every other connection is tunnelled byte for byte. Off by default: no listener, no thread, no open socket.",
+                    card(),
+                );
+                ui.add_space(6.0);
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.proxy.enable",
+                    "Enable the asset proxy",
+                    "Off by default: no listener, no thread, no open socket.",
+                    |ui, _probe| toggle_visual(ui, true),
+                );
+                ui.add_space(8.0);
+                probe.label(
+                    ui,
+                    "settings.proxy.routing",
+                    "Launch with proxy (recommended)",
+                    bold(12.5),
+                    text(),
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.listener",
+                    "Listener: 127.0.0.1:58444 (loopback only)",
+                    card(),
+                );
+                ui.add_space(6.0);
+                probe.label(
+                    ui,
+                    "settings.proxy.cert",
+                    "Certificate: Trusted",
+                    bold(12.5),
+                    text(),
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.cert.help",
+                    "A root certificate is generated on this Mac and its key never leaves the CREBLOX folder. Trusting it needs your administrator password.",
+                    card(),
+                );
+                ui.add_space(4.0);
+                pill_button(ui, probe, "settings.proxy.cert.remove", "Remove", false);
+                ui.add_space(8.0);
+                probe.label(
+                    ui,
+                    "settings.proxy.diag",
+                    "Diagnostics",
+                    bold(12.5),
+                    text(),
+                    card(),
+                );
+                probe.label(
+                    ui,
+                    "settings.proxy.state",
+                    "Listener 58444: running",
+                    bold(12.5),
+                    text(),
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.traffic",
+                    "18 request(s): 14 intercepted, 4 tunnelled, 0 blocked.",
+                    card(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    pill_button(ui, probe, "settings.proxy.test", "Test connection", false);
+                    pill_button(ui, probe, "settings.proxy.copy", "Copy diagnostics", false);
+                    pill_button(ui, probe, "settings.proxy.repair", "Repair network settings", false);
+                });
+            },
+        );
+        ui.add_space(12.0);
+        settings_card(
+            ui,
+            probe,
             "settings.assets.bundle",
             "Roblox bundle safety",
             |ui, probe| {
@@ -2922,7 +3011,7 @@ pub fn settings_assets(ui: &mut egui::Ui, probe: &mut Probe) {
                 probe.label(
                     ui,
                     "settings.assets.version",
-                    "Roblox 0.660.0.6600672 · Signature valid",
+                    "Roblox 0.660.0.6600672 \u{00b7} Signature valid",
                     bold(13.0),
                     text(),
                     card(),

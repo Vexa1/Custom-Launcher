@@ -577,3 +577,32 @@ existing FastFlags), and **0.5.102** ships its first piece:
   land in later releases and must call `BackupStore::backup` before writing and `resign` after,
   and restore automatically when a toggle is switched off. The user's go-ahead for the first
   real edit is still required.
+
+## 12. Asset proxy and telemetry (policy from 0.5.103)
+
+Phase 4 is approved in full: an AssetWarp-style local asset proxy plus telemetry blocking, in
+four releases. The old "no proxy, certificate or system-proxy code" rule is superseded by this
+section; the Catalina floor, glow-only rendering, non-blocking UI, no-`unwrap`-on-I/O,
+theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all still hold.
+
+1. **Routing.** Fleasion v2.4's macOS default is a loopback proxy plus `open --env`; CREBLOX
+   does the same on port **58444** (not 58443, so both can run). System proxy through
+   `networksetup` is the selectable fallback. A hosts-file redirect is deliberately not offered:
+   it needs port 443 and administrator rights and can leave the Mac without HTTPS.
+2. **Certificate.** Per-machine root in `asset-proxy/`, key 0600, leaves on demand. Trust only
+   after the card's warning and the macOS administrator prompt (`-p ssl`, System keychain).
+   Removal runs on disable and on request; a failed removal leaves the card saying "Trusted".
+3. **Scope.** Only asset and telemetry hosts are decrypted; everything else is tunnelled. The
+   upstream handshake is completed first, and a failure is tunnelled once, never retried.
+4. **Restore.** A system-proxy route writes every previous value to disk before changing
+   anything, and is restored on Roblox exit, disable, quit, the next start after a crash, and by
+   the watchdog if the listener stops answering. `Repair network settings` also clears a dead
+   loopback proxy left by another tool.
+5. **No secrets.** Cookies, tickets and tokens are never copied, logged or stored; diagnostics
+   redact addresses and query strings; `log.txt` never gets an IP.
+6. **Releases.** 0.5.103 routing + certificate + watchdog + diagnostics (passthrough only);
+   0.5.104 telemetry blocking + capture list; 0.5.105 replace and strip; 0.5.106 Fleasion
+   coexistence and polish. Each release states the exact Settings location and what could not be
+   verified on a real Mac.
+7. **Fleasion.** When its process is present, CREBLOX leaves Roblox's routing alone and says so
+   instead of fighting over it.

@@ -180,6 +180,9 @@ pub mod sha256;
 #[path = "../../src/roblox_bundle.rs"]
 pub mod roblox_bundle;
 
+#[path = "../../src/netproxy/mod.rs"]
+pub mod netproxy;
+
 #[path = "../../src/window_lifecycle.rs"]
 pub mod window_lifecycle;
 

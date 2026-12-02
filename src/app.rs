@@ -446,6 +446,9 @@ pub struct Creblox {
 
 impl Creblox {
     pub fn new(cc: &eframe::CreationContext<'_>, start_in_tray: bool) -> Self {
+        // Undo a system proxy a previous process left behind before anything can apply a new
+        // one. The work runs on its own thread; the window opens immediately.
+        crate::netproxy::startup_recovery();
         // Once an image is on the GPU, egui does not need its CPU-side pixels.
         // Dropping them frees tens of MB with thumbnails, wallpapers and video
         // frames loaded, and nothing in the app reads image data back.
@@ -4649,6 +4652,28 @@ impl Creblox {
                         }
                     }
                 }
+                Msg::ProxyStatus(status) => {
+                    self.assets.proxy = Some(*status);
+                    self.assets.proxy_busy = false;
+                    self.assets.proxy_loaded_at = Some(Instant::now());
+                }
+                Msg::ProxyActionDone(label, result) => {
+                    self.assets.proxy_busy = false;
+                    self.assets.proxy_loaded_at = None;
+                    match result {
+                        Ok(message) => {
+                            self.assets.proxy_error = None;
+                            self.assets.proxy_result = Some(message.clone());
+                            self.status = message;
+                        }
+                        Err(error) => {
+                            self.assets.proxy_error = Some(error.clone());
+                            self.status = format!("Asset proxy: {error}");
+                        }
+                    }
+                    let _ = label;
+                    self.refresh_proxy_status(true);
+                }
                 Msg::BundleSnapshot(result) => {
                     self.assets.busy = false;
                     match result {
@@ -5761,6 +5786,55 @@ impl Creblox {
 
     /// Reads Roblox.app, its version, signature and backups on a worker thread. Safe to call
     /// while a game runs: it only reads, and the profile is never touched.
+    /// Reads the proxy card off the UI thread. `force` bypasses the short freshness window
+    /// that keeps a repaint from spawning a worker every frame.
+    pub fn refresh_proxy_status(&mut self, force: bool) {
+        if self.assets.proxy_busy {
+            return;
+        }
+        if !force
+            && self
+                .assets
+                .proxy_loaded_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.assets.proxy_busy = true;
+        self.assets.proxy_loaded = true;
+        self.assets.proxy_error = None;
+        let method = crate::netproxy::RoutingMethod::from_key(&self.settings.proxy_method);
+        self.spawn(move || {
+            let controller = crate::netproxy::controller();
+            controller.tick();
+            controller.refresh_checks();
+            Msg::ProxyStatus(Box::new(controller.status(method)))
+        });
+    }
+
+    /// Runs one proxy action on a worker thread. The card never waits for `codesign`,
+    /// `security` or `networksetup`.
+    pub fn proxy_action(&mut self, action: crate::netproxy::Action, label: &'static str) {
+        if self.assets.proxy_busy {
+            return;
+        }
+        self.assets.proxy_busy = true;
+        self.assets.proxy_error = None;
+        self.assets.proxy_result = None;
+        self.spawn(move || Msg::ProxyActionDone(label, crate::netproxy::controller().run(action)));
+    }
+
+    /// Applies the master switch: enabling starts the listener, disabling stops it and removes
+    /// the certificate from the keychain.
+    pub fn proxy_apply(&mut self) {
+        let (config, _) = crate::netproxy::config_from(&self.settings);
+        if self.settings.proxy_enabled {
+            self.proxy_action(crate::netproxy::Action::Enable(config), "proxy on");
+        } else {
+            self.proxy_action(crate::netproxy::Action::Disable, "proxy off");
+        }
+    }
+
     pub fn refresh_bundle_state(&mut self) {
         if self.assets.busy {
             return;
@@ -8814,6 +8888,8 @@ impl eframe::App for Creblox {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A system proxy must never outlive the process that applied it.
+        crate::netproxy::controller().shutdown();
         self.watcher_stop.store(true, Ordering::Relaxed);
         self.auto_close_flag.store(false, Ordering::Relaxed);
         self.tray.shutdown();

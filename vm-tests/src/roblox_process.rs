@@ -27,3 +27,8 @@ pub fn take_launches() -> Vec<(u64, Option<String>, String)> {
         .map(|mut launches| std::mem::take(&mut *launches))
         .unwrap_or_default()
 }
+
+/// The proxy watchdog asks whether a player is running; the harness has no Roblox.
+pub fn roblox_running_quick() -> bool {
+    false
+}

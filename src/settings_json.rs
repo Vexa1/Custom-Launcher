@@ -451,6 +451,25 @@ pub fn load_settings_from(dir: &Path) -> Settings {
             .and_then(|n| u32::try_from(n).ok())
             .map(|n| n.clamp(20, 2_000))
             .filter(|n| *n > 0),
+        proxy_enabled: v["proxy_enabled"]
+            .as_bool()
+            .unwrap_or(def.proxy_enabled),
+        proxy_method: match v["proxy_method"].as_str() {
+            Some("system") => "system".to_string(),
+            _ => "env".to_string(),
+        },
+        proxy_port: v["proxy_port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .map(|n| n.clamp(1024, 65_535))
+            .unwrap_or(def.proxy_port),
+        proxy_telemetry_block: v["proxy_telemetry_block"]
+            .as_bool()
+            .unwrap_or(def.proxy_telemetry_block),
+        proxy_capture: v["proxy_capture"].as_bool().unwrap_or(def.proxy_capture),
+        proxy_capture_disk: v["proxy_capture_disk"]
+            .as_bool()
+            .unwrap_or(def.proxy_capture_disk),
         matchmaker_skip: v["matchmaker_skip"]
             .as_array()
             .map(|a| {
@@ -617,6 +636,12 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "matchmaker_enabled": s.matchmaker_enabled,
         "matchmaker_max_ping": s.matchmaker_max_ping,
         "matchmaker_skip": s.matchmaker_skip,
+        "proxy_enabled": s.proxy_enabled,
+        "proxy_method": s.proxy_method,
+        "proxy_port": s.proxy_port,
+        "proxy_telemetry_block": s.proxy_telemetry_block,
+        "proxy_capture": s.proxy_capture,
+        "proxy_capture_disk": s.proxy_capture_disk,
     });
     if let Some(obj) = v.as_object_mut() {
         crate::overlay_spec::SavedImageBox {

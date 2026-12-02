@@ -1,6 +1,6 @@
 [package]
 name = "creblox"
-version = "0.5.102"
+version = "0.5.103"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "CREBLOX — a fast native Roblox launcher with an in-game HUD overlay for macOS"
@@ -45,6 +45,16 @@ igd-next = { version = "0.18", default-features = false, features = ["io_sync"] 
 ureq = { version = "2", features = ["json", "gzip"] }
 matroska-demuxer = "0.8.1"
 vp8-decoder = "0.1.1"
+# Asset proxy: TLS termination on loopback. `rustls` and `ring` are already in the tree through
+# ureq's TLS stack, so the only new code is rcgen, which issues this machine's local CA and its
+# per-host leaf certificates with the same ring backend. No OpenSSL, no async runtime and no
+# extra runtime requirement on macOS 10.15.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+# Upstream verification for intercepted requests. The public web PKI roots are enough: a host
+# this build cannot verify is tunnelled untouched instead of decrypted, which is the safe
+# direction for a corporate proxy or a pinned endpoint.
+webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
