@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.111
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.112
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -659,6 +659,22 @@ intercepted connection ended with *peer closed connection without sending TLS cl
 | **Copy diagnostics: self-test** | A rustls client that trusts **only this machine's root** opens the listener, handshakes and sends one `GET /` to `assetdelivery.roblox.com`, so `Self-test: passed — HTTP 200 from assetdelivery.roblox.com over TLSv1_2, ALPN http/1.1, N bytes back` is evidence about the whole path rather than about a certificate. It runs on its own thread after the listener binds, so turning the proxy on never waits on the network, and the line stays in diagnostics while the proxy is off. |
 | **Test connection** | Names the negotiated version beside the leaf size: `TLS handshake with <host> succeeded (TLSv1_2, leaf N bytes, chain trusted for the host).` |
 | **Not verified here** | No Mac and no Roblox client in this VM, so the real handshake through the game's own TLS stack, the keychain approval and the bundle re-sign are **not** proven by the build. The loopback tests prove the leaf names, the RSA-2048 keys (modulus parsed from the SPKI), issuer-equals-root-subject, `CA:FALSE`, serverAuth and the SAN, the 1.2 negotiation, the rotation, the stale-block replacement, the connection log and the self-test. |
+
+### 2.8i Proxy evidence and the Roblox cache (0.5.112)
+
+The 0.5.111 certificate is accepted on a real Mac, but every proxied connection there ended
+`requests=0 in=0 out=0 closed=client`: the `CONNECT` is answered, the handshake finishes, and
+then the client sends nothing at all. This release makes that visible where the user is
+already looking, and adds the one thing that can rule Roblox's own download cache out.
+
+| Piece | Behaviour |
+|---|---|
+| **Interception is counted at the request** | `Stats::intercepted` now moves when the **first request** is read, not when a `CONNECT` is answered, and a separate `handshake_no_request` counter counts the sessions that stop in between. The traffic line reads `N request(s): I intercepted, T tunnelled, B blocked. H handshake(s) finished without a request.`, and **Copy diagnostics** prints `Handshakes with no request: H`. |
+| **The per-connection log is on the card** | Settings → Assets → Asset proxy → **Diagnostics** lists the same last 20 records Copy diagnostics prints, newest first: `#n host · handshake ok, N request(s) · TLS version · in x out y · closed by …`. A failed handshake is red, a handshake that carried no request is orange. |
+| **Clear Roblox cache** | Settings → Assets → Asset proxy → inside the **Asset proxy** card, on the row beside *Clear disk cache* → **Clear Roblox cache**. Greyed with *Quit Roblox first.* while the client runs, and the action re-checks. Moves `rbx-storage`, `rbx-storage-sc`, `rbx-storage.db`, `rbx-storage.db-shm`, `rbx-storage.db-wal` and `rbx-storage.id` from `~/Library/Roblox` into `~/Library/Application Support/CREBLOX/roblox-cache-backup/<YYYY-MM-DD-HHMMSS>/`. It **renames**, never deletes, and never touches `InExperience_cache` or `UniversalApp_cache`. The exact result (`Moved 6 item(s) to …`, or each item that failed and why) is shown under the buttons. |
+| **Restore cache** | Beside it. Moves the newest backup back into `~/Library/Roblox`, refuses to overwrite anything Roblox has recreated since (that item stays in the backup and is named in the result), and removes the backup folder only when it is empty. Runs on the action worker thread, never on the UI thread. |
+| **Self-test entries** | The self-test's request carries `x-creblox-self-test: 1`, so its capture row is labelled `self-test` instead of passing for a game asset. **Test connection** only completes a handshake, so it produces no capture entry to label. |
+| **Not verified here** | No Mac in this VM: move and restore are proven on temp folders, and the new rows compile but were not looked at. Nothing here claims to fix the `requests=0` session itself. |
 
 ### 2.9 Shell, menu bar and integrations
 

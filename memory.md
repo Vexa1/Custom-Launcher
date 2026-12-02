@@ -681,3 +681,21 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     thread so enabling the proxy never waits on the network. A Linux `cargo check --target
     x86_64-apple-darwin` also needs an Apple SDK header: a two-declaration `CommonCrypto` stub on
     the include path plus zig's clang is enough for the type-check.
+
+11. **0.5.112 proxy evidence and the Roblox cache.** On a real Mac 0.5.111's certificate is
+    accepted and the handshake completes, but every intercepted connection ends
+    `requests=0 in=0 out=0 closed=client` (259 of them across `assetdelivery`, `tr.rbxcdn.com`
+    and `ecsv2`): the `CONNECT` is answered and the client then sends nothing. This release is
+    diagnosis, not a fix. `Stats::intercepted` now counts a connection only when its first
+    request is read, and `handshake_no_request` counts the sessions that stop after the
+    handshake; the traffic line and Copy diagnostics print both. The Diagnostics card itself
+    lists the last 20 connection records (newest first) with the handshake result, TLS version,
+    bytes each way and who closed. The self-test's request carries `x-creblox-self-test: 1` so
+    its capture row is labelled `self-test`. Settings → Assets → Asset proxy gained **Clear
+    Roblox cache** and **Restore cache**: `rbx-storage`, `rbx-storage-sc`, `rbx-storage.db`,
+    `rbx-storage.db-shm`, `rbx-storage.db-wal` and `rbx-storage.id` are **renamed** out of
+    `~/Library/Roblox` into `<data>/roblox-cache-backup/<YYYY-MM-DD-HHMMSS>/` and back; nothing
+    is deleted, `InExperience_cache` and `UniversalApp_cache` are never touched, both buttons
+    refuse while Roblox runs, and a restore never overwrites a file Roblox has recreated.
+    `src/roblox_cache.rs` holds the move logic with `clear_in`/`restore_from` taking explicit
+    folders so `vm-tests/tests/roblox_cache.rs` can prove the rules on temp dirs.
