@@ -61,6 +61,7 @@ mod release_links;
 // the service and its inspection UI, so a few of its API items have no in-crate caller yet.
 #[allow(dead_code)]
 mod roblox_bundle;
+mod roblox_cache;
 mod roblox_process;
 mod scroll;
 mod server_hop;

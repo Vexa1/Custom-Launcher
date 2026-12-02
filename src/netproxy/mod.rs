@@ -134,6 +134,10 @@ pub enum Action {
     RepairNetwork,
     ClearCapture,
     ClearDiskCache,
+    /// Moves Roblox's `rbx-storage*` out of `~/Library/Roblox` into a timestamped backup.
+    ClearRobloxCache,
+    /// Puts the newest cache backup back into `~/Library/Roblox`.
+    RestoreRobloxCache,
     TrustRobloxCa,
     RemoveRobloxCa,
     AddRule { asset_id: u64, action: rules::Action },
@@ -649,6 +653,22 @@ impl Controller {
             Action::ClearDiskCache => {
                 let removed = self.disk_cache().clear();
                 Ok(format!("Deleted {removed} cached file(s)."))
+            }
+            Action::ClearRobloxCache => {
+                if crate::roblox_process::roblox_running_quick() {
+                    return Err(
+                        "Roblox is running. Quit it first (CREBLOX → Close Roblox).".to_string()
+                    );
+                }
+                crate::roblox_cache::clear()
+            }
+            Action::RestoreRobloxCache => {
+                if crate::roblox_process::roblox_running_quick() {
+                    return Err(
+                        "Roblox is running. Quit it first (CREBLOX → Close Roblox).".to_string()
+                    );
+                }
+                crate::roblox_cache::restore()
             }
             Action::AddRule { asset_id, action } => {
                 if asset_id == 0 {

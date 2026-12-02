@@ -2352,6 +2352,42 @@ impl Creblox {
                     ));
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                let roblox_busy = status.as_ref().is_some_and(|s| s.roblox_running);
+                if ui
+                    .add_enabled(
+                        !self.assets.proxy_busy && !roblox_busy,
+                        egui::Button::new("Clear Roblox cache"),
+                    )
+                    .on_disabled_hover_text("Quit Roblox first.")
+                    .clicked()
+                {
+                    action = Some((
+                        crate::netproxy::Action::ClearRobloxCache,
+                        "clear Roblox cache",
+                    ));
+                }
+                if ui
+                    .add_enabled(
+                        !self.assets.proxy_busy && !roblox_busy,
+                        egui::Button::new("Restore cache"),
+                    )
+                    .on_disabled_hover_text("Quit Roblox first.")
+                    .clicked()
+                {
+                    action = Some((
+                        crate::netproxy::Action::RestoreRobloxCache,
+                        "restore Roblox cache",
+                    ));
+                }
+                small_text(
+                    ui,
+                    "Moves rbx-storage* out of ~/Library/Roblox into a timestamped folder under \
+                     the CREBLOX data folder, and back. Nothing is deleted; \
+                     InExperience_cache and UniversalApp_cache are never touched."
+                        .to_string(),
+                );
+            });
             let rows = crate::netproxy::controller().capture_page(
                 &self.assets.capture_query,
                 self.assets.capture_kind,
