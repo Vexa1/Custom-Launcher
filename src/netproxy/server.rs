@@ -247,22 +247,24 @@ type ClientReader = BufReader<ClientStream>;
 /// and so a future Fleasion hand-off has one place to change the next hop.
 pub trait Dialer: Send + Sync {
     fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream>;
+    /// The next hops captured before a hosts redirect. A test dialer keeps its own answers.
+    fn set_upstream(&self, _upstream: Upstreams) {}
 }
 
 /// The real network: resolve and connect, or use the address captured before a redirect.
 pub struct SystemDialer {
-    upstream: Upstreams,
+    upstream: Mutex<Upstreams>,
 }
 
 impl SystemDialer {
     pub fn new() -> Self {
-        Self {
-            upstream: Upstreams::default(),
-        }
+        Self::with_upstream(Upstreams::default())
     }
 
     pub fn with_upstream(upstream: Upstreams) -> Self {
-        Self { upstream }
+        Self {
+            upstream: Mutex::new(upstream),
+        }
     }
 }
 
@@ -276,9 +278,20 @@ impl Dialer for SystemDialer {
     fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream> {
         // The captured address wins: after a hosts redirect, resolving this name again returns
         // 127.0.0.1 and would dial ourselves.
-        match self.upstream.get(host, port) {
+        let captured = self
+            .upstream
+            .lock()
+            .ok()
+            .and_then(|upstream| upstream.get(host, port));
+        match captured {
             Some(addr) => connect_addrs(std::iter::once(addr)),
             None => dial(host, port),
+        }
+    }
+
+    fn set_upstream(&self, upstream: Upstreams) {
+        if let Ok(mut slot) = self.upstream.lock() {
+            *slot = upstream;
         }
     }
 }

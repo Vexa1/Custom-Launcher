@@ -3097,6 +3097,110 @@ impl Creblox {
                             });
                         });
                 }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Hosts redirect").size(13.0).strong());
+                let redirect_state = status.as_ref().map(|status| status.redirect.clone());
+                small_text(
+                    ui,
+                    match redirect_state.as_ref() {
+                        Some(state) => format!("Redirect: {}", state.label()),
+                        None => "Redirect: unknown until the proxy status loads.".to_string(),
+                    },
+                );
+                small_text(
+                    ui,
+                    "Points only assetdelivery.roblox.com, fts.rbxcdn.com and \
+                     contentdelivery.roblox.com at this Mac, through one marked block in \
+                     /etc/hosts, so Roblox's asset traffic reaches the proxy. No other line is \
+                     touched, and the startup, auth and login hosts are never redirected."
+                        .to_string(),
+                );
+                let helper_running = matches!(
+                    status.as_ref().map(|status| &status.helper),
+                    Some(crate::helper::State::Running { .. })
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if !self.assets.proxy_confirm_redirect
+                        && ui
+                            .add_enabled(
+                                !self.assets.proxy_busy && helper_running,
+                                egui::Button::new("Enable hosts redirect..."),
+                            )
+                            .clicked()
+                    {
+                        self.assets.proxy_confirm_redirect = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.assets.proxy_busy,
+                            egui::Button::new("Remove redirect"),
+                        )
+                        .clicked()
+                    {
+                        action = Some((
+                            crate::netproxy::Action::DisableRedirect,
+                            "remove hosts redirect",
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.assets.proxy_busy,
+                            egui::Button::new("Repair hosts file"),
+                        )
+                        .clicked()
+                    {
+                        action = Some((
+                            crate::netproxy::Action::RepairHosts,
+                            "repair hosts file",
+                        ));
+                    }
+                });
+                if !helper_running {
+                    small_text(
+                        ui,
+                        "The redirect needs the helper running; install it above first."
+                            .to_string(),
+                    );
+                }
+                if self.assets.proxy_confirm_redirect {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.surface_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            crate::theme::text_ink(ui, ORANGE).gamma_multiply(0.55),
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "This edits /etc/hosts as root, through the helper. It adds \
+                                     one marked block pointing assetdelivery.roblox.com, \
+                                     fts.rbxcdn.com and contentdelivery.roblox.com at this Mac; \
+                                     every other line is kept exactly as it is, and the startup, \
+                                     auth and login hosts are never redirected. A copy from \
+                                     before the first edit is kept in CREBLOX's data folder, and \
+                                     Remove redirect or Repair hosts file puts it back.",
+                                )
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Enable redirect").clicked() {
+                                    self.assets.proxy_confirm_redirect = false;
+                                    action = Some((
+                                        crate::netproxy::Action::EnableRedirect,
+                                        "enable hosts redirect",
+                                    ));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.assets.proxy_confirm_redirect = false;
+                                }
+                            });
+                        });
+                }
                 ui.label(RichText::new("Diagnostics").size(13.0).strong());
                 match status.as_ref() {
                     Some(status) => {

@@ -229,6 +229,47 @@ fn install_script(exe: &std::path::Path, uid: u32) -> String {
     )
 }
 
+/// Puts a saved hosts copy back over the system file after one administrator prompt, then reads
+/// the file and compares it with the copy. Used by Repair when the helper is not running.
+///
+/// The copy must not contain a CREBLOX block: restoring one would put the redirect back.
+pub fn restore_hosts_copy(saved: &std::path::Path) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = saved;
+        Err("the hosts redirect is a macOS routing path".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let text = std::fs::read_to_string(saved)
+            .map_err(|e| format!("could not read {}: {e}", saved.display()))?;
+        if text.len() > 1024 * 1024 {
+            return Err("the saved copy is too large to be a hosts file".to_string());
+        }
+        match hosts::inspect(&text) {
+            hosts::Planted::Absent => {}
+            other => {
+                return Err(format!(
+                    "the saved copy is not a clean hosts file ({other:?}); refusing to restore it"
+                ))
+            }
+        }
+        let script = format!(
+            "cp -f {src} {dst}\nchown root:wheel {dst}\nchmod 644 {dst}\n",
+            src = shell_quote(&saved.display().to_string()),
+            dst = apply::SYSTEM
+        );
+        elevated(&script)?;
+        let after = apply::HostsFile::system()
+            .read()
+            .map_err(|e| format!("{e}; the file may not have been restored"))?;
+        if after != text {
+            return Err("the file does not match the saved copy after the restore".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Runs a script as root after macOS's own administrator prompt.
 #[cfg(target_os = "macos")]
 fn elevated(script: &str) -> Result<(), String> {

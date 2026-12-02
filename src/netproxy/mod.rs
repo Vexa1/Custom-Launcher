@@ -16,6 +16,7 @@
 
 pub mod ca;
 pub mod capture;
+pub mod redirect;
 pub mod http;
 pub mod route;
 pub mod rules;
@@ -144,6 +145,12 @@ pub enum Action {
     InstallHelper,
     /// Removes the helper's plist, binary and socket.
     RemoveHelper,
+    /// Plants the marked `/etc/hosts` block after the proxy and the relay are known to be up.
+    EnableRedirect,
+    /// Removes the block through the helper.
+    DisableRedirect,
+    /// Restores the saved copy of `/etc/hosts`, or removes a block left without one.
+    RepairHosts,
     TrustRobloxCa,
     RemoveRobloxCa,
     AddRule { asset_id: u64, action: rules::Action },
@@ -203,6 +210,8 @@ pub struct Status {
     pub self_test: Option<String>,
     /// The privileged hosts-redirect helper: installed, running, or why not.
     pub helper: crate::helper::State,
+    /// The `/etc/hosts` redirect: active, removed, stale or damaged, as the file reads.
+    pub redirect: redirect::State,
 }
 
 impl Status {
@@ -580,7 +589,22 @@ impl Controller {
 
     /// Quit path: stop, restore, never remove the certificate on its own.
     pub fn shutdown(&self) {
+        // Before the listener closes, so Roblox is never pointed at a socket with no answer.
+        redirect::remove_quiet();
         let _ = self.stop(false);
+    }
+
+    /// Hands the running listener the addresses captured before a hosts redirect, and remembers
+    /// them so a later restart uses them too. The addresses are never printed.
+    pub fn set_upstream(&self, upstream: Upstreams) {
+        if let Ok(mut config) = self.last_config.lock() {
+            config.upstream = upstream.clone();
+        }
+        if let Ok(run) = self.run.lock() {
+            if let Some(run) = run.as_ref() {
+                run.shared.dialer.set_upstream(upstream);
+            }
+        }
     }
 
     /// First-run recovery: undo a system proxy a previous process left behind.
@@ -619,6 +643,8 @@ impl Controller {
                 Ok("The proxy settings were applied.".to_string())
             }
             Action::Disable => {
+                // Feature off: the redirect goes before the listener it points at.
+                let _ = redirect::disable();
                 let ca = self.remove_bundle_ca();
                 self.stop(true)?;
                 let mut line = "The proxy is off. Its certificate was removed from the keychain."
@@ -679,7 +705,14 @@ impl Controller {
                 crate::roblox_cache::restore()
             }
             Action::InstallHelper => crate::helper::install(),
-            Action::RemoveHelper => crate::helper::remove(),
+            Action::RemoveHelper => {
+                // The block outlives the helper it cannot be removed through, so it goes first.
+                let _ = redirect::disable();
+                crate::helper::remove()
+            }
+            Action::EnableRedirect => redirect::enable(&self.dir()),
+            Action::DisableRedirect => redirect::disable(),
+            Action::RepairHosts => redirect::repair(&self.dir()),
             Action::AddRule { asset_id, action } => {
                 if asset_id == 0 {
                     return Err("the asset id has to be a positive number".to_string());
@@ -869,6 +902,8 @@ impl Controller {
         // Two path checks when the helper is absent, one short socket question when it is not;
         // this runs on the status worker, never on the UI thread.
         status.helper = crate::helper::status();
+        // A file read, plus one loopback probe only when a block is present.
+        status.redirect = redirect::state();
         status.launch = launch_record();
         status
     }
@@ -1188,6 +1223,32 @@ impl Controller {
             status.max_tls.label()
         ));
         out.push_str(&format!("Helper: {}\n", status.helper.label()));
+        out.push_str(&format!("Hosts redirect: {}\n", status.redirect.label()));
+        out.push_str(&format!(
+            "Hosts redirect hosts: {}\n",
+            {
+                let names = redirect::file()
+                    .read()
+                    .map(|text| crate::helper::hosts::redirected_hosts(&text))
+                    .unwrap_or_default();
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            }
+        ));
+        out.push_str(&format!(
+            "Hosts redirect saved copy: {}\n",
+            {
+                let saved = redirect::backup_path(&self.dir());
+                if saved.exists() {
+                    saved.display().to_string()
+                } else {
+                    "none".to_string()
+                }
+            }
+        ));
         out.push_str(&format!(
             "Helper version: {}\n",
             status.helper.version().unwrap_or("—")
@@ -1690,7 +1751,14 @@ pub fn prepare_launch(settings: &crate::settings::Settings) -> LaunchRouting {
 pub fn startup_recovery() {
     let _ = thread::Builder::new()
         .name("creblox-proxy-recover".to_string())
-        .spawn(|| controller().recover_stale_route());
+        .spawn(|| {
+            controller().recover_stale_route();
+            // A block left by a run that died points at a port nothing answers: take it out.
+            if let Some(line) = redirect::sweep() {
+                controller().set_notice(Some(line));
+            }
+            redirect::start_keeper();
+        });
 }
 
 /// Called by the process watcher when Roblox starts or exits.

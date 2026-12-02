@@ -193,6 +193,8 @@ pub mod helper_hosts;
 // branches drop out on the test host; `status` then answers `unavailable`.
 #[path = "../../src/helper/mod.rs"]
 pub mod helper;
+#[path = "../../src/netproxy/upstream.rs"]
+pub mod netproxy_upstream;
 
 #[path = "../../src/netproxy/mod.rs"]
 pub mod netproxy;

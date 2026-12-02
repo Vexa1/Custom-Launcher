@@ -193,6 +193,14 @@ pub fn redirected_hosts(text: &str) -> Vec<String> {
     }
 }
 
+/// The startup question: a block is there, and nothing answers the port it points at.
+///
+/// `relay_answers` is the app's loopback probe of the port the block names; this function only
+/// decides what the pair means, which is what makes the decision testable without a live proxy.
+pub fn stale(text: &str, relay_answers: bool) -> bool {
+    matches!(inspect(text), Planted::Present { .. }) && !relay_answers
+}
+
 /// Whether a block is present *and* points at this Mac.
 pub fn points_at_us(text: &str) -> bool {
     if !matches!(inspect(text), Planted::Present { .. }) {

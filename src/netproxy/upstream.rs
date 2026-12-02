@@ -57,11 +57,8 @@ impl Upstreams {
         self.pairs.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty()
-    }
-
     /// A test-only constructor: the resolver cannot be asked for a known answer.
+    #[cfg(test)]
     pub fn from_pairs(pairs: Vec<(String, SocketAddr)>) -> Self {
         Self { pairs }
     }

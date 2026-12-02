@@ -170,6 +170,17 @@ fn file_without_final_newline_keeps_its_lines() {
 }
 
 #[test]
+fn a_block_at_startup_is_stale_only_when_nothing_answers() {
+    // What the startup sweep decides, with the probe's answer passed in.
+    let planted = hosts::plant(ORIGINAL).expect("plant");
+    assert!(hosts::stale(&planted, false), "a dead port means stale");
+    assert!(!hosts::stale(&planted, true), "a live listener is not stale");
+    assert!(!hosts::stale(ORIGINAL, false), "no block is not stale");
+    let damaged = format!("{ORIGINAL}{}\n", hosts::BEGIN);
+    assert!(!hosts::stale(&damaged, false), "a damaged marker is not a block");
+}
+
+#[test]
 fn only_asset_hosts_can_be_named() {
     assert_eq!(
         hosts::HOSTS.to_vec(),

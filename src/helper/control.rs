@@ -116,8 +116,10 @@ pub trait Actions {
     }
 }
 
-/// The daemon as it ships in this build: it answers, and refuses to change the system.
+/// A backend that answers and changes nothing: the protocol tests drive it, and it is the
+/// reference for what "understood but did nothing" looks like.
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct StubActions {
     /// Sent in the `status` detail, so the app can show what it is talking to.
     pub uptime_note: String,
