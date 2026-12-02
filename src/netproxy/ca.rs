@@ -31,8 +31,11 @@ pub const CA_CERT_FILE: &str = "creblox-proxy-ca.pem";
 pub const CA_KEY_FILE: &str = "creblox-proxy-ca.key";
 pub const CA_META_FILE: &str = "creblox-proxy-ca.json";
 
-/// Leaf and root lifetime. macOS rejects leaf certificates valid for longer than 398 days.
-const VALIDITY_DAYS: i64 = 397;
+/// Root lifetime. macOS rejects certificates valid for longer than 398 days.
+const CA_VALIDITY_DAYS: i64 = 397;
+/// Leaf lifetime. Short enough that a leaked leaf key stops being useful quickly, and well
+/// under the 398-day cap every Apple TLS stack enforces.
+pub const LEAF_VALIDITY_DAYS: i64 = 90;
 /// Replace the root before it expires, so the user is never surprised mid-session.
 const ROTATE_AFTER_SECS: u64 = 300 * 24 * 60 * 60;
 /// One entry per intercepted host; a real session touches a few dozen.
@@ -68,6 +71,7 @@ pub struct CaStatus {
     pub trust: Trust,
     pub cert_path: Option<PathBuf>,
     /// Set when removal was asked for and macOS still trusts the root.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub removal_failed: bool,
     pub error: Option<String>,
 }
@@ -88,6 +92,7 @@ impl std::fmt::Debug for Leaf {
 pub struct Authority {
     /// The exact certificate that macOS was asked to trust.
     cert_der: CertificateDer<'static>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub cert_pem: String,
     issuer: Certificate,
     key: KeyPair,
@@ -148,8 +153,8 @@ fn ymd(days_from_now: i64) -> (i32, u8, u8) {
 }
 
 /// The validity window every certificate this module issues gets.
-fn validity() -> ((i32, u8, u8), (i32, u8, u8)) {
-    (ymd(-1), ymd(VALIDITY_DAYS))
+fn validity(days: i64) -> ((i32, u8, u8), (i32, u8, u8)) {
+    (ymd(-1), ymd(days))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -170,7 +175,7 @@ fn ca_params() -> CertificateParams {
     params.distinguished_name = dn();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let (from, until) = validity();
+    let (from, until) = validity(CA_VALIDITY_DAYS);
     params.not_before = date_time_ymd(from.0, from.1, from.2);
     params.not_after = date_time_ymd(until.0, until.1, until.2);
     params
@@ -268,7 +273,7 @@ impl Authority {
         params.is_ca = IsCa::NoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let (from, until) = validity();
+        let (from, until) = validity(LEAF_VALIDITY_DAYS);
         params.not_before = date_time_ymd(from.0, from.1, from.2);
         params.not_after = date_time_ymd(until.0, until.1, until.2);
         let cert = params
@@ -386,6 +391,7 @@ pub trait Keychain: Send + Sync {
 
 /// macOS' System keychain, through `security` and one `osascript` approval prompt.
 pub struct SystemKeychain {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub cert_path: PathBuf,
 }
 
@@ -531,6 +537,7 @@ pub fn remove(data_dir: &Path, keychain: &dyn Keychain) -> Result<(), String> {
 
 /// A keychain double for the VM tests: it remembers trust and can refuse work.
 #[derive(Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct FakeKeychain {
     pub trusted: Mutex<bool>,
     pub fail_remove: Mutex<bool>,

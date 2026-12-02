@@ -3248,7 +3248,7 @@ impl Creblox {
                     if let Some(path) = path_opt {
                         self.settings.bg_mode = BgMode::Wallpaper;
                         self.settings.bg_wallpaper = path.clone();
-                        save_settings(&self.settings);
+                        crate::auth::save_settings(&self.settings);
                         apply_theme(&self.ctx, &self.settings);
                         self.request_wallpaper_load(path);
                     }
@@ -5120,7 +5120,7 @@ impl Creblox {
                         }
                         TrayEvent::ToggleDiscordRpc => {
                             self.settings.discord_rpc_enabled = !self.settings.discord_rpc_enabled;
-                            save_settings(&self.settings);
+                            crate::auth::save_settings(&self.settings);
                             self.sync_discord_presence();
                             self.sync_tray_state();
                         }
@@ -5459,7 +5459,7 @@ impl Creblox {
                                 }
                                 if let Some(auto_kill) = hf.auto_close_roblox {
                                     self.settings.auto_close_roblox = auto_kill;
-                                    save_settings(&self.settings);
+                                    crate::auth::save_settings(&self.settings);
                                     self.auto_close_flag.store(auto_kill, Ordering::Relaxed);
                                 }
                                 note = hf.status_note;
@@ -5817,9 +5817,18 @@ impl Creblox {
         if checks_stale {
             self.assets.proxy_checks_at = Some(std::time::Instant::now());
         }
+        let ca_wanted = self.settings.proxy_ca_in_bundle;
         self.spawn(move || {
             let controller = crate::netproxy::controller();
             controller.tick();
+            if let Some(result) = controller.maintain_bundle_ca(ca_wanted) {
+                match result {
+                    Ok(line) => controller.set_notice(Some(line)),
+                    Err(e) => controller.set_notice(Some(format!(
+                        "The CA in Roblox.app was not updated: {e}"
+                    ))),
+                }
+            }
             if checks_stale {
                 controller.refresh_checks();
             }
@@ -5853,6 +5862,8 @@ impl Creblox {
                 self.proxy_action(crate::netproxy::Action::Enable(config), "proxy on");
             }
         } else {
+            self.settings.proxy_ca_in_bundle = false;
+            crate::auth::save_settings(&self.settings);
             self.proxy_action(crate::netproxy::Action::Disable, "proxy off");
         }
     }
@@ -7497,7 +7508,7 @@ impl eframe::App for Creblox {
                             self.settings.overlay_image_w = img.w.max(0) as u16;
                             self.settings.overlay_image_h = img.h.max(0) as u16;
                         }
-                        save_settings(&self.settings);
+                        crate::auth::save_settings(&self.settings);
                         self.status = format!(
                             "HUD positions saved ({} panels)",
                             self.settings.overlay_panels.len()
@@ -7582,7 +7593,7 @@ impl eframe::App for Creblox {
                 let s = img_path.display().to_string();
                 self.settings.bg_mode = BgMode::Wallpaper;
                 self.settings.bg_wallpaper = s.clone();
-                save_settings(&self.settings);
+                crate::auth::save_settings(&self.settings);
                 apply_theme(ui.ctx(), &self.settings);
                 self.request_wallpaper_load(s);
             }
@@ -8206,7 +8217,7 @@ impl eframe::App for Creblox {
 
         if toggle_theme {
             self.settings.dark = !self.settings.dark;
-            save_settings(&self.settings);
+            crate::auth::save_settings(&self.settings);
             apply_theme(ui.ctx(), &self.settings);
         }
         if refresh_auth {
@@ -8850,7 +8861,7 @@ impl eframe::App for Creblox {
                 }
                 Action::SkipServer(job_id) => {
                     if crate::matchmaker::add_skip(&mut self.settings.matchmaker_skip, &job_id) {
-                        save_settings(&self.settings);
+                        crate::auth::save_settings(&self.settings);
                         self.status = format!(
                             "Matchmaker will skip this server from now on ({} skipped)",
                             self.settings.matchmaker_skip.len()

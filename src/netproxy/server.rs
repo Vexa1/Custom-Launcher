@@ -209,6 +209,84 @@ impl Shared {
     }
 }
 
+/// The one host Test connection asks the proxy for.
+pub const TEST_HOST: &str = "assetdelivery.roblox.com";
+
+/// Runs a real TLS handshake through the listener and reports the exact failure when it breaks.
+///
+/// The certificate the proxy presents is verified against `root` with the same rules Roblox uses:
+/// SAN matching the host, serverAuth EKU, a chain to the root and a current validity window. A
+/// handshake that fails here is the failure the game would see, including the alert type.
+pub fn tls_probe(
+    port: u16,
+    host: &str,
+    root: rustls::pki_types::CertificateDer<'static>,
+) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("could not reach the listener: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok();
+    let mut stream = stream;
+    write!(
+        stream,
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Connection: keep-alive\r\n\r\n"
+    )
+    .map_err(|e| format!("could not ask the listener for {host}: {e}"))?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status = String::new();
+    reader
+        .read_line(&mut status)
+        .map_err(|e| format!("the listener did not answer: {e}"))?;
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("the listener answered: {}", status.trim()));
+    }
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("the listener's answer was cut off: {e}")),
+        }
+    }
+    let stream = reader.into_inner();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(root)
+        .map_err(|e| format!("could not trust the proxy certificate: {e}"))?;
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("{host} is not a valid TLS name: {e}"))?;
+    let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+        .map_err(|e| format!("could not start TLS: {e}"))?;
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    match tls.conn.complete_io(&mut tls.sock) {
+        Ok(_) => {
+            let bytes = tls
+                .conn
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|cert| cert.len())
+                .unwrap_or(0);
+            Ok(format!(
+                "TLS handshake with {host} succeeded (leaf {bytes} bytes, chain trusted for the host)."
+            ))
+        }
+        Err(e) => {
+            let detail = format!("{e:?}");
+            Err(format!("TLS handshake with {host} failed: {e} [{detail}]"))
+        }
+    }
+}
+
 /// Replaces anything that looks like an address with a placeholder, so `log.txt` never holds
 /// one, and drops the query from any URL in a message (it can carry a signature).
 pub fn redact(text: &str) -> String {

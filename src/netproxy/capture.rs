@@ -56,6 +56,7 @@ pub struct Entry {
 
 /// A row for the UI, cheap to clone out of the lock.
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct EntryView {
     pub id: u64,
     pub host: String,
@@ -113,6 +114,7 @@ impl Capture {
         self.entries.len()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -264,6 +266,7 @@ impl DiskCache {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -289,6 +292,7 @@ impl DiskCache {
         Some(path)
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn total(&self) -> u64 {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
@@ -301,6 +305,7 @@ impl DiskCache {
             .sum()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn count(&self) -> usize {
         fs::read_dir(&self.dir)
             .map(|entries| {

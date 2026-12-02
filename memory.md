@@ -604,11 +604,20 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    0.5.104 telemetry blocking + capture list under **Settings → Assets → Traffic and capture**
    (below the Asset proxy card); 0.5.105 replace and strip under **Settings → Assets →
    Replacements and strips** (below Traffic and capture); 0.5.106 Fleasion coexistence and
-   polish. Each release states the exact Settings location and what could not be verified on a
-   real Mac. Switches apply to a running listener through `Action::Reconfigure`, so turning
+   polish; 0.5.107 opt-in **Trust CA in Roblox** under **Settings → Assets → Asset proxy**
+   (backup, append, re-sign, automatic restore and version re-apply). Each release states the
+   exact Settings location and what could not be verified on a real Mac. Switches apply to a running listener through `Action::Reconfigure`, so turning
    capture or telemetry off never restarts it.
 7. **Fleasion.** When its process is present, CREBLOX leaves Roblox's routing alone and says so
    instead of fighting over it. `Controller::tick` restores any system proxy CREBLOX had changed
    as soon as Fleasion appears, and the next launch after it quits uses CREBLOX's routing again.
    Forwarding through Fleasion was rejected: chaining two intercepting proxies would need its
    port and CA and could break TLS for the game.
+8. **CA in Roblox.** Roblox validates against its own `cacert.pem` files, not the keychain, so
+   0.5.107 appends the CREBLOX root to the two files under `Contents/Resources/ssl/` and
+   `Contents/MacOS/RobloxPlayerInstaller.app/Contents/Resources/ssl/` only. It backs each up,
+   appends inside marked lines, and re-signs ad hoc with quarantine cleared. Removal restores
+   from backup, checks SHA-256 and re-signs; it runs when the proxy is disabled, and the UI says
+   the CA is still in the bundle when that fails. `roblox-ca.json` records the edited version so
+   a Roblox update is re-applied only while the feature is on. Test connection is a real TLS
+   handshake (SAN, serverAuth, chain, 90-day leaves).

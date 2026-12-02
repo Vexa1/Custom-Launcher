@@ -36,6 +36,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn describe(&self) -> String {
         if self.enabled {
             format!("{}:{}", self.host, self.port)
@@ -194,6 +195,7 @@ impl Backend for MacBackend {
 }
 
 /// Parses `networksetup -getwebproxy` / `-getsecurewebproxy` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_endpoint(text: &str) -> Result<Endpoint, String> {
     let mut endpoint = Endpoint::default();
     for line in text.lines() {
@@ -315,6 +317,7 @@ pub struct SystemState {
     pub applied: bool,
     pub services: usize,
     pub reachable: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub error: Option<String>,
 }
 

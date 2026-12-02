@@ -3365,6 +3365,86 @@ fn seg_label(ui: &mut egui::Ui, probe: &mut Probe, label: &str, active: bool) {
 // Gallery
 // ---------------------------------------------------------------------------
 
+/// The opt-in CA step on its own, so the warning, per-file state and both actions can be
+/// inspected at the minimum window size without the rest of the Assets tab pushing them down.
+pub fn settings_proxy_ca(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 10, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.proxy.ca",
+            "Trust CA in Roblox",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.about",
+                    "Roblox checks its own CA files, not the keychain, so trusting the certificate above is not enough on its own.",
+                    card(),
+                );
+                ui.add_space(6.0);
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.files",
+                    "CA in Roblox bundle: yes (2/2) (player: yes, installer: yes)",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.help",
+                    "Adds the CREBLOX root to two files inside Roblox.app, backs each up first and re-signs the app. Roblox must be closed.",
+                    card(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    probe.button(
+                        ui,
+                        "settings.proxy.ca.remove",
+                        "Remove CA from Roblox",
+                        Vec2::new(180.0, 28.0),
+                        elevated(),
+                        text(),
+                    );
+                    pill_button(ui, probe, "settings.proxy.ca.recheck", "Recheck", false);
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Removing restores the originals from backup, verifies each file and re-signs. It also runs when the proxy is turned off.",
+                    )
+                    .size(11.5)
+                    .color(muted()),
+                );
+            },
+        );
+        ui.add_space(10.0);
+        settings_card(
+            ui,
+            probe,
+            "settings.proxy.ca.diag",
+            "Diagnostics",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.keychain",
+                    "CA in keychain: yes \u{00b7} CA in Roblox bundle: yes (2/2)",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.proxy.ca.test",
+                    "Test connection: TLS handshake with assetdelivery.roblox.com succeeded (leaf accepted, chain trusted).",
+                    card(),
+                );
+            },
+        );
+    });
+}
+
 pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
     vec![
         ("home", home),
@@ -3387,6 +3467,7 @@ pub fn all() -> Vec<(&'static str, fn(&mut egui::Ui, &mut Probe))> {
         ("settings-updates", settings_updates),
         ("settings-logs", settings_logs),
         ("settings-assets", settings_assets),
+        ("settings-proxy-ca", settings_proxy_ca),
     ]
 }
 

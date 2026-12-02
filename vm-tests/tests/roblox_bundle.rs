@@ -2,7 +2,11 @@
 //! restore that writes only listed files, stale-version pruning, and path refusals. Every
 //! bundle here is a temp directory; no Roblox install and no macOS tool is used.
 
-use creblox_vm_tests::roblox_bundle::{app_bundle_for_player, parse_bundle_version, BackupStore};
+use creblox_vm_tests::roblox_bundle::{
+    app_bundle_for_player, ca_block_present, ca_bundle_status, install_ca_in_bundle,
+    parse_bundle_version, remove_ca_from_bundle, strip_ca_block, BackupStore, ResignReport,
+    SignatureState, CA_BLOCK_END, CA_BLOCK_BEGIN, CA_BUNDLE_FILES,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -215,4 +219,200 @@ fn restoring_without_a_backup_set_is_an_error() {
     assert_eq!(fs::read(app.join(SKY)).unwrap(), b"original-sky");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---- CA inside Roblox's own bundle -------------------------------------------------------
+
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBcreblox-test-root\n-----END CERTIFICATE-----\n";
+
+fn fake_ca_bundle(root: &Path) -> PathBuf {
+    let app = root.join("Roblox.app");
+    for relative in CA_BUNDLE_FILES {
+        let path = app.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"# Roblox bundled roots\nsystem-root\n").unwrap();
+    }
+    fs::create_dir_all(app.join("Contents/Resources/content")).unwrap();
+    fs::write(app.join("Contents/Resources/content/untouched.bin"), b"do-not-touch").unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        r#"<plist><dict><key>CFBundleShortVersionString</key><string>0.660.0.6600672</string></dict></plist>"#,
+    )
+    .unwrap();
+    app
+}
+
+fn fake_resign(_: &Path) -> Result<ResignReport, String> {
+    Ok(ResignReport {
+        quarantine_cleared: true,
+        signature: SignatureState::Unknown,
+    })
+}
+
+fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn adds_the_ca_to_both_files_and_touches_nothing_else() {
+    let root = temp_dir("ca-install");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    let before = tree(&app);
+    let report = install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign)
+        .expect("install");
+    assert_eq!(report.added, 2);
+    assert_eq!(report.already, 0);
+    assert!(report.resign.is_some());
+    for relative in CA_BUNDLE_FILES {
+        let text = fs::read_to_string(app.join(relative)).unwrap();
+        assert!(ca_block_present(&text), "{relative} has the block");
+        assert!(text.contains("MIIBcreblox-test-root"));
+        assert!(text.starts_with("# Roblox bundled roots\nsystem-root\n"));
+    }
+    let after = tree(&app);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|(path, bytes)| {
+            after
+                .iter()
+                .find(|(other, _)| other == path)
+                .is_some_and(|(_, now)| now != bytes)
+        })
+        .map(|(path, _)| path.strip_prefix(&app).unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(changed.len(), 2, "only the two CA files changed: {changed:?}");
+    for relative in CA_BUNDLE_FILES {
+        assert!(changed.contains(&relative.to_string()));
+    }
+    assert_eq!(before.len(), after.len(), "no files were created");
+    let manifest = store.load_manifest(VERSION).unwrap().expect("manifest");
+    assert_eq!(manifest.files.len(), 2);
+}
+
+#[test]
+fn installing_twice_keeps_the_original_backups_and_reports_already() {
+    let root = temp_dir("ca-idempotent");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign).expect("first");
+    let again = install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign)
+        .expect("second");
+    assert_eq!(again.added, 0);
+    assert_eq!(again.already, 2);
+    for relative in CA_BUNDLE_FILES {
+        let saved = backup_path(&store, relative);
+        assert_eq!(
+            fs::read_to_string(&saved).unwrap(),
+            "# Roblox bundled roots\nsystem-root\n",
+            "the backup still holds the original"
+        );
+        let text = fs::read_to_string(app.join(relative)).unwrap();
+        assert_eq!(text.matches(CA_BLOCK_BEGIN).count(), 1, "one block only");
+    }
+}
+
+#[test]
+fn refuses_to_edit_while_roblox_is_running() {
+    let root = temp_dir("ca-running");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    let before = tree(&app);
+    let error = install_ca_in_bundle(&store, &app, VERSION, CA_PEM, true, fake_resign)
+        .expect_err("refused");
+    assert!(error.contains("Quit Roblox"));
+    assert_eq!(tree(&app), before);
+    assert!(store.load_manifest(VERSION).unwrap().is_none());
+    let error = remove_ca_from_bundle(&store, &app, VERSION, true, fake_resign)
+        .expect_err("refused");
+    assert!(error.contains("Quit Roblox"));
+}
+
+#[test]
+fn removes_the_ca_and_restores_the_original_hashes() {
+    let root = temp_dir("ca-remove");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    install_ca_in_bundle(&store, &app, VERSION, CA_PEM, false, fake_resign).expect("install");
+    let report = remove_ca_from_bundle(&store, &app, VERSION, false, fake_resign).expect("remove");
+    assert_eq!(report.restored, 2);
+    assert_eq!(report.stripped, 0);
+    assert!(report.resign.is_some());
+    for relative in CA_BUNDLE_FILES {
+        let text = fs::read_to_string(app.join(relative)).unwrap();
+        assert_eq!(text, "# Roblox bundled roots\nsystem-root\n");
+        assert!(!ca_block_present(&text));
+        assert_eq!(
+            fs::read(backup_path(&store, relative)).unwrap(),
+            fs::read(app.join(relative)).unwrap()
+        );
+    }
+    let status = ca_bundle_status(&app, Some(VERSION), &store);
+    assert!(!status.any_present());
+    assert_eq!(status.label(), "no (0/2)");
+}
+
+#[test]
+fn removal_strips_the_block_when_no_backup_exists() {
+    let root = temp_dir("ca-strip");
+    let app = fake_ca_bundle(&root);
+    let store = BackupStore::at(root.join("backups"));
+    let relative = CA_BUNDLE_FILES[0];
+    let path = app.join(relative);
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{original}\n{CA_BLOCK_BEGIN}\n{CA_PEM}{CA_BLOCK_END}\n"),
+    )
+    .unwrap();
+    let report = remove_ca_from_bundle(&store, &app, VERSION, false, fake_resign).expect("strip");
+    assert_eq!(report.restored, 0);
+    assert_eq!(report.stripped, 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(report.resign.is_some());
+}
+
+#[test]
+fn a_roblox_update_gets_its_own_backup_set() {
+    let root = temp_dir("ca-version");
+    let store = BackupStore::at(root.join("backups"));
+    let v1 = fake_ca_bundle(&root.join("v1"));
+    install_ca_in_bundle(&store, &v1, VERSION, CA_PEM, false, fake_resign).expect("v1");
+    let new_app = fake_ca_bundle(&root.join("v2"));
+    let new_version = "0.661.0.6611000";
+    let status = ca_bundle_status(&new_app, Some(new_version), &store);
+    assert_eq!(status.label(), "no (0/2)");
+    install_ca_in_bundle(&store, &new_app, new_version, CA_PEM, false, fake_resign)
+        .expect("v2");
+    assert!(store.load_manifest(VERSION).unwrap().is_some());
+    assert!(store.load_manifest(new_version).unwrap().is_some());
+    assert_eq!(
+        fs::read_to_string(backup_path(&store, CA_BUNDLE_FILES[0])).unwrap(),
+        "# Roblox bundled roots\nsystem-root\n",
+        "the old version's backup was not reused"
+    );
+}
+
+#[test]
+fn block_stripping_leaves_the_rest_of_the_file_alone() {
+    let original = "# roots\nfirst\n";
+    let text = format!("{original}\n{CA_BLOCK_BEGIN}\n{CA_PEM}{CA_BLOCK_END}\n");
+    let (cleaned, removed) = strip_ca_block(&text);
+    assert!(removed);
+    assert_eq!(cleaned, original);
+    assert_eq!(strip_ca_block(original), (original.to_string(), false));
+    assert!(!ca_block_present(&cleaned));
 }

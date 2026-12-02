@@ -189,6 +189,9 @@ pub struct Settings {
     pub proxy_capture: bool,
     /// Also write captured assets to a capped disk cache (off by default).
     pub proxy_capture_disk: bool,
+    /// Remember that the CREBLOX CA was added to Roblox's own CA files, so a Roblox update can
+    /// re-apply it without asking again. Off means the feature was never used.
+    pub proxy_ca_in_bundle: bool,
 }
 
 impl Settings {
@@ -334,6 +337,7 @@ impl Default for Settings {
             proxy_telemetry_block: false,
             proxy_capture: false,
             proxy_capture_disk: false,
+            proxy_ca_in_bundle: false,
         }
     }
 }

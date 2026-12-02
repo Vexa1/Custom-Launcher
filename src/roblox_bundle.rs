@@ -385,6 +385,281 @@ fn version_from_path(app: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The only files a CA edit is allowed to touch, relative to `Roblox.app`.
+pub const CA_BUNDLE_FILES: &[&str] = &[
+    "Contents/Resources/ssl/cacert.pem",
+    "Contents/MacOS/RobloxPlayerInstaller.app/Contents/Resources/ssl/cacert.pem",
+];
+/// The block appended to Roblox's own CA file. The markers make it removable without guessing.
+pub const CA_BLOCK_BEGIN: &str = "# CREBLOX Asset Proxy CA - do not edit this block";
+pub const CA_BLOCK_END: &str = "# end CREBLOX Asset Proxy CA";
+
+/// One CA file in the bundle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaFileStatus {
+    pub path: String,
+    pub present: bool,
+    pub backed_up: bool,
+}
+
+/// What the Settings card shows about the CA inside Roblox.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaBundleStatus {
+    pub app: Option<PathBuf>,
+    pub version: Option<String>,
+    pub files: Vec<CaFileStatus>,
+    pub error: Option<String>,
+}
+
+impl CaBundleStatus {
+    pub fn installed(&self) -> bool {
+        !self.files.is_empty() && self.files.iter().all(|f| f.present)
+    }
+
+    pub fn any_present(&self) -> bool {
+        self.files.iter().any(|f| f.present)
+    }
+
+    pub fn label(&self) -> String {
+        if self.files.is_empty() {
+            return "not checked".to_string();
+        }
+        let present = self.files.iter().filter(|f| f.present).count();
+        if present == self.files.len() {
+            format!("yes ({present}/{})", self.files.len())
+        } else if present == 0 {
+            format!("no (0/{})", self.files.len())
+        } else {
+            format!("partly ({present}/{})", self.files.len())
+        }
+    }
+}
+
+/// Result of adding the CA to Roblox's own CA files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaApplyReport {
+    pub added: usize,
+    pub already: usize,
+    pub resign: Option<ResignReport>,
+}
+
+/// Result of removing it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaRemoveReport {
+    pub restored: usize,
+    pub stripped: usize,
+    pub resign: Option<ResignReport>,
+}
+
+/// Whether Roblox's CA file already carries the CREBLOX block.
+pub fn ca_block_present(text: &str) -> bool {
+    text.contains(CA_BLOCK_BEGIN) && text.contains(CA_BLOCK_END)
+}
+
+/// Removes a CREBLOX block, returning the original text and whether anything was removed.
+pub fn strip_ca_block(text: &str) -> (String, bool) {
+    let Some(start) = text.find(CA_BLOCK_BEGIN) else {
+        return (text.to_string(), false);
+    };
+    let Some(offset) = text[start..].find(CA_BLOCK_END) else {
+        return (text.to_string(), false);
+    };
+    let end = start + offset + CA_BLOCK_END.len();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..start]);
+    while out.ends_with('\n') || out.ends_with('\r') {
+        out.pop();
+    }
+    out.push('\n');
+    out.push_str(text[end..].trim_start_matches(['\r', '\n']));
+    (out, true)
+}
+
+/// The exact bytes appended to a Roblox CA file.
+fn ca_block(ca_pem: &str) -> String {
+    let pem = ca_pem.trim();
+    format!("\n{CA_BLOCK_BEGIN}\n{pem}\n{CA_BLOCK_END}\n")
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    let temp = path.with_extension("creblox-ca-tmp");
+    fs::write(&temp, text)
+        .map_err(|error| format!("Could not write {}: {error}", temp.display()))?;
+    if let Err(first) = fs::rename(&temp, path) {
+        fs::remove_file(path).ok();
+        fs::rename(&temp, path).map_err(|error| {
+            format!(
+                "Could not replace {}: {error} (first attempt: {first})",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Reads both CA files without changing anything.
+pub fn ca_bundle_status(app: &Path, version: Option<&str>, store: &BackupStore) -> CaBundleStatus {
+    let mut status = CaBundleStatus {
+        app: Some(app.to_path_buf()),
+        version: version.map(str::to_string),
+        ..CaBundleStatus::default()
+    };
+    let manifest = version.and_then(|v| store.load_manifest(v).ok().flatten());
+    for relative in CA_BUNDLE_FILES {
+        let backed_up = manifest
+            .as_ref()
+            .is_some_and(|m| m.files.iter().any(|f| f.path == *relative));
+        let present = fs::read_to_string(app.join(relative))
+            .map(|text| ca_block_present(&text))
+            .unwrap_or(false);
+        status.files.push(CaFileStatus {
+            path: (*relative).to_string(),
+            present,
+            backed_up,
+        });
+    }
+    status
+}
+
+/// Appends the CREBLOX root to both of Roblox's own CA files.
+///
+/// Each file is backed up before it is touched, a file that already carries the block is left
+/// alone, and only the two paths in [`CA_BUNDLE_FILES`] are ever written. The bundle is re-signed
+/// by the caller-supplied `resign` so this can be tested without macOS.
+pub fn install_ca_in_bundle(
+    store: &BackupStore,
+    app: &Path,
+    version: &str,
+    ca_pem: &str,
+    roblox_running: bool,
+    resign: impl FnOnce(&Path) -> Result<ResignReport, String>,
+) -> Result<CaApplyReport, String> {
+    if roblox_running {
+        return Err("Quit Roblox before changing the CA files inside its app bundle.".to_string());
+    }
+    if !app.is_dir() {
+        return Err(format!("Roblox.app was not found at {}.", app.display()));
+    }
+    if ca_pem.trim().is_empty() {
+        return Err("The CREBLOX certificate has not been created yet.".to_string());
+    }
+    let mut report = CaApplyReport::default();
+    for relative in CA_BUNDLE_FILES {
+        let path = app.join(relative);
+        let mut text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(format!(
+                    "Could not read {}: {error}. This Roblox version may store its CA files elsewhere; the bundle was left untouched.",
+                    path.display()
+                ));
+            }
+        };
+        if ca_block_present(&text) {
+            report.already += 1;
+            continue;
+        }
+        // The file is pristine. Back it up before the first byte changes.
+        let backup = store.backup(app, version, &[(*relative).to_string()])?;
+        if let Some(failed) = backup.failed.first() {
+            return Err(format!(
+                "Could not back up {} before changing it: {}",
+                failed.path, failed.error
+            ));
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&ca_block(ca_pem));
+        write_text(&path, &text)?;
+        if !ca_block_present(&fs::read_to_string(&path).unwrap_or_default()) {
+            return Err(format!(
+                "The CA block did not stick in {}; Roblox's CA files may be read-only.",
+                path.display()
+            ));
+        }
+        report.added += 1;
+    }
+    report.resign = Some(resign(app)?);
+    Ok(report)
+}
+
+/// Puts the original CA files back from the backup set, verifies their hashes, then re-signs.
+///
+/// A file with no backup entry (an older edit, a manually copied CA) falls back to removing the
+/// CREBLOX block itself. The result is checked before returning: if either file still carries the
+/// block, this is an error so the UI can say the CA is still in ROBLOX.
+pub fn remove_ca_from_bundle(
+    store: &BackupStore,
+    app: &Path,
+    version: &str,
+    roblox_running: bool,
+    resign: impl FnOnce(&Path) -> Result<ResignReport, String>,
+) -> Result<CaRemoveReport, String> {
+    if roblox_running {
+        return Err("Quit Roblox before restoring the CA files inside its app bundle.".to_string());
+    }
+    if !app.is_dir() {
+        return Err(format!("Roblox.app was not found at {}.", app.display()));
+    }
+    let manifest = store.load_manifest(version)?;
+    let files_root = store.version_dir(version)?.join("files");
+    let mut report = CaRemoveReport::default();
+    for relative in CA_BUNDLE_FILES {
+        let target = app.join(relative);
+        let entry = manifest
+            .as_ref()
+            .and_then(|m| m.files.iter().find(|f| f.path == *relative).cloned());
+        if let Some(entry) = entry {
+            let saved = files_root.join(relative);
+            match hash_file(&saved) {
+                Ok(hash) if hash == entry.sha256 => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "The saved copy of {} does not match the manifest; it was not used.",
+                        relative
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!("Could not read the saved copy of {relative}: {error}"));
+                }
+            }
+            fs::copy(&saved, &target)
+                .map_err(|error| format!("Could not restore {}: {error}", target.display()))?;
+            match hash_file(&target) {
+                Ok(hash) if hash == entry.sha256 => report.restored += 1,
+                _ => {
+                    return Err(format!(
+                        "The restored {} does not match the original hash.",
+                        relative
+                    ));
+                }
+            }
+        } else {
+            let Ok(text) = fs::read_to_string(&target) else {
+                continue;
+            };
+            let (cleaned, removed) = strip_ca_block(&text);
+            if removed {
+                write_text(&target, &cleaned)?;
+                report.stripped += 1;
+            }
+        }
+    }
+    for relative in CA_BUNDLE_FILES {
+        if fs::read_to_string(app.join(relative))
+            .map(|text| ca_block_present(&text))
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "The CREBLOX CA is still in {relative}. Quit Roblox and try again, or use Restore backups in Roblox bundle safety."
+            ));
+        }
+    }
+    report.resign = Some(resign(app)?);
+    Ok(report)
+}
+
 /// Where backup sets live. The user store is under the CREBLOX data folder; tests use any root.
 #[derive(Clone, Debug)]
 pub struct BackupStore {

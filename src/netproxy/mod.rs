@@ -21,8 +21,6 @@ pub mod route;
 pub mod rules;
 pub mod server;
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -85,6 +83,7 @@ impl RoutingMethod {
 pub struct LaunchRouting {
     pub env: Vec<(String, String)>,
     pub proxied: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub method: RoutingMethod,
     /// Why the launch is not proxied, when the user asked for it to be.
     pub notice: Option<String>,
@@ -103,6 +102,8 @@ pub enum Action {
     RepairNetwork,
     ClearCapture,
     ClearDiskCache,
+    TrustRobloxCa,
+    RemoveRobloxCa,
     AddRule { asset_id: u64, action: rules::Action },
     RemoveRule(u64),
     SetRuleEnabled(u64, bool),
@@ -124,6 +125,7 @@ pub struct Status {
     pub rules_enabled: usize,
     pub rules_list: Vec<rules::Rule>,
     pub telemetry: Vec<server::TelemetryHit>,
+    pub ca_bundle: crate::roblox_bundle::CaBundleStatus,
     pub fleasion: bool,
     pub notice: Option<String>,
 }
@@ -198,6 +200,7 @@ impl Controller {
         self.dir().join(route::RESTORE_FILE)
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn is_running(&self) -> bool {
         self.run.lock().map(|r| r.is_some()).unwrap_or(false)
     }
@@ -206,7 +209,7 @@ impl Controller {
         self.run.lock().ok().and_then(|r| r.as_ref().map(|run| run.port))
     }
 
-    fn set_notice(&self, notice: Option<String>) {
+    pub fn set_notice(&self, notice: Option<String>) {
         if let Ok(mut slot) = self.notice.lock() {
             *slot = notice;
         }
@@ -481,9 +484,27 @@ impl Controller {
                 Ok("The proxy settings were applied.".to_string())
             }
             Action::Disable => {
+                let ca = self.remove_bundle_ca();
                 self.stop(true)?;
-                Ok("The proxy is off. Its certificate was removed from the keychain.".to_string())
+                let mut line = "The proxy is off. Its certificate was removed from the keychain."
+                    .to_string();
+                match ca {
+                    Ok(Some(note)) => {
+                        line.push(' ');
+                        line.push_str(&note);
+                    }
+                    Ok(None) => {}
+                    Err(e) => line.push_str(&format!(
+                        " The CA in Roblox.app could not be removed: {e} It is still in the bundle."
+                    )),
+                }
+                Ok(line)
             }
+            Action::TrustRobloxCa => self.install_bundle_ca(),
+            Action::RemoveRobloxCa => match self.remove_bundle_ca()? {
+                Some(line) => Ok(line),
+                None => Ok("No CREBLOX CA was found in Roblox's CA files.".to_string()),
+            },
             Action::TrustCertificate => {
                 self.install_certificate()?;
                 Ok("macOS now trusts the CREBLOX certificate.".to_string())
@@ -661,6 +682,7 @@ impl Controller {
             status.rules_enabled = set.enabled_count();
             status.rules_list = set.rules;
         }
+        status.ca_bundle = self.bundle_ca_status();
         status
     }
 
@@ -719,36 +741,136 @@ impl Controller {
         Ok(set)
     }
 
-    /// A TCP check that exercises routing without trusting anything: connect, ask for a
-    /// Roblox host, and read the status line.
+    /// A real TLS handshake to one allowlisted host through the listener. This is the check
+    /// that proves interception works end to end, not just that the port is open.
     pub fn test_connection(&self) -> Result<String, String> {
         let Some(port) = self.port() else {
             return Err("the proxy is off".to_string());
         };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| format!("could not reach the listener: {e}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(12)))
-            .ok();
-        stream
-            .write_all(
-                b"CONNECT assetdelivery.roblox.com:443 HTTP/1.1\r\nHost: assetdelivery.roblox.com:443\r\n\r\n",
-            )
-            .map_err(|e| format!("could not ask the listener: {e}"))?;
-        let mut buf = [0u8; 128];
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| format!("the listener did not answer: {e}"))?;
-        let line = String::from_utf8_lossy(&buf[..n]);
-        let first = line.lines().next().unwrap_or("");
-        if first.contains(" 200 ") {
-            Ok("The listener answered and reached Roblox's asset host.".to_string())
-        } else {
-            Err(format!(
-                "The listener answered '{}' instead of 200.",
-                server::redact(first)
-            ))
+        let dir = self.dir();
+        let authority = ca::Authority::load_or_create(&dir)?;
+        server::tls_probe(port, server::TEST_HOST, authority.cert_der()).map_err(|e| {
+            format!("{e} Compare this with the CA lines in Diagnostics.")
+        })
+    }
+
+    /// Adds the CREBLOX root to both of Roblox's own CA files, then re-signs the app.
+    pub fn install_bundle_ca(&self) -> Result<String, String> {
+        let location = crate::roblox_bundle::detect()?;
+        let dir = self.dir();
+        ca::Authority::load_or_create(&dir)?;
+        let pem = std::fs::read_to_string(dir.join(ca::CA_CERT_FILE))
+            .map_err(|e| format!("could not read the CREBLOX CA: {e}"))?;
+        let store = crate::roblox_bundle::BackupStore::user();
+        let report = crate::roblox_bundle::install_ca_in_bundle(
+            &store,
+            &location.app,
+            &location.version,
+            &pem,
+            crate::roblox_process::roblox_running_quick(),
+            crate::roblox_bundle::resign,
+        )?;
+        self.record_bundle_ca(Some(&location.version));
+        let mut line = format!(
+            "Added the CREBLOX CA to {} Roblox CA file(s) for {} and re-signed Roblox.app.",
+            report.added, location.version
+        );
+        if report.already > 0 {
+            line.push_str(&format!(" {} already had it.", report.already));
+        }
+        Ok(line)
+    }
+
+    /// Puts both CA files back from the backup set, verifies them and re-signs.
+    pub fn remove_bundle_ca(&self) -> Result<Option<String>, String> {
+        let status = self.bundle_ca_status();
+        if !status.any_present() {
+            return Ok(None);
+        }
+        if crate::roblox_process::roblox_running_quick() {
+            return Err(
+                "Roblox is running, so its bundle was not touched. Quit Roblox and remove it again."
+                    .to_string(),
+            );
+        }
+        let location = crate::roblox_bundle::detect()?;
+        let store = crate::roblox_bundle::BackupStore::user();
+        let report = crate::roblox_bundle::remove_ca_from_bundle(
+            &store,
+            &location.app,
+            &location.version,
+            false,
+            crate::roblox_bundle::resign,
+        )?;
+        self.record_bundle_ca(None);
+        Ok(Some(format!(
+            "Restored {} Roblox CA file(s) from backup ({} cleaned) and re-signed Roblox.app.",
+            report.restored, report.stripped
+        )))
+    }
+
+    /// Re-applies the CA after a Roblox update, but only while the user's switch is still on.
+    /// Returns the line to show, if anything changed.
+    pub fn maintain_bundle_ca(&self, wanted: bool) -> Option<Result<String, String>> {
+        if !wanted {
+            return None;
+        }
+        let status = self.bundle_ca_status();
+        if status.files.is_empty() {
+            return None;
+        }
+        let recorded = self.recorded_bundle_ca();
+        if status.installed() && recorded.as_deref() == status.version.as_deref() {
+            return None;
+        }
+        if recorded.is_none() && !status.any_present() {
+            // Never installed on this machine: adding it is an explicit click, not a surprise.
+            return None;
+        }
+        let version = status.version.clone().unwrap_or_default();
+        Some(self.install_bundle_ca().map(|_| {
+            format!("Roblox is now {version}; the CREBLOX CA was added to its new CA files.")
+        }))
+    }
+
+    pub fn bundle_ca_status(&self) -> crate::roblox_bundle::CaBundleStatus {
+        let mut status = crate::roblox_bundle::CaBundleStatus::default();
+        match crate::roblox_bundle::detect() {
+            Ok(location) => {
+                let store = crate::roblox_bundle::BackupStore::user();
+                status = crate::roblox_bundle::ca_bundle_status(
+                    &location.app,
+                    Some(&location.version),
+                    &store,
+                );
+            }
+            Err(e) => status.error = Some(e),
+        }
+        status
+    }
+
+    fn bundle_ca_state_path(&self) -> PathBuf {
+        self.dir().join("roblox-ca.json")
+    }
+
+    fn recorded_bundle_ca(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.bundle_ca_state_path()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value["version"].as_str().map(str::to_string)
+    }
+
+    fn record_bundle_ca(&self, version: Option<&str>) {
+        let path = self.bundle_ca_state_path();
+        match version {
+            Some(version) => {
+                let value = serde_json::json!({ "version": version });
+                if let Ok(text) = serde_json::to_string(&value) {
+                    let _ = std::fs::write(&path, text);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 
@@ -944,6 +1066,12 @@ pub fn config_from(settings: &crate::settings::Settings) -> (server::Config, Rou
 /// Called by every launch path, before Roblox is started.
 pub fn prepare_launch(settings: &crate::settings::Settings) -> LaunchRouting {
     let (config, method) = config_from(settings);
+    if settings.proxy_enabled && settings.proxy_ca_in_bundle {
+        let controller = controller();
+        if let Some(Err(e)) = controller.maintain_bundle_ca(true) {
+            controller.set_notice(Some(format!("The CA in Roblox.app was not updated: {e}")));
+        }
+    }
     if !settings.proxy_enabled {
         return LaunchRouting {
             env: Vec::new(),

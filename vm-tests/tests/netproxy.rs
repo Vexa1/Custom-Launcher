@@ -1010,3 +1010,77 @@ fn routing_methods_round_trip() {
     assert_eq!(RoutingMethod::from_key("nonsense"), RoutingMethod::EnvProxy);
     assert_eq!(RoutingMethod::default(), RoutingMethod::EnvProxy);
 }
+
+#[test]
+fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
+    let dir = unique_dir("tls-probe");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"probe"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let authority = Authority::load_or_create(&dir).expect("authority");
+    let success = server::tls_probe(
+        proxy.port,
+        "assetdelivery.roblox.com",
+        authority.cert_der(),
+    )
+    .expect("handshake");
+    assert!(success.contains("assetdelivery.roblox.com"));
+    assert!(success.contains("succeeded"));
+    assert_eq!(proxy.stats().intercepted, 1);
+
+    // A listener that is not there is reported as the exact connection failure.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("temp listener");
+    let dead_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let error = server::tls_probe(dead_port, "assetdelivery.roblox.com", authority.cert_der())
+        .expect_err("no listener");
+    assert!(
+        error.contains("could not reach the listener"),
+        "unexpected error: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaf_certificates_match_their_host_have_a_chain_and_a_short_life() {
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::UnixTime;
+    let dir = unique_dir("leaf-rules");
+    let authority = Authority::load_or_create(&dir).expect("authority");
+    let leaf = authority
+        .leaf("assetdelivery.roblox.com")
+        .expect("leaf");
+    let mut roots = RootCertStore::empty();
+    roots.add(authority.cert_der()).expect("root");
+    let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+        .build()
+        .expect("verifier");
+    let host = ServerName::try_from("assetdelivery.roblox.com").expect("name");
+    let now = UnixTime::now();
+    verifier
+        .verify_server_cert(&leaf.chain[0], &leaf.chain[1..], &host, &[], now)
+        .expect("SAN, serverAuth EKU and a CA chain are all valid");
+    let other = ServerName::try_from("cdn.example.test").expect("name");
+    assert!(
+        verifier
+            .verify_server_cert(&leaf.chain[0], &leaf.chain[1..], &other, &[], now)
+            .is_err(),
+        "a certificate for another host must be rejected"
+    );
+    let later = UnixTime::since_unix_epoch(Duration::from_secs(
+        now.as_secs() + (ca::LEAF_VALIDITY_DAYS as u64 + 30) * 86_400,
+    ));
+    assert!(
+        verifier
+            .verify_server_cert(&leaf.chain[0], &leaf.chain[1..], &host, &[], later)
+            .is_err(),
+        "the leaf must expire after its short validity window"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

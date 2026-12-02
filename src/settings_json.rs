@@ -470,6 +470,9 @@ pub fn load_settings_from(dir: &Path) -> Settings {
         proxy_capture_disk: v["proxy_capture_disk"]
             .as_bool()
             .unwrap_or(def.proxy_capture_disk),
+        proxy_ca_in_bundle: v["proxy_ca_in_bundle"]
+            .as_bool()
+            .unwrap_or(def.proxy_ca_in_bundle),
         matchmaker_skip: v["matchmaker_skip"]
             .as_array()
             .map(|a| {
@@ -642,6 +645,7 @@ pub fn save_settings_to(dir: &Path, s: &Settings) -> SaveOutcome {
         "proxy_telemetry_block": s.proxy_telemetry_block,
         "proxy_capture": s.proxy_capture,
         "proxy_capture_disk": s.proxy_capture_disk,
+        "proxy_ca_in_bundle": s.proxy_ca_in_bundle,
     });
     if let Some(obj) = v.as_object_mut() {
         crate::overlay_spec::SavedImageBox {

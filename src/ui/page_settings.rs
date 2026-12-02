@@ -2790,6 +2790,120 @@ impl Creblox {
                 }
 
                 ui.add_space(10.0);
+                ui.label(RichText::new("Trust CA in Roblox").size(13.0).strong());
+                small_text(
+                    ui,
+                    "Roblox checks its own CA files instead of the macOS keychain, so trusting \
+                     the certificate in the keychain is not enough on its own. This adds the \
+                     CREBLOX root to both files below and re-signs Roblox.app. Only those two \
+                     files are changed, and each is backed up first.",
+                );
+                if let Some(status) = status.as_ref() {
+                    let per_file = status
+                        .ca_bundle
+                        .files
+                        .iter()
+                        .map(|file| {
+                            format!(
+                                "{}: {}",
+                                if file.path.contains("RobloxPlayerInstaller") {
+                                    "installer"
+                                } else {
+                                    "player"
+                                },
+                                if file.present { "yes" } else { "no" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    small_text(
+                        ui,
+                        format!("CA in Roblox bundle: {} ({per_file})", status.ca_bundle.label()),
+                    );
+                    if let Some(error) = status.ca_bundle.error.as_ref() {
+                        small_text(ui, error.clone());
+                    }
+                    if status.ca_bundle.files.iter().any(|file| !file.backed_up)
+                        && status.ca_bundle.any_present()
+                    {
+                        small_text(
+                            ui,
+                            "No backup exists for one of these files yet; Restore backups in \
+                             Roblox bundle safety cannot put it back.",
+                        );
+                    }
+                } else if self.assets.proxy_busy {
+                    small_text(ui, "Checking Roblox's CA files...".to_string());
+                }
+                let ca_present = status
+                    .as_ref()
+                    .is_some_and(|status| status.ca_bundle.any_present());
+                ui.horizontal(|ui| {
+                    if !ca_present {
+                        if ui
+                            .add_enabled(
+                                !self.assets.proxy_busy,
+                                egui::Button::new("Trust CA in Roblox..."),
+                            )
+                            .clicked()
+                        {
+                            self.assets.proxy_confirm_ca_bundle = true;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !self.assets.proxy_busy,
+                            egui::Button::new("Remove CA from Roblox"),
+                        )
+                        .clicked()
+                    {
+                        self.settings.proxy_ca_in_bundle = false;
+                        save = true;
+                        action = Some((
+                            crate::netproxy::Action::RemoveRobloxCa,
+                            "remove CA from Roblox",
+                        ));
+                    }
+                });
+                if self.assets.proxy_confirm_ca_bundle {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.surface_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            crate::theme::text_ink(ui, ORANGE).gamma_multiply(0.55),
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "This edits files inside /Applications/Roblox.app and re-signs \
+                                     the app. Roblox updates replace those files, a future Roblox \
+                                     build may reject the edit, and other software that checks app \
+                                     signatures may object. Only continue if you understand this.",
+                                )
+                                .size(12.0)
+                                .color(crate::theme::text_ink(ui, ORANGE)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Add the CA to Roblox").clicked() {
+                                    self.assets.proxy_confirm_ca_bundle = false;
+                                    self.settings.proxy_ca_in_bundle = true;
+                                    save = true;
+                                    action = Some((
+                                        crate::netproxy::Action::TrustRobloxCa,
+                                        "trust CA in Roblox",
+                                    ));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.assets.proxy_confirm_ca_bundle = false;
+                                }
+                            });
+                        });
+                }
+
+                ui.add_space(10.0);
                 ui.label(RichText::new("Diagnostics").size(13.0).strong());
                 match status.as_ref() {
                     Some(status) => {
@@ -2813,6 +2927,42 @@ impl Creblox {
                             .color(crate::theme::text_ink(ui, state.1)),
                         );
                         small_text(ui, status.traffic_line());
+                        let per_file = status
+                            .ca_bundle
+                            .files
+                            .iter()
+                            .map(|file| {
+                                format!(
+                                    "{}: {}",
+                                    if file.path.contains("RobloxPlayerInstaller") {
+                                        "installer"
+                                    } else {
+                                        "player"
+                                    },
+                                    if file.present { "yes" } else { "no" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        small_text(
+                            ui,
+                            format!(
+                                "CA in Roblox bundle: {} ({per_file})",
+                                status.ca_bundle.label()
+                            ),
+                        );
+                        small_text(
+                            ui,
+                            format!(
+                                "CA in keychain: {}",
+                                match status.ca.trust {
+                                    crate::netproxy::ca::Trust::Trusted => "yes",
+                                    crate::netproxy::ca::Trust::Untrusted => "no",
+                                    crate::netproxy::ca::Trust::Absent => "no certificate yet",
+                                    crate::netproxy::ca::Trust::Unknown => "unknown",
+                                }
+                            ),
+                        );
                         small_text(
                             ui,
                             format!(
