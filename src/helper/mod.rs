@@ -12,6 +12,7 @@
 pub mod apply;
 pub mod control;
 pub mod hosts;
+pub mod relay;
 
 /// launchd label and the three files an install owns.
 pub const LABEL: &str = "com.creblox.helper";
@@ -147,8 +148,8 @@ pub fn install() -> Result<String, String> {
         elevated(&script)?;
         match status() {
             State::Running { version } => Ok(format!(
-                "The helper is installed and running (version {version}). It answers ping and \
-                 status only; hosts redirect and relay are stubs in this build."
+                "The helper is installed and running (version {version}). Hosts redirect and \
+                 the relay are ready."
             )),
             other => Err(format!(
                 "The helper files were installed, but it did not answer: {}. Try Remove helper \
@@ -313,6 +314,44 @@ fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Is something answering on the port the hosts block points at?
+///
+/// The redirect asks this before it writes anything: a block with nothing behind it turns every
+/// asset request into a failure.
+pub fn relay_ready() -> bool {
+    relay::listening(relay::PORT)
+}
+
+/// Starts the relay to the proxy's loopback port. Binding 443 is why this is a helper command.
+pub fn relay_start(target: u16) -> Result<String, String> {
+    ask(control::Request::Relay {
+        action: control::Side::Start,
+        port: Some(target),
+    })
+    .and_then(|answer| {
+        if answer.ok {
+            Ok(answer.detail)
+        } else {
+            Err(answer.detail)
+        }
+    })
+}
+
+/// Stops the relay and closes its port. Nothing else is affected.
+pub fn relay_stop() -> Result<String, String> {
+    ask(control::Request::Relay {
+        action: control::Side::Stop,
+        port: None,
+    })
+    .and_then(|answer| {
+        if answer.ok {
+            Ok(answer.detail)
+        } else {
+            Err(answer.detail)
+        }
+    })
+}
+
 /// How long the app may stay silent while a block is planted before the watchdog removes it.
 const HEARTBEAT_GAP: std::time::Duration = std::time::Duration::from_secs(12);
 
@@ -324,6 +363,8 @@ pub struct DaemonActions {
     last_seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     started: std::time::Instant,
     watchdog: Option<std::thread::JoinHandle<()>>,
+    /// The root relay, while it is up. Dropping it closes port 443.
+    root_relay: Option<relay::Relay>,
 }
 
 impl DaemonActions {
@@ -337,6 +378,7 @@ impl DaemonActions {
             last_seen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: std::time::Instant::now(),
             watchdog: None,
+            root_relay: None,
         }
     }
 
@@ -385,13 +427,21 @@ impl control::Actions for DaemonActions {
         match self.file.state() {
             Ok(hosts::Planted::Present { hosts, duplicates }) => control::Response::status(
                 format!(
-                    "hosts redirect is in place for {} hosts{}; relay is not implemented in this build",
+                    "hosts redirect is in place for {} hosts{}; relay is {}",
                     hosts.len(),
                     if duplicates > 0 {
                         format!(" ({duplicates} duplicate block(s) present)")
                     } else {
                         String::new()
-                    }
+                    },
+                    match self.root_relay.as_ref() {
+                        Some(relay) => format!(
+                            "listening on 127.0.0.1:{} and forwarding to 127.0.0.1:{}",
+                            relay.port(),
+                            relay.target()
+                        ),
+                        None => "not running, so the block points at nothing".to_string(),
+                    },
                 ),
             ),
             Ok(hosts::Planted::Absent) => control::Response::status(
@@ -436,8 +486,47 @@ impl control::Actions for DaemonActions {
         }
     }
 
-    fn relay(&mut self, action: control::Side) -> control::Response {
-        control::Response::stubbed(&format!("relay {}", action.label()))
+    fn relay(&mut self, action: control::Side, port: Option<u16>) -> control::Response {
+        match action {
+            control::Side::Start => {
+                let Some(port) = port else {
+                    return control::Response::error("relay start needs the proxy port");
+                };
+                if let Some(mut old) = self.root_relay.take() {
+                    old.stop();
+                }
+                match relay::Relay::start(relay::PORT, port) {
+                    Ok(relay) => {
+                        let line = format!(
+                            "The relay is listening on 127.0.0.1:{} and forwards to \
+                             127.0.0.1:{port}. TLS is the proxy's own; nothing is decrypted \
+                             here.",
+                            relay.port()
+                        );
+                        self.root_relay = Some(relay);
+                        control::Response::done("relay", line)
+                    }
+                    Err(error) => control::Response::error(error),
+                }
+            }
+            control::Side::Stop => match self.root_relay.take() {
+                Some(mut relay) => {
+                    relay.stop();
+                    control::Response::done(
+                        "relay",
+                        "The relay is stopped and port 443 is closed.".to_string(),
+                    )
+                }
+                None => control::Response::done(
+                    "relay",
+                    "The relay was not running.".to_string(),
+                ),
+            },
+            other => control::Response::error(format!(
+                "relay takes start or stop, not {}",
+                other.label()
+            )),
+        }
     }
 }
 

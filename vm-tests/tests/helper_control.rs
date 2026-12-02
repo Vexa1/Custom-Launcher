@@ -15,7 +15,7 @@ fn current_uid() -> u32 {
 #[derive(Default)]
 struct Fake {
     hosts: Vec<control::Side>,
-    relay: Vec<control::Side>,
+    relay: Vec<(control::Side, Option<u16>)>,
 }
 
 impl control::Actions for Fake {
@@ -28,8 +28,8 @@ impl control::Actions for Fake {
         control::Response::status(format!("hosts {}", action.label()))
     }
 
-    fn relay(&mut self, action: control::Side) -> control::Response {
-        self.relay.push(action);
+    fn relay(&mut self, action: control::Side, port: Option<u16>) -> control::Response {
+        self.relay.push((action, port));
         control::Response::status(format!("relay {}", action.label()))
     }
 }
@@ -58,7 +58,7 @@ fn every_documented_command_is_routed() {
         (r#"{"cmd":"status"}"#, "status"),
         (r#"{"cmd":"hosts","action":"add"}"#, "hosts add"),
         (r#"{"cmd":"hosts","action":"remove"}"#, "hosts remove"),
-        (r#"{"cmd":"relay","action":"start"}"#, "relay start"),
+        (r#"{"cmd":"relay","action":"start","port":58444}"#, "relay start"),
         (r#"{"cmd":"relay","action":"stop"}"#, "relay stop"),
     ] {
         let request: control::Request = serde_json::from_str(text).expect(text);
@@ -80,8 +80,8 @@ fn every_documented_command_is_routed() {
     );
     assert_eq!(
         fake.relay,
-        vec![control::Side::Start, control::Side::Stop],
-        "relay commands reached the backend in order"
+        vec![(control::Side::Start, Some(58_444)), (control::Side::Stop, None)],
+        "relay commands and the proxy port reached the backend in order"
     );
 }
 
@@ -91,7 +91,7 @@ fn the_shipped_backend_changes_nothing() {
     for text in [
         r#"{"cmd":"hosts","action":"add"}"#,
         r#"{"cmd":"hosts","action":"remove"}"#,
-        r#"{"cmd":"relay","action":"start"}"#,
+        r#"{"cmd":"relay","action":"start","port":58444}"#,
         r#"{"cmd":"relay","action":"stop"}"#,
     ] {
         let request: control::Request = serde_json::from_str(text).expect(text);
@@ -117,6 +117,12 @@ fn only_known_commands_are_accepted() {
             .map(|request| control::dispatch(request, &mut control::StubActions::default()))
             .is_ok_and(|response| !response.ok),
         "hosts takes add or remove, not start"
+    );
+    assert!(
+        serde_json::from_str::<control::Request>(r#"{"cmd":"relay","action":"start"}"#)
+            .map(|request| control::dispatch(request, &mut control::StubActions::default()))
+            .is_ok_and(|response| !response.ok),
+        "relay start needs the proxy port"
     );
 }
 

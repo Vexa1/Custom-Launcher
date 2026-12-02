@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped when the request or response shape changes; the app refuses a helper that answers
 /// with a different number.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What the app may ask for. Only these four shapes parse; anything else is answered with
 /// `error` and changes nothing. (Serde does not enforce `deny_unknown_fields` on a tagged enum,
@@ -24,7 +24,13 @@ pub enum Request {
     Ping,
     Status,
     Hosts { action: Side },
-    Relay { action: Side },
+    /// `port` is the proxy's loopback port to forward to; absent means "keep the current one"
+    /// for `stop` only, and is refused for `start`.
+    Relay {
+        action: Side,
+        #[serde(default)]
+        port: Option<u16>,
+    },
 }
 
 /// `add` / `remove` for hosts, `start` / `stop` for the relay. One enum, because both commands
@@ -109,7 +115,7 @@ impl Response {
 pub trait Actions {
     fn status(&mut self) -> Response;
     fn hosts(&mut self, action: Side) -> Response;
-    fn relay(&mut self, action: Side) -> Response;
+    fn relay(&mut self, action: Side, port: Option<u16>) -> Response;
     /// Liveness, and the daemon's heartbeat: a planted block is removed when these stop.
     fn ping(&mut self) -> Response {
         Response::pong()
@@ -139,7 +145,8 @@ impl Actions for StubActions {
         Response::stubbed(&format!("hosts {}", action.label()))
     }
 
-    fn relay(&mut self, action: Side) -> Response {
+    fn relay(&mut self, action: Side, port: Option<u16>) -> Response {
+        let _ = port;
         Response::stubbed(&format!("relay {}", action.label()))
     }
 }
@@ -155,11 +162,14 @@ pub fn dispatch<A: Actions + ?Sized>(request: Request, actions: &mut A) -> Respo
             }
             actions.hosts(action)
         }
-        Request::Relay { action } => {
+        Request::Relay { action, port } => {
             if !matches!(action, Side::Start | Side::Stop) {
                 return Response::error("relay takes start or stop");
             }
-            actions.relay(action)
+            if action == Side::Start && port.is_none() {
+                return Response::error("relay start needs the proxy port");
+            }
+            actions.relay(action, port)
         }
     }
 }
