@@ -699,3 +699,24 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     refuse while Roblox runs, and a restore never overwrites a file Roblox has recreated.
     `src/roblox_cache.rs` holds the move logic with `clear_in`/`restore_from` taking explicit
     folders so `vm-tests/tests/roblox_cache.rs` can prove the rules on temp dirs.
+
+12. **0.5.113 the privileged helper's control channel.** The next routing mode needs root, so
+    this release is only the privileged part's plumbing and is safe to review: Settings →
+    Assets → Asset proxy → **Hosts redirect helper** → **Install helper...** → **Install
+    helper** installs a launchd daemon after macOS's administrator prompt. One prompt runs one
+    script: copy the running binary to `/Library/PrivilegedHelperTools/com.creblox.helper`,
+    write `/Library/LaunchDaemons/com.creblox.helper.plist` (root:wheel, 644, `RunAtLoad`,
+    `KeepAlive`, `UserName root`, `CREBLOX_HELPER_UID`), then `launchctl load -w` — the
+    Catalina spelling; `bootstrap`/`bootout` are 11.0+ and must not appear. `creblox
+    --helper-daemon` (handled in `main.rs` before the GUI, the data folder or `log.txt`)
+    refuses to run unless euid is 0 and `CREBLOX_HELPER_UID` is set and non-zero, then serves
+    `/var/run/com.creblox.helper.sock`: mode 0600 before it accepts, and every connection
+    checked against that uid with `LOCAL_PEERCRED` (Darwin) or `SO_PEERCRED` (test hosts).
+    Commands are `ping`, `status`, `hosts add/remove`, `relay start/stop`; the last four are
+    **stubbed** and answer `stubbed` — nothing edits `/etc/hosts` and nothing binds 443 yet.
+    **Remove helper** unloads the job and deletes the plist, binary and socket, then verifies
+    all three. Status is two `exists()` checks plus, only when installed, one socket ping on
+    the status worker; Copy diagnostics prints `Helper:` and `Helper version:`. The protocol
+    and the uid check live in `src/helper/control.rs`, which `vm-tests/tests/helper_control.rs`
+    drives directly. Real-Mac verification of launchd, the admin prompt and the root daemon is
+    still required.

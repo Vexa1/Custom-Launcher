@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.112
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.113
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -675,6 +675,24 @@ already looking, and adds the one thing that can rule Roblox's own download cach
 | **Restore cache** | Beside it. Moves the newest backup back into `~/Library/Roblox`, refuses to overwrite anything Roblox has recreated since (that item stays in the backup and is named in the result), and removes the backup folder only when it is empty. Runs on the action worker thread, never on the UI thread. |
 | **Self-test entries** | The self-test's request carries `x-creblox-self-test: 1`, so its capture row is labelled `self-test` instead of passing for a game asset. **Test connection** only completes a handshake, so it produces no capture entry to label. |
 | **Not verified here** | No Mac in this VM: move and restore are proven on temp folders, and the new rows compile but were not looked at. Nothing here claims to fix the `requests=0` session itself. |
+
+### 2.8j The privileged helper's control channel (0.5.113)
+
+A `CONNECT` that is answered and then goes quiet cannot be fixed from inside the proxy: if the
+client never writes a request, there is nothing to forward. The next routing mode (a Fleasion
+style **Hosts redirect**) needs root — `/etc/hosts` and a listener on port 443. This release is
+only the privileged part's plumbing, so it can be reviewed before it is allowed to touch anything.
+
+| Piece | Behaviour |
+|---|---|
+| **Install helper** | Settings → Assets → Asset proxy → inside the **Asset proxy** card, above **Diagnostics** → **Hosts redirect helper** → **Install helper...** opens a warning panel that lists exactly what root buys (*edit /etc/hosts*, *listen on port 443*), then **Install helper** triggers macOS's own **administrator prompt**. One prompt runs one script: copy the running binary to `/Library/PrivilegedHelperTools/com.creblox.helper`, write `/Library/LaunchDaemons/com.creblox.helper.plist` (root:wheel, 644), `launchctl load -w`. |
+| **Catalina** | The job is loaded with `launchctl load -w`, the 10.15 spelling; `launchctl bootstrap`/`bootout` (11.0+) is never used. The plist is plain XML with `RunAtLoad`, `KeepAlive`, `UserName root` and `CREBLOX_HELPER_UID` naming the installing user. |
+| **What it can do** | `creblox --helper-daemon` answers exactly four commands: `ping`, `status`, `hosts add/remove`, `relay start/stop`. The last four are **stubbed** in this build and answer `stubbed — … nothing was changed`. Nothing edits `/etc/hosts`, and nothing binds 443. |
+| **Who may talk to it** | One unix socket at `/var/run/com.creblox.helper.sock`, created mode `0600` before it accepts anything, and every connection is checked against the installing uid with the kernel's peer credential (`LOCAL_PEERCRED` on Darwin, `SO_PEERCRED` elsewhere). A different account gets `denied`. There is no TCP socket anywhere, so the helper is not reachable from another machine. |
+| **Remove helper** | Beside **Install helper...**. One admin prompt unloads the job with `launchctl unload -w` and deletes the plist, the binary and the socket, then the app checks all three paths and reports any survivor by name. |
+| **State** | The card shows *not installed*, *running, helper <version>*, *installed, not answering — <reason>* or *unavailable — <reason>*. Copy diagnostics prints `Helper:` and `Helper version:`; the state is read on the status worker, never on the UI thread. |
+| **Cost when off** | Two `exists()` checks per status refresh. The socket is only contacted when both install paths exist. Nothing runs, nothing is scheduled, no launchd job exists until the user installs it. |
+| **Not verified here** | No Mac in this VM: the launchd install, the admin prompt and the daemon as root are **not** proven by the build. The protocol, the socket mode and the uid check are covered by `vm-tests/tests/helper_control.rs` — the same `handle` the daemon calls, on a real socket pair. |
 
 ### 2.9 Shell, menu bar and integrations
 

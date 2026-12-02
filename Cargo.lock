@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "creblox"
-version = "0.5.112"
+version = "0.5.113"
 dependencies = [
  "aes-gcm",
  "eframe",
