@@ -208,7 +208,8 @@ mod unix {
     /// Binds the control socket at `path` and restricts it to its owner.
     ///
     /// The mode is set on the socket file, before anything can connect, so even a wrong
-    /// credential check could not expose it to another account.
+    /// credential check could not expose it to another account. The owner is still root here:
+    /// [`super::control::own_socket`] hands it to the installing user right after.
     pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
         // A stale socket from a crashed helper would make bind fail; it is ours to replace and
         // holds nothing but the listening address.
@@ -219,6 +220,46 @@ mod unix {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(listener)
+    }
+
+    /// Hands the control socket to the user who installed the helper, keeping it owner-only.
+    ///
+    /// The daemon binds as root, so without this the socket is `srw------- root` and the app
+    /// cannot connect at all (`Permission denied`, errno 13) — exactly what a real Mac reported
+    /// for 0.5.115. `chown(2)` and `chmod(2)` are the same calls Catalina has always had; the
+    /// group is left alone with `(gid_t)-1`.
+    pub fn own_socket(path: &Path, uid: u32) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the socket path has a NUL")
+        })?;
+        let no_change = u32::MAX;
+        // SAFETY: `c` is a valid NUL-terminated path and chown only changes the file's owner;
+        // the uid comes from launchd's environment, not from a client.
+        let rc = unsafe { libc::chown(c.as_ptr(), uid, no_change) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+
+    /// The socket file's owner uid and permission bits, for the diagnostics report.
+    pub fn socket_owner(path: &Path) -> Option<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.uid(), meta.mode() & 0o777))
+    }
+
+    /// Whether the folder holding the socket can be walked through by other accounts.
+    ///
+    /// `/var/run` is a symlink to `/private/var/run`, normally `drwxr-xr-x root wheel`. If the
+    /// execute bit for others is gone, the app cannot reach the socket whatever its owner is, and
+    /// that is worth failing on at start instead of debuging as a connect error later.
+    pub fn runtime_reachable(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir)
+            .map(|meta| meta.mode() & 0o001 != 0)
+            .unwrap_or(false)
     }
 
     /// Answers connections until the process is stopped. Single-threaded on purpose: every
@@ -246,12 +287,18 @@ mod unix {
         let _ = reader.read_line(&mut line);
 
         let response = match peer {
-            Some(uid) if uid == allowed_uid => match serde_json::from_str::<Request>(line.trim()) {
-                Ok(request) => dispatch(request, actions),
-                Err(_) => Response::error("the request was not understood"),
-            },
-            // A peer the kernel could not identify is treated exactly like a stranger.
-            _ => Response::denied(),
+            // The installing user, and root (which can reach the socket anyway), are the only
+            // peers allowed. Anyone else is refused and left in the helper log.
+            Some(uid) if uid == allowed_uid || uid == 0 => {
+                match serde_json::from_str::<Request>(line.trim()) {
+                    Ok(request) => dispatch(request, actions),
+                    Err(_) => Response::error("the request was not understood"),
+                }
+            }
+            other => {
+                record_rejection(other, allowed_uid);
+                Response::denied()
+            }
         };
 
         let mut out = stream;
@@ -259,6 +306,39 @@ mod unix {
         out.write_all(b"\n")?;
         out.flush()?;
         Ok(Some(response))
+    }
+
+    /// Where a refused peer is recorded: `/var/log`, owner root, mode 0644, and nothing but a
+    /// uid and the reason — never a request, a cookie or an address.
+    ///
+    /// World-readable on purpose: the app shows the last line in Copy diagnostics, which is how a
+    /// "Permission denied" report can say who was refused. Best effort, because a helper that
+    /// cannot write its log must still answer (or refuse) correctly.
+    pub const LOG: &str = "/var/log/com.creblox.helper.log";
+
+    fn record_rejection(peer: Option<u32>, allowed: u32) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let who = match peer {
+            Some(uid) => format!("uid {uid}"),
+            None => "an unidentified uid".to_string(),
+        };
+        let line = format!(
+            "t={now} refused {who}: this helper belongs to uid {allowed} (root is allowed)\n"
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(LOG)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+        let _ = std::fs::set_permissions(LOG, std::fs::Permissions::from_mode(0o644));
     }
 
     /// The uid on the other end of a connected unix socket, as the kernel reports it.
@@ -332,4 +412,6 @@ mod unix {
 // only needs `listen` and `serve`, so the wider re-export is allowed to look unused here.
 #[cfg(unix)]
 #[allow(unused_imports)]
-pub use unix::{handle, listen, peer_uid, serve};
+pub use unix::{
+    handle, listen, own_socket, peer_uid, runtime_reachable, serve, socket_owner, LOG,
+};

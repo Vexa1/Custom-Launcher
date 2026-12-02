@@ -262,6 +262,8 @@ pub struct Status {
     pub self_test: Option<String>,
     /// The privileged hosts-redirect helper: installed, running, or why not.
     pub helper: crate::helper::State,
+    /// The same state plus socket owner/mode, recorded uid, launchd process and connect error.
+    pub helper_report: crate::helper::Report,
     /// The `/etc/hosts` redirect: active, removed, stale or damaged, as the file reads.
     pub redirect: redirect::State,
 }
@@ -969,8 +971,11 @@ impl Controller {
         status.roblox_running = self.roblox_running.load(Ordering::Relaxed);
         status.self_test = self.self_test.lock().ok().and_then(|line| line.clone());
         // Two path checks when the helper is absent, one short socket question when it is not;
-        // this runs on the status worker, never on the UI thread.
-        status.helper = crate::helper::status();
+        // this runs on the status worker, never on the UI thread. The report is the same ping
+        // plus the socket's owner/mode, so a "Permission denied" has an explanation beside it.
+        let helper = crate::helper::report();
+        status.helper = helper.state.clone();
+        status.helper_report = helper;
         // A file read, plus one loopback probe only when a block is present.
         status.redirect = redirect::state();
         status.launch = launch_record();
@@ -1291,7 +1296,31 @@ impl Controller {
             "TLS: max {}, ALPN http/1.1 only\n",
             status.max_tls.label()
         ));
-        out.push_str(&format!("Helper: {}\n", status.helper.label()));
+        let helper = &status.helper_report;
+        out.push_str(&format!("Helper: {}\n", helper.state.label()));
+        out.push_str(&format!(
+            "Helper socket: {} (owner uid {}, mode {})\n",
+            helper.socket,
+            helper.owner_text(),
+            helper.mode_text()
+        ));
+        out.push_str(&format!(
+            "Helper user: uid {} (recorded in the launchd job)\n",
+            helper.recorded_text()
+        ));
+        out.push_str(&format!("Helper process: {}\n", helper.process));
+        out.push_str(&format!("Helper protocol: {}\n", helper.protocol_text()));
+        out.push_str(&format!(
+            "Helper connect: {}\n",
+            helper
+                .connect
+                .as_deref()
+                .unwrap_or("answered on the socket")
+        ));
+        out.push_str(&format!(
+            "Helper log: {} (refused peers only)\n",
+            crate::helper::control::LOG
+        ));
         out.push_str(&format!(
             "Routing mode: {} ({})\n",
             method.key(),
@@ -1339,7 +1368,7 @@ impl Controller {
         ));
         out.push_str(&format!(
             "Helper version: {}\n",
-            status.helper.version().unwrap_or("—")
+            helper.version.as_deref().unwrap_or("—")
         ));
         out.push_str(&format!(
             "Self-test: {}\n",

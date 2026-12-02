@@ -66,13 +66,6 @@ impl State {
         }
     }
 
-    pub fn version(&self) -> Option<&str> {
-        match self {
-            State::Running { version } => Some(version.as_str()),
-            _ => None,
-        }
-    }
-
     /// What one `ping` answer means. A helper that answers in another protocol is `Outdated`,
     /// never `Running`: none of its commands may be trusted, but it is the same install and the
     /// same fix (put this build's binary over it).
@@ -90,6 +83,146 @@ impl State {
             },
             Err(reason) => State::Stopped { reason },
         }
+    }
+}
+
+/// Everything the Settings card and Copy diagnostics say about one helper install.
+///
+/// The state alone was not enough to explain a real Mac's `Permission denied (os error 13)`: the
+/// socket existed, the daemon ran, and nothing said who owned the socket or who was recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub state: State,
+    /// The control socket path, whether or not it exists.
+    pub socket: String,
+    /// The socket file's owner uid, as the filesystem reports it.
+    pub owner: Option<u32>,
+    /// The socket file's mode, e.g. `0o600`.
+    pub mode: Option<u32>,
+    /// The uid recorded in the launchd job (`CREBLOX_HELPER_UID`), i.e. who may talk to it.
+    pub recorded: Option<u32>,
+    pub version: Option<String>,
+    pub protocol: Option<u32>,
+    /// Whether launchd has the process, and its pid when it does.
+    pub process: String,
+    /// The exact error the app got when it tried to connect; `None` when the socket answered.
+    pub connect: Option<String>,
+}
+
+impl Report {
+    pub fn owner_text(&self) -> String {
+        self.owner
+            .map(|uid| uid.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    pub fn mode_text(&self) -> String {
+        self.mode
+            .map(|mode| format!("{mode:04o}"))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    pub fn recorded_text(&self) -> String {
+        self.recorded
+            .map(|uid| uid.to_string())
+            .unwrap_or_else(|| "not recorded".to_string())
+    }
+
+    pub fn protocol_text(&self) -> String {
+        match self.protocol {
+            Some(protocol) => format!(
+                "{protocol} (this build speaks {})",
+                control::PROTOCOL_VERSION
+            ),
+            None => "unknown".to_string(),
+        }
+    }
+}
+
+/// A full report for the card and Copy diagnostics: files, ownership, launchd and one ping.
+///
+/// Cheap when the helper answers (one socket round trip); `launchctl` is only asked when it does
+/// not, which is exactly when "is the process even running?" needs an answer.
+pub fn report() -> Report {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Report {
+            state: State::Unavailable {
+                reason: "the helper is macOS only".to_string(),
+            },
+            socket: SOCKET.to_string(),
+            process: "macOS only".to_string(),
+            ..Report::default()
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut report = Report {
+            socket: SOCKET.to_string(),
+            recorded: plist_uid(),
+            process: process_line(),
+            ..Report::default()
+        };
+        if let Some((owner, mode)) = control::socket_owner(std::path::Path::new(SOCKET)) {
+            report.owner = Some(owner);
+            report.mode = Some(mode);
+        }
+        match ask_unchecked(control::Request::Ping) {
+            Ok(response) => {
+                report.version = Some(response.version.clone());
+                report.protocol = Some(response.protocol);
+                report.state = State::from_ping(Ok(response));
+                if matches!(report.state, State::Running { .. }) {
+                    report.process = "running — it answered on its socket".to_string();
+                }
+            }
+            Err(error) => {
+                report.state = State::from_ping(Err(error.clone()));
+                report.connect = Some(error);
+            }
+        }
+        report
+    }
+}
+
+/// The uid `install` recorded in the launchd job, read back from the plist.
+#[cfg(target_os = "macos")]
+fn plist_uid() -> Option<u32> {
+    let text = std::fs::read_to_string(PLIST).ok()?;
+    let key = text.find("<key>CREBLOX_HELPER_UID</key>")?;
+    let rest = &text[key..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")? + start;
+    rest[start..end].trim().parse().ok()
+}
+
+/// What launchd says about the job: a pid, a loaded job without one, or no job at all.
+#[cfg(target_os = "macos")]
+fn process_line() -> String {
+    if !std::path::Path::new(PLIST).exists() && !std::path::Path::new(HELPER_BIN).exists() {
+        return "not installed".to_string();
+    }
+    match std::process::Command::new("/bin/launchctl")
+        .args(["list", LABEL])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let pid = text
+                .lines()
+                .find(|line| line.trim_start().starts_with("\"PID\""))
+                .and_then(|line| line.split('=').nth(1))
+                .map(|value| value.trim().trim_end_matches(';').trim().to_string());
+            match pid {
+                Some(pid) => format!("launchd pid {pid}"),
+                None => "launchd has the job loaded but no pid".to_string(),
+            }
+        }
+        Ok(out) => format!(
+            "launchd does not list {LABEL} (exit {})",
+            out.status.code().unwrap_or(-1)
+        ),
+        Err(error) => format!("could not ask launchctl: {error}"),
     }
 }
 
@@ -178,6 +311,13 @@ pub fn install() -> Result<String, String> {
             .map_err(|e| format!("could not find the CREBLOX binary: {e}"))?;
         // SAFETY: getuid takes no arguments and cannot fail.
         let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return Err(
+                "CREBLOX is running as root, so there is no user to own the helper socket. Run \
+                 CREBLOX as your own account and install the helper again."
+                    .to_string(),
+            );
+        }
         let script = install_script(&exe, uid);
         elevated(&script)?;
         match status() {
@@ -236,8 +376,11 @@ pub fn remove() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         // `launchctl unload` is the Catalina-era spelling; `launchctl bootout` would fail there.
+        // `launchctl unload` and `launchctl remove` are the Catalina-era spellings; `bootout`
+        // would fail there. `remove` still stops a job whose plist is already gone.
         let script = format!(
             "launchctl unload -w {PLIST} 2>/dev/null || true\n\
+             launchctl remove {LABEL} 2>/dev/null || true\n\
              rm -f {PLIST}\n\
              rm -f {HELPER_BIN}\n\
              rm -f {SOCKET}\n"
@@ -249,21 +392,45 @@ pub fn remove() -> Result<String, String> {
                 left.push(path);
             }
         }
-        if left.is_empty() {
-            Ok("The helper is removed: plist, binary and socket are gone.".to_string())
-        } else {
-            Err(format!(
+        if !left.is_empty() {
+            return Err(format!(
                 "The helper is still partly installed; these remain: {}.",
                 left.join(", ")
-            ))
+            ));
         }
+        // Files gone is not the whole story: a still-loaded job would keep trying to start a
+        // binary that no longer exists.
+        if launchd_job_loaded() {
+            return Err(format!(
+                "The files are removed, but launchd still lists {LABEL}. Run `sudo launchctl \
+                 remove {LABEL}` once, then check again."
+            ));
+        }
+        Ok("The helper is removed: plist, binary, socket and launchd job are gone.".to_string())
     }
+}
+
+/// Is a launchd job with our label still listed? Remove uses it to prove the daemon is gone.
+#[cfg(target_os = "macos")]
+fn launchd_job_loaded() -> bool {
+    std::process::Command::new("/bin/launchctl")
+        .args(["list", LABEL])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
 fn install_script(exe: &std::path::Path, uid: u32) -> String {
     format!(
         "set -e\n\
+         # Stop and remove any earlier helper first: a loaded job would keep the old\n\
+         # binary and its root-owned socket, and launchd could restart it mid-copy.\n\
+         launchctl unload -w {plist} 2>/dev/null || true\n\
+         launchctl remove {label} 2>/dev/null || true\n\
+         rm -f {plist}\n\
+         rm -f {bin}\n\
+         rm -f {sock}\n\
          mkdir -p /Library/PrivilegedHelperTools\n\
          cp -f {exe} {bin}\n\
          chown root:wheel {bin}\n\
@@ -286,11 +453,11 @@ fn install_script(exe: &std::path::Path, uid: u32) -> String {
          CREBLOX_PLIST\n\
          chown root:wheel {plist}\n\
          chmod 644 {plist}\n\
-         launchctl unload {plist} 2>/dev/null || true\n\
          launchctl load -w {plist}\n",
         exe = shell_quote(&exe.display().to_string()),
         bin = HELPER_BIN,
         plist = PLIST,
+        sock = SOCKET,
         label = LABEL,
         flag = DAEMON_FLAG,
         uid = uid
@@ -652,8 +819,22 @@ pub fn run_daemon() -> Result<(), String> {
         if allowed == 0 {
             return Err("CREBLOX_HELPER_UID is 0; refusing to serve root".to_string());
         }
+        // The socket lives in /var/run; if a user cannot walk that folder, the chown below
+        // would not help and the app would still see "Permission denied".
+        if !control::runtime_reachable(std::path::Path::new("/var/run")) {
+            return Err(
+                "/var/run is not traversable by other users, so the app could not reach the \
+                 helper socket; nothing was started"
+                    .to_string(),
+            );
+        }
         let listener = control::listen(std::path::Path::new(SOCKET))
             .map_err(|e| format!("could not open {SOCKET}: {e}"))?;
+        // Bound as root; hand it to the user who installed the helper, owner-only, so the app
+        // can connect. Without this the socket is `srw------- root` and every connect fails
+        // with errno 13, which is what 0.5.115 did on a real Mac.
+        control::own_socket(std::path::Path::new(SOCKET), allowed)
+            .map_err(|e| format!("could not give {SOCKET} to uid {allowed}: {e}"))?;
         let mut actions = DaemonActions::system();
         control::serve(listener, allowed, &mut actions);
         Ok(())

@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.116
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.117
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -820,6 +820,40 @@ to do behind it.
 **Not verified here:** no Mac in this VM. The stand-down is covered on a temp hosts file and a
 port-0 relay, and the protocol state by a unit test; the watchdog's real timing, the launchd
 reload after a reinstall and the administrator prompt still need a Mac.
+
+### 2.8n The helper socket belongs to the user (0.5.117)
+
+A real Mac running 0.5.115 saw `Permission denied (os error 13)` from
+`/var/run/com.creblox.helper.sock`: the launchd daemon binds it as root, so the file was
+`srw------- root`, and the app card could only say "installed, not answering" while
+`launchctl` showed a healthy pid.
+
+**Install records the user.** `helper::install` reads `getuid()` from the CREBLOX process — the
+real user, not root, and it refuses to install at all from a root session — and writes it into
+the launchd job's `CREBLOX_HELPER_UID`. **After binding, the daemon hands the socket over:**
+`control::own_socket` calls `chown(2)` to that uid and sets mode `0600` (Catalina-safe calls;
+the group is left alone), after checking `/var/run` is traversable by others. **Every connection
+checks the peer** with `LOCAL_PEERCRED` and accepts only that uid or root; anyone else gets
+`denied`, and a line with the refused uid and the reason is appended to
+`/var/log/com.creblox.helper.log` (0644, no request, no address, no cookie).
+
+**Install replaces cleanly.** `launchctl unload -w` then `launchctl remove` (both Catalina-era
+spellings), then the old plist, binary and socket are deleted before the new copy is written and
+loaded, so a loaded job cannot keep the old binary or its root-owned socket. **Remove** does the
+same and verifies the files are gone *and* that launchd no longer lists the job, so a stale or
+unresponsive helper still goes away.
+
+**Diagnostics** (card and Copy diagnostics) now print the socket path, its owner uid and mode,
+the uid recorded in the launchd job, whether launchd has the process (with its pid), the helper
+version and protocol, and the exact connect error. The card no longer calls hosts/relay
+"stubbed" — they are real in this build. The **Hosts redirect** radio refuses to switch when the
+helper is not answering and puts the reason in the status bar instead of letting the next launch
+fail.
+
+**Not verified here:** no Mac. `vm-tests/tests/helper_control.rs` covers the socket owner and
+mode after `own_socket`, `runtime_reachable` on 0700 vs 0755, and peer acceptance/refusal
+(watched uid and another uid); the launchd reload, the administrator prompt and the real
+`/var/run` socket still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 

@@ -2710,8 +2710,33 @@ impl Creblox {
                         .clicked()
                         && method != option
                     {
-                        self.settings.proxy_method = option.key().to_string();
-                        save = true;
+                        // A redirect with no helper behind it turns every asset request into a
+                        // failure. Refuse the switch here, where the reason is readable, rather
+                        // than letting the next launch fail. An outdated helper still counts: it
+                        // can be replaced when the redirect is enabled.
+                        let helper_ready = matches!(
+                            status.as_ref().map(|status| &status.helper),
+                            Some(
+                                crate::helper::State::Running { .. }
+                                    | crate::helper::State::Outdated { .. }
+                            )
+                        );
+                        if option == crate::netproxy::RoutingMethod::HostsRedirect
+                            && status.is_some()
+                            && !helper_ready
+                        {
+                            self.status = format!(
+                                "Hosts redirect needs the helper running; it is {}. Nothing was \
+                                 changed.",
+                                status
+                                    .as_ref()
+                                    .map(|status| status.helper.label())
+                                    .unwrap_or_default()
+                            );
+                        } else {
+                            self.settings.proxy_method = option.key().to_string();
+                            save = true;
+                        }
                     }
                 }
                 small_text(ui, method.hint().to_string());
@@ -3033,13 +3058,38 @@ impl Creblox {
                     helper.as_ref(),
                     Some(crate::helper::State::Outdated { .. })
                 );
-                small_text(
-                    ui,
-                    match helper.as_ref() {
-                        Some(helper) => format!("Helper: {}", helper.label()),
-                        None => "Helper: unknown until the proxy status loads.".to_string(),
-                    },
-                );
+                let report = status.as_ref().map(|status| status.helper_report.clone());
+                match report.as_ref() {
+                    Some(report) => {
+                        small_text(ui, format!("Helper: {}", report.state.label()));
+                        small_text(
+                            ui,
+                            format!(
+                                "Socket: {} — owner uid {}, mode {}",
+                                report.socket,
+                                report.owner_text(),
+                                report.mode_text()
+                            ),
+                        );
+                        small_text(
+                            ui,
+                            format!(
+                                "Installed for uid {} · version {} · protocol {} · process: {}",
+                                report.recorded_text(),
+                                report.version.as_deref().unwrap_or("—"),
+                                report.protocol_text(),
+                                report.process
+                            ),
+                        );
+                        if let Some(error) = &report.connect {
+                            small_text(ui, format!("Connect: {error}"));
+                        }
+                    }
+                    None => small_text(
+                        ui,
+                        "Helper: unknown until the proxy status loads.".to_string(),
+                    ),
+                }
                 small_text(
                     ui,
                     "A root launchd service, installed only after macOS asks for an administrator \

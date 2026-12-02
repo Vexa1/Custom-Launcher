@@ -178,6 +178,45 @@ fn an_old_protocol_is_outdated_not_running() {
 }
 
 #[test]
+fn the_socket_is_handed_to_the_installing_user() {
+    let path = std::env::temp_dir().join(format!(
+        "creblox-owner-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let listener = control::listen(&path).expect("listen");
+    let uid = current_uid();
+
+    // The daemon binds as root; this is the call that makes the socket the user's.
+    control::own_socket(&path, uid).expect("own the socket");
+    let (owner, mode) = control::socket_owner(&path).expect("socket metadata");
+    assert_eq!(owner, uid, "the socket belongs to the installing user");
+    assert_eq!(mode, 0o600, "owner-only, so no other account can connect");
+
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_runtime_folder_must_be_traversable_by_others() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("creblox-runtime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    assert!(
+        !control::runtime_reachable(&dir),
+        "without other-execute the app could not walk to the socket"
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("0755");
+    assert!(control::runtime_reachable(&dir));
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
 fn the_socket_is_owner_only_and_answers_over_the_filesystem() {
     let path = std::env::temp_dir().join(format!(
         "creblox-helper-{}-{}.sock",

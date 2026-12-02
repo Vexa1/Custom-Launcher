@@ -786,3 +786,23 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     `helper_control.rs` (6 tests there). Watching the real 12-second watchdog, the launchd reload
     after a reinstall and the administrator prompt still need a Mac. Replace/strip rules come
     next.
+
+16. **0.5.117 the helper socket belongs to the user.** 0.5.115 on a real Mac gave
+    `Permission denied (os error 13)` on `/var/run/com.creblox.helper.sock`: root bound it
+    `srw------- root`, so uid 501 could not connect at all. `helper::install` already writes the
+    app's `getuid()` into the launchd job's `CREBLOX_HELPER_UID`; it now refuses uid 0. After
+    `control::listen`, `run_daemon` checks `/var/run` is other-traversable and calls
+    `control::own_socket(path, uid)` (`chown(2)` with group `-1`, then mode 0600; Catalina-safe).
+    `handle` accepts the recorded uid **or root** and records any other peer in
+    `/var/log/com.creblox.helper.log` (0644, uid + reason only), then answers `denied`.
+    `install_script` now unloads (`launchctl unload -w`), `launchctl remove`s, and deletes plist,
+    binary and socket **before** copying and loading; `remove()` does the same and then checks
+    the files are gone and launchd no longer lists the job (`launchd_job_loaded`). New
+    `helper::report()` (socket path, owner uid, mode, recorded uid, version, protocol, launchd
+    pid/no pid, exact connect error) feeds both the Settings card and Copy diagnostics;
+    `netproxy::Status.helper_report` carries it, built on the status worker. The Hosts redirect
+    radio refuses a switch when the helper is not answering and says why in the status bar. The
+    card text no longer mentions "stubbed". Tests: `helper_control.rs` now 8 (socket owner+mode
+    after `own_socket`, `runtime_reachable` 0700 vs 0755, accept/refuse), `helper_watchdog` 1,
+    `cargo check --target x86_64-apple-darwin` clean. The launchd reload, the administrator
+    prompt and the real `/var/run` socket still need a Mac. Replace/strip rules come next.
