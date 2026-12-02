@@ -17,6 +17,7 @@
 pub mod assetmap;
 pub mod ca;
 pub mod capture;
+pub mod direct;
 pub mod redirect;
 pub mod http;
 pub mod route;
@@ -306,6 +307,8 @@ struct Run {
 /// Owns at most one listener and the routing lifecycle. One per process.
 pub struct Controller {
     run: Mutex<Option<Run>>,
+    /// The direct-TLS backend behind the helper's 443 relay, while Hosts redirect is armed.
+    direct: Mutex<Option<direct::Direct>>,
     data_dir: Mutex<PathBuf>,
     /// The last configuration a start or reconfigure applied, so diagnostics can report the
     /// TLS ceiling even while the listener is off.
@@ -325,6 +328,7 @@ impl Controller {
         let last_ca = read_ca_state(&data_dir).1;
         Self {
             run: Mutex::new(None),
+            direct: Mutex::new(None),
             data_dir: Mutex::new(data_dir),
             last_config: Mutex::new(server::Config::default()),
             ca_status: Mutex::new(ca::CaStatus::default()),
@@ -364,6 +368,45 @@ impl Controller {
         self.run.lock().ok().and_then(|r| r.as_ref().map(|run| run.port))
     }
 
+    /// Starts the Hosts-redirect backend on an ephemeral loopback port and returns that port.
+    ///
+    /// It shares the running listener's CA, rules, capture and captured upstreams, but it is a
+    /// plain TLS server: the client reaches it through the helper's 443 relay, never through
+    /// `CONNECT`. Idempotent, so enabling twice reuses the same backend.
+    pub fn start_direct(&self) -> Result<u16, String> {
+        let shared = self
+            .run
+            .lock()
+            .ok()
+            .and_then(|run| run.as_ref().map(|run| std::sync::Arc::clone(&run.shared)))
+            .ok_or_else(|| {
+                "The asset proxy is not listening, so the Hosts redirect backend has no CA or \
+                 rules to serve with."
+                    .to_string()
+            })?;
+        let mut slot = self
+            .direct
+            .lock()
+            .map_err(|_| "the Hosts redirect backend is poisoned".to_string())?;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.port());
+        }
+        let backend = direct::Direct::start(shared)?;
+        let port = backend.port();
+        *slot = Some(backend);
+        Ok(port)
+    }
+
+    /// Stops the Hosts-redirect backend and closes its port. Safe to call when it is not running.
+    pub fn stop_direct(&self) {
+        if let Ok(mut slot) = self.direct.lock() {
+            if let Some(mut backend) = slot.take() {
+                backend.stop();
+            }
+        }
+    }
+
+
     pub fn set_notice(&self, notice: Option<String>) {
         if let Ok(mut slot) = self.notice.lock() {
             *slot = notice;
@@ -396,6 +439,8 @@ impl Controller {
             }
         }
         if let Some(old) = run.take() {
+            // A backend built on the old listener's CA and rules cannot outlive it.
+            self.stop_direct();
             old.shared.stop.store(true, Ordering::Relaxed);
             let _ = old.handle.join();
         }
@@ -453,6 +498,8 @@ impl Controller {
     /// Stops the listener and puts any system proxy back. Blocks briefly on `networksetup`;
     /// the Settings card calls it from a worker.
     pub fn stop(&self, remove_certificate: bool) -> Result<(), String> {
+        // Before the listener it serves: a Hosts-redirect backend must not outlive its Shared.
+        self.stop_direct();
         let taken = self.run.lock().ok().and_then(|mut r| r.take());
         if let Some(run) = taken {
             run.shared.stop.store(true, Ordering::Relaxed);
@@ -1369,6 +1416,22 @@ impl Controller {
         out.push_str(&format!(
             "Helper version: {}\n",
             helper.version.as_deref().unwrap_or("—")
+        ));
+        // A real request through the helper's relay: TLS with SNI, then GET /, no CONNECT in
+        // the path. Only when the redirect is armed — otherwise there is nothing to ask.
+        out.push_str(&format!(
+            "Hosts redirect self-test: {}\n",
+            if method == RoutingMethod::HostsRedirect && redirect::relay_ready() {
+                match ca::root_der(&self.dir()) {
+                    Some(root) => match direct::self_test(server::TEST_HOST, root) {
+                        Ok(line) => format!("passed — {line}"),
+                        Err(error) => format!("failed — {error}"),
+                    },
+                    None => "not run — the CREBLOX root certificate is missing".to_string(),
+                }
+            } else {
+                "not run — the hosts redirect is not active".to_string()
+            }
         ));
         out.push_str(&format!(
             "Self-test: {}\n",

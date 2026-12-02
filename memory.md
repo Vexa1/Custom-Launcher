@@ -806,3 +806,23 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     after `own_socket`, `runtime_reachable` 0700 vs 0755, accept/refuse), `helper_watchdog` 1,
     `cargo check --target x86_64-apple-darwin` clean. The launchd reload, the administrator
     prompt and the real `/var/run` socket still need a Mac. Replace/strip rules come next.
+
+17. **0.5.118 the Hosts-redirect backend is a direct TLS server.** 0.5.116's relay forwarded raw
+    bytes to the proxy's loopback port, which is the CONNECT listener: `server::handle` read
+    `CONNECT` from a ClientHello and never served TLS, so requests stayed 0 and textures were
+    missing. New `src/netproxy/direct.rs`: `Direct::start` binds an ephemeral loopback port and
+    accepts; `handle` reads the ClientHello with `rustls::server::Acceptor`, refuses any SNI
+    outside `rules::intercepts`, issues a leaf via `server::tls_config` (RSA-2048, TLS 1.2 cap,
+    ALPN http/1.1), completes TLS and calls `server::serve` for HTTP/1.1 with rules, capture and
+    upstream TLS (`server::{ClientStream, serve, loggable}` are now `pub(crate)`).
+    `redirect::enable` starts it and passes its port to `helper::relay_start`; all failure
+    paths, `disable`, `remove_quiet`, the sweep and `Controller::stop` stop it
+    (`Controller::{start_direct,stop_direct}`). Copy diagnostics adds `Hosts redirect self-test:`
+    (`direct::self_test`: TLS to 127.0.0.1:443 with SNI plus a real GET, reporting version/ALPN,
+    HTTP status, bytes or the exact error; gated on the mode and `relay_ready`, root from
+    `ca::root_der`). Every connection logs one `log.txt` line: SNI, handshake, requests, bytes
+    in/out via `direct::log_line`. Tests: two new in `vm-tests/tests/netproxy.rs` (direct TLS
+    without CONNECT reaches a local upstream; a non-allowlisted SNI is refused) and two stale
+    test repairs (the capture test's missing `asset_id` argument and the test dialer's loopback
+    fallback that the tunnel tests rely on). Full netproxy suite 30/30, darwin check clean. The
+    real relay hop and Roblox's own ClientHello still need a Mac. Replace/strip rules come next.

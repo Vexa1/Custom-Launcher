@@ -203,15 +203,19 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
             missing.join(", ")
         ));
     }
-    // 3. The relay has to answer first: the block sends every asset connection here, so a
-    // redirect without it turns each one into a failure. The helper binds 443 as root.
-    let proxy_port = controller
-        .port()
-        .ok_or_else(|| "The asset proxy stopped; nothing was written.".to_string())?;
-    helper::relay_start(proxy_port)
-        .map_err(|error| format!("{error} Nothing was written."))?;
+    // 3. The backend has to be a direct TLS server, not the CONNECT listener: in this mode
+    // Roblox opens https://<asset host>:443 and sends a ClientHello, never `CONNECT`. The
+    // helper binds 443 as root and forwards raw bytes to this port.
+    let backend = controller.start_direct().map_err(|error| {
+        format!("{error} Nothing was written.")
+    })?;
+    helper::relay_start(backend).map_err(|error| {
+        controller.stop_direct();
+        format!("{error} Nothing was written.")
+    })?;
     if !relay_ready() {
         let _ = helper::relay_stop();
+        controller.stop_direct();
         return Err(format!(
             "The relay started but nothing answers on 127.0.0.1:{RELAY_PORT}, so redirecting would \
              break asset loading. Nothing was written."
@@ -223,6 +227,7 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
         Ok(path) => path,
         Err(error) => {
             let _ = helper::relay_stop();
+            controller.stop_direct();
             return Err(error);
         }
     };
@@ -231,6 +236,7 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
         Err(error) => {
             // Never leave Roblox pointed at a relay for a block that is not there.
             let _ = helper::relay_stop();
+            controller.stop_direct();
             return Err(error);
         }
     };
@@ -279,6 +285,7 @@ fn plant(
 pub fn disable() -> Result<String, String> {
     let result = withdraw();
     let _ = helper::relay_stop();
+    crate::netproxy::controller().stop_direct();
     result
 }
 
@@ -334,6 +341,7 @@ pub fn remove_quiet() {
     }
     // Whatever did or did not happen to the file, the quit path leaves no listener behind.
     let _ = helper::relay_stop();
+    crate::netproxy::controller().stop_direct();
 }
 
 /// Repair: the saved copy if there is one, otherwise the helper's own block removal.
@@ -427,6 +435,7 @@ pub fn sweep() -> Option<String> {
                 action: control::Side::Remove,
             });
             let _ = helper::relay_stop();
+            crate::netproxy::controller().stop_direct();
             match file().state() {
                 Ok(hosts::Planted::Absent) => Some(
                     "A hosts redirect left by an earlier run was pointing at a port nothing \

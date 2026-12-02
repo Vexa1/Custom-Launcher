@@ -344,6 +344,16 @@ impl Authority {
     pub fn cert_der(&self) -> CertificateDer<'static> {
         self.cert_der.clone()
     }
+
+}
+
+/// This machine's root certificate, read from disk without creating or rotating anything.
+///
+/// Used by the Hosts-redirect self-test, which must trust the same root Roblox does without
+/// touching the CA files of a proxy that is off.
+pub fn root_der(data_dir: &Path) -> Option<CertificateDer<'static>> {
+    let pem = fs::read_to_string(data_dir.join(CA_CERT_FILE)).ok()?;
+    pem_certificate_der(&pem)
 }
 
 /// The DER bytes of the first certificate in a PEM bundle.

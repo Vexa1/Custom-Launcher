@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.117
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.118
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -854,6 +854,37 @@ fail.
 mode after `own_socket`, `runtime_reachable` on 0700 vs 0755, and peer acceptance/refusal
 (watched uid and another uid); the launchd reload, the administrator prompt and the real
 `/var/run` socket still need a Mac.
+
+### 2.8o The Hosts-redirect backend is a direct TLS server (0.5.118)
+
+0.5.116 pointed the block at 127.0.0.1, the helper relay forwarded the raw bytes to the proxy's
+loopback port — which is the **CONNECT** listener — and `server::handle` began by reading
+`CONNECT host:443`. A ClientHello is not a CONNECT, so the handshake was never served there:
+requests stayed at 0 and textures disappeared. The relay and the CONNECT listener were each
+correct; they were wired to each other.
+
+`src/netproxy/direct.rs` is the backend Fleasion has behind its 443 relay:
+
+- `Direct::start` binds an ephemeral loopback port and accepts.
+- `handle` reads the ClientHello with `rustls::server::Acceptor`, takes the SNI, refuses any name
+  outside `rules::intercepts`, issues a leaf from this machine's root (`server::tls_config`:
+  RSA-2048 leaf, TLS 1.2 cap, ALPN http/1.1 only) and finishes TLS on the same socket.
+- `server::serve` then serves HTTP/1.1 directly — rules, capture and upstream TLS through the
+  addresses captured before the block was planted. There is no CONNECT anywhere on this path.
+- `redirect::enable` starts this backend and gives its port to `helper::relay_start`; every
+  failure path stops both. `disable`, the quit path, the startup sweep and `Controller::stop`
+  stop both, so a backend cannot outlive the listener it borrowed.
+
+**Self-test and one log line.** Copy diagnostics prints `Hosts redirect self-test: …`: a rustls
+client connects to `127.0.0.1:443` with SNI `assetdelivery.roblox.com`, trusts this machine's
+root, sends a real `GET /` and reports the TLS version/ALPN, the HTTP status, bytes received, or
+the exact error. Each connection writes one `log.txt` line with the SNI, handshake result,
+request count and bytes in/out.
+
+**Not verified here:** no Mac. Two loopback tests cover the backend without a CONNECT (a real
+GET reaching a local TLS upstream) and its refusal of a name the block never points at; the full
+netproxy suite (30 tests) passes. The real relay hop, Roblox's ClientHello and the textures still
+need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 

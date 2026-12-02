@@ -195,7 +195,7 @@ impl Default for SessionOutcome {
 }
 
 /// The name a diagnostic may print: an allowlisted host, or a placeholder for anything else.
-fn loggable(host: &str) -> String {
+pub(crate) fn loggable(host: &str) -> String {
     let host = host.trim_end_matches('.');
     if rules::intercepts(host) {
         host.to_ascii_lowercase()
@@ -209,14 +209,14 @@ fn loggable(host: &str) -> String {
 /// The counters start at zero when the handshake has finished, which is what Copy diagnostics
 /// reports as "bytes after handshake": evidence that a connection carried traffic rather than
 /// only completing a handshake and stopping.
-struct ClientStream {
+pub(crate) struct ClientStream {
     tls: rustls::StreamOwned<ServerConnection, TcpStream>,
     bytes_in: u64,
     bytes_out: u64,
 }
 
 impl ClientStream {
-    fn new(tls: rustls::StreamOwned<ServerConnection, TcpStream>) -> Self {
+    pub(crate) fn new(tls: rustls::StreamOwned<ServerConnection, TcpStream>) -> Self {
         Self {
             tls,
             bytes_in: 0,
@@ -924,7 +924,7 @@ fn pass_through(mut stream: TcpStream, host: &str, port: u16, shared: &Arc<Share
 
 /// One TLS session with the client, one request at a time, each with its own upstream
 /// connection unless the first one was prepared before the `200`.
-fn serve(
+pub(crate) fn serve(
     host: &str,
     port: u16,
     client: ClientStream,
@@ -1405,6 +1405,28 @@ fn upstream_tls(
         }
     }
     Ok(tls)
+}
+
+/// The server-side TLS settings for one host: a leaf from this root, a capped version and ALPN
+/// http/1.1 only. Used by the Hosts-redirect backend; the CONNECT path keeps its own fallbacks.
+pub(crate) fn tls_config(shared: &Arc<Shared>, host: &str) -> Result<ServerConfig, String> {
+    let leaf = shared.ca.leaf(host)?;
+    let max_tls = shared.config().max_tls;
+    let versions: &[&rustls::SupportedProtocolVersion] = match max_tls {
+        MaxTls::V1_2 => &[&rustls::version::TLS12],
+        MaxTls::V1_3 => &[&rustls::version::TLS13],
+    };
+    let builder = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .map_err(|e| format!("could not cap TLS at {}: {e}", max_tls.label()))?;
+    let mut config = builder
+        .with_no_client_auth()
+        .with_single_cert(leaf.chain.clone(), leaf.key.clone_key())
+        .map_err(|e| format!("could not prepare TLS for {host}: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 /// Copies bytes in both directions until either side is done. Returns (sent, received).

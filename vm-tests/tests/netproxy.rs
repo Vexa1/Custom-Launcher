@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use creblox_vm_tests::netproxy::ca::{self, Authority, FakeKeychain};
 use creblox_vm_tests::netproxy::capture;
+use creblox_vm_tests::netproxy::direct;
 use creblox_vm_tests::netproxy::http;
 use creblox_vm_tests::netproxy::route::{self, Backend, Endpoint, Saved};
 use creblox_vm_tests::netproxy::rules::{self, Action, AssetKind, Rule, RuleSet};
@@ -174,14 +175,22 @@ struct FixedDialer {
 }
 
 impl Dialer for FixedDialer {
-    fn dial(&self, host: &str, _port: u16) -> std::io::Result<TcpStream> {
-        if host != self.host {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "the test dialer only knows one host",
-            ));
+    fn dial(&self, host: &str, port: u16) -> std::io::Result<TcpStream> {
+        if host == self.host {
+            return TcpStream::connect_timeout(&self.addr, Duration::from_secs(3));
         }
-        TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+        // The tunnel tests CONNECT to a loopback name; the real `SystemDialer` dials that
+        // directly, so the test dialer does the same instead of failing the tunnel.
+        if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") {
+            return TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_secs(3),
+            );
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the test dialer only knows one host",
+        ))
     }
 }
 
@@ -560,6 +569,102 @@ impl EchoAddr for EchoServer {
 }
 
 #[test]
+fn the_hosts_redirect_backend_speaks_tls_without_a_connect() {
+    // Roblox reaches this backend through the helper's 443 relay: the first bytes on the socket
+    // are a ClientHello, never `CONNECT`. The CONNECT listener answered that with 501, which is
+    // what made textures disappear in 0.5.115.
+    let dir = unique_dir("direct");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let body = b"direct-backend-body";
+    let upstream = TlsUpstream::start(cert, key, png_server_response(body));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let backend = direct::Direct::start(Arc::clone(&proxy.shared)).expect("direct backend");
+    let roots = client_roots(&dir);
+
+    let tcp = TcpStream::connect(("127.0.0.1", backend.port())).expect("direct connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let conn = ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("assetdelivery.roblox.com".to_string()).expect("sni"),
+    )
+    .expect("tls start");
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.conn.complete_io(&mut tls.sock).expect("handshake");
+    write!(
+        tls,
+        "GET /v1/asset/?id=7 HTTP/1.1\r\nHost: assetdelivery.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("request");
+    let (status, got) = read_response(&mut tls);
+    assert_eq!(status, 200, "the backend serves HTTP/1.1 itself");
+    assert_eq!(got, body);
+    assert_eq!(upstream.asks(), 1, "the request reached the real upstream");
+
+    let stats = proxy.stats();
+    assert_eq!(stats.requests, 1);
+    assert_eq!(stats.handshake_no_request, 0);
+    let record = proxy
+        .shared
+        .connections()
+        .pop()
+        .expect("one connection record");
+    assert_eq!(record.sni, "assetdelivery.roblox.com");
+    assert_eq!(record.handshake, "ok");
+    assert_eq!(record.requests, 1);
+    assert!(record.bytes_in > 0 && record.bytes_out > 0);
+
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_hosts_backend_refuses_a_name_the_block_never_points_at() {
+    let dir = unique_dir("direct-refuse");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"never"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let backend = direct::Direct::start(Arc::clone(&proxy.shared)).expect("direct backend");
+    let roots = client_roots(&dir);
+
+    let tcp = TcpStream::connect(("127.0.0.1", backend.port())).expect("direct connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let conn = ClientConnection::new(
+        Arc::new(config),
+        ServerName::try_from("example.test".to_string()).expect("sni"),
+    )
+    .expect("tls start");
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    assert!(
+        tls.conn.complete_io(&mut tls.sock).is_err(),
+        "no certificate is issued for a name outside the block"
+    );
+    assert_eq!(upstream.asks(), 0, "nothing was asked of the network");
+
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn intercepts_an_asset_host_and_returns_the_upstream_body() {
     let dir = unique_dir("intercept");
     let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
@@ -862,6 +967,7 @@ fn the_capture_list_is_bounded_and_filterable() {
             "image/png",
             4,
             Some(rules::EMPTY_PNG),
+            None,
             false,
         );
     }
