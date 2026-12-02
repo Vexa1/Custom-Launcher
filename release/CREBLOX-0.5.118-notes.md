@@ -1,10 +1,10 @@
 ## Quick update (existing installs)
 
-- **CREBLOX-0.5.118-update.zip** — 848006 bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-0.5.118-update.zip — SHA-256 `7bd2ac7fcc757522c90795ee95f6e9cc980c46f6639504dfd1b5fef7b2bff564`
+- **CREBLOX-0.5.118-update.zip** — 848223 bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-0.5.118-update.zip — SHA-256 `d3b6e7b109dc6e11cdba11804dbd3413acde468d1fa5ec9d85ee8d9a95254d61`
 
 ## Full build (fresh installs)
 
-- **CREBLOX-0.5.118-full.zip** — 1210031 bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-0.5.118-full.zip — SHA-256 `e861eeaca53dbb43154ff91db6bad6e620fff6e646d34c0a73f917b4e4f4ba00`
+- **CREBLOX-0.5.118-full.zip** — 1210248 bytes — https://github.com/Vexa1/Custom-Launcher/raw/main/release/CREBLOX-0.5.118-full.zip — SHA-256 `f0219490116e5e4bcd48d0453009e8e3243cb7cc1dbc440b1bf45b27ae99e1ef`
 
 ### Fixed — the Hosts-redirect backend is a direct TLS server now
 
@@ -19,7 +19,7 @@ This is the path Fleasion uses, and CREBLOX now uses the same shape:
 
 ### Self-test and one log line per connection
 
-- **Settings → Assets → Asset proxy → Copy diagnostics** now prints a `Hosts redirect self-test:` line. When the mode is Hosts redirect and the relay answers, CREBLOX opens a rustls client to `127.0.0.1:443` with SNI `assetdelivery.roblox.com`, trusts this machine's CREBLOX root, sends a real `GET /`, and prints either `passed — TLSv1_2, ALPN http/1.1, HTTP <status>, <n> bytes` or `failed — <exact error>` (handshake, write, read or timeout). When the mode is not active it prints `not run — the hosts redirect is not active`, and if the root certificate is missing it says so.
+- **Settings → Assets → Asset proxy → Copy diagnostics** now prints a `Hosts redirect self-test:` line, built on a worker thread so the window never freezes while a socket timeout runs out (the button reads busy until the text is on the clipboard). When the mode is Hosts redirect and the relay answers, CREBLOX opens a rustls client to `127.0.0.1:443` with SNI `assetdelivery.roblox.com`, trusts this machine's CREBLOX root, sends a real `GET /`, and prints either `passed — TLSv1_2, ALPN http/1.1, HTTP <status>, <n> bytes` or `failed — <exact error>` (handshake, write, read or timeout). When the mode is not active it prints `not run — the hosts redirect is not active`, and if the root certificate is missing it says so.
 - **`~/Library/Application Support/CREBLOX/log.txt`** gets one line per connection in this mode: `hosts redirect: SNI <host>, handshake <ok|failed: …>, requests <n>, <n> bytes in, <n> bytes out`. Rejected names are logged as `hosts redirect: refused SNI "…" — the block never points at that name`, without a certificate.
 - The same records appear in the Settings connection list, so the ✅/✗ and byte counts in the card match the log.
 

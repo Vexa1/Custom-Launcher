@@ -878,8 +878,9 @@ correct; they were wired to each other.
 **Self-test and one log line.** Copy diagnostics prints `Hosts redirect self-test: …`: a rustls
 client connects to `127.0.0.1:443` with SNI `assetdelivery.roblox.com`, trusts this machine's
 root, sends a real `GET /` and reports the TLS version/ALPN, the HTTP status, bytes received, or
-the exact error. Each connection writes one `log.txt` line with the SNI, handshake result,
-request count and bytes in/out.
+the exact error. The report is built on a worker thread (`Msg::Diagnostics`), so pressing Copy
+diagnostics never freezes the window while a socket timeout runs out. Each connection writes one
+`log.txt` line with the SNI, handshake result, request count and bytes in/out.
 
 **Not verified here:** no Mac. Two loopback tests cover the backend without a CONNECT (a real
 GET reaching a local TLS upstream) and its refusal of a name the block never points at; the full

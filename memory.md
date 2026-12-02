@@ -820,8 +820,9 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     (`Controller::{start_direct,stop_direct}`). Copy diagnostics adds `Hosts redirect self-test:`
     (`direct::self_test`: TLS to 127.0.0.1:443 with SNI plus a real GET, reporting version/ALPN,
     HTTP status, bytes or the exact error; gated on the mode and `relay_ready`, root from
-    `ca::root_der`). Every connection logs one `log.txt` line: SNI, handshake, requests, bytes
-    in/out via `direct::log_line`. Tests: two new in `vm-tests/tests/netproxy.rs` (direct TLS
+    `ca::root_der`). The report is built on a worker (`App::spawn` → `Msg::Diagnostics`, text copied
+    with a cloned `egui::Context`) so the UI never waits on the socket. Every connection logs one
+    `log.txt` line: SNI, handshake, requests, bytes in/out via `direct::log_line`. Tests: two new in `vm-tests/tests/netproxy.rs` (direct TLS
     without CONNECT reaches a local upstream; a non-allowlisted SNI is refused) and two stale
     test repairs (the capture test's missing `asset_id` argument and the test dialer's loopback
     fallback that the tunnel tests rely on). Full netproxy suite 30/30, darwin check clean. The

@@ -4685,6 +4685,13 @@ impl Creblox {
                         self.refresh_proxy_status(true);
                     }
                 }
+                Msg::Diagnostics => {
+                    self.assets.proxy_busy = false;
+                    self.assets.proxy_loaded_at = None;
+                    self.assets.proxy_result = Some(
+                        "Diagnostics copied to the clipboard (addresses redacted).".to_string(),
+                    );
+                }
                 Msg::BundleSnapshot(result) => {
                     self.assets.busy = false;
                     match result {

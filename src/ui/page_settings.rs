@@ -3554,11 +3554,18 @@ impl Creblox {
         if apply {
             self.proxy_apply();
         }
-        if copy_diagnostics {
-            let text = crate::netproxy::controller().diagnostics(method);
-            ui.ctx().copy_text(text);
-            self.assets.proxy_result =
-                Some("Diagnostics copied to the clipboard (addresses redacted).".to_string());
+        if copy_diagnostics && !self.assets.proxy_busy {
+            // The Hosts-redirect self-test makes a real TLS request through 127.0.0.1:443, so the
+            // report is built on a worker and copied there; the button shows busy until it is
+            // done instead of freezing the window for the length of a socket timeout.
+            self.assets.proxy_busy = true;
+            self.assets.proxy_result = None;
+            let ctx = ui.ctx().clone();
+            self.spawn(move || {
+                let text = crate::netproxy::controller().diagnostics(method);
+                ctx.copy_text(text);
+                Msg::Diagnostics
+            });
         }
         if let Some((action, label)) = action {
             self.proxy_action(action, label);

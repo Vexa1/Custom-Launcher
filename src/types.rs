@@ -860,6 +860,8 @@ pub enum Msg {
     ProxyStatus(Box<crate::netproxy::Status>),
     /// A proxy button finished on the worker thread. The label names what was done.
     ProxyActionDone(&'static str, Result<String, String>),
+    /// Copy diagnostics finished on a worker thread; the text is already on the clipboard.
+    Diagnostics,
     RobloxSessionUpdated(Option<u64>),
     RobloxServerUpdated(Option<crate::roblox_process::ServerInfo>),
     ServerLocationResolved(String, Option<String>),
