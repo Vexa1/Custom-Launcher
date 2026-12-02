@@ -601,8 +601,10 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
 5. **No secrets.** Cookies, tickets and tokens are never copied, logged or stored; diagnostics
    redact addresses and query strings; `log.txt` never gets an IP.
 6. **Releases.** 0.5.103 routing + certificate + watchdog + diagnostics (passthrough only);
-   0.5.104 telemetry blocking + capture list; 0.5.105 replace and strip; 0.5.106 Fleasion
-   coexistence and polish. Each release states the exact Settings location and what could not be
-   verified on a real Mac.
+   0.5.104 telemetry blocking + capture list under **Settings → Assets → Traffic and capture**
+   (below the Asset proxy card); 0.5.105 replace and strip; 0.5.106 Fleasion coexistence and
+   polish. Each release states the exact Settings location and what could not be verified on a
+   real Mac. Switches apply to a running listener through `Action::Reconfigure`, so turning
+   capture or telemetry off never restarts it.
 7. **Fleasion.** When its process is present, CREBLOX leaves Roblox's routing alone and says so
    instead of fighting over it.

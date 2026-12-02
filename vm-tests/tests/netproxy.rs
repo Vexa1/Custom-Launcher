@@ -550,6 +550,66 @@ fn telemetry_is_blocked_before_it_reaches_the_network() {
 }
 
 #[test]
+fn live_switches_apply_without_a_restart() {
+    let dir = unique_dir("live-switches");
+    let (cert, key, _ca) = upstream_leaf(&dir, "ecsv2.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"forwarded"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config::default(),
+        RuleSet::default(),
+        "ecsv2.roblox.com",
+        upstream.addr(),
+    );
+    let roots = client_roots(&dir);
+
+    // Off: the request reaches the upstream like any other tunnelled host.
+    let mut tls = connect_through_proxy(proxy.port, "ecsv2.roblox.com:443", "ecsv2.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "POST /v1/events HTTP/1.1\r\nHost: ecsv2.roblox.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    )
+    .expect("request");
+    let (status, _) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    assert_eq!(proxy.stats().blocked, 0);
+
+    // Flipping the switches on a running listener takes effect on the next request.
+    let mut config = Config::default();
+    config.telemetry_block = true;
+    config.capture_memory = true;
+    proxy.shared.set_config(config);
+
+    let mut tls = connect_through_proxy(proxy.port, "ecsv2.roblox.com:443", "ecsv2.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "POST /v1/events HTTP/1.1\r\nHost: ecsv2.roblox.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+    )
+    .expect("request");
+    let (status, body) = read_response(&mut tls);
+    assert_eq!(status, 403);
+    assert!(body.is_empty());
+    assert_eq!(proxy.stats().blocked, 1);
+    assert_eq!(upstream.asks(), 1, "only the first, unblocked request was forwarded");
+
+    // Capture turns on with the same call: the next asset response is recorded.
+    let mut config = Config::default();
+    config.capture_memory = true;
+    proxy.shared.set_config(config);
+    let mut tls = connect_through_proxy(proxy.port, "ecsv2.roblox.com:443", "ecsv2.roblox.com", &roots).expect("tls");
+    write!(
+        tls,
+        "GET /v1/asset/?id=77 HTTP/1.1\r\nHost: ecsv2.roblox.com\r\nConnection: close\r\n\r\n"
+    )
+    .expect("request");
+    let (status, _) = read_response(&mut tls);
+    assert_eq!(status, 200);
+    let entries = proxy.shared.capture.lock().map(|c| c.len()).unwrap_or(0);
+    assert_eq!(entries, 1, "the live capture switch recorded the response");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_replacement_and_a_strip_are_served_without_the_network() {
     let dir = unique_dir("rules");
     let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");

@@ -1560,6 +1560,170 @@ const SETTINGS_TABS: [(&str, Icon); 11] = [
     ("Assets", Icon::Download),
 ];
 
+/// Settings -> Assets -> Traffic and capture: telemetry blocking and the capture list at a
+/// canvas tall enough for the whole card.
+pub fn settings_assets_traffic(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 10, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.traffic",
+            "Traffic and capture",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.about",
+                    "Optional tools that use the asset proxy. Both are off by default and do nothing while the proxy itself is off.",
+                    card(),
+                );
+                ui.add_space(8.0);
+                probe.label(
+                    ui,
+                    "settings.traffic.telemetry",
+                    "Telemetry blocking",
+                    bold(13.0),
+                    text(),
+                    card(),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.traffic.telemetry.toggle",
+                    "Block Roblox telemetry",
+                    "Applies to the running listener immediately.",
+                    |ui, _probe| toggle_visual(ui, true),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.telemetry.help",
+                    "Requests to these hosts get an empty local answer instead of reaching Roblox. The count is for this session.",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.telemetry.hosts",
+                    "ecsv2.roblox.com (12)  \u{00b7}  telemetry.roblox.com (4)  \u{00b7}  metrics.roblox.com (2)  \u{00b7}  monitoring.roblox.com (0)  \u{00b7}  tracing.roblox.com (0)  \u{00b7}  events.roblox.com (0)",
+                    card(),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.telemetry.count",
+                    "18 telemetry request(s) blocked in this session.",
+                    card(),
+                );
+                ui.add_space(10.0);
+                probe.label(
+                    ui,
+                    "settings.traffic.capture",
+                    "Capture list",
+                    bold(13.0),
+                    text(),
+                    card(),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.traffic.capture.toggle",
+                    "Keep captured assets in memory",
+                    "Turning it off clears the list.",
+                    |ui, _probe| toggle_visual(ui, true),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.capture.help",
+                    "Stores the newest 300 responses so you can see what the game fetches. Only the host, the path without its query, the type, the size and a PNG preview are kept; previews share a 48 MB budget and are dropped oldest first. Turning this off clears the list.",
+                    card(),
+                );
+                setting_row(
+                    ui,
+                    probe,
+                    "settings.traffic.capture.disk",
+                    "Also cache asset files on disk (up to 256 MB)",
+                    "",
+                    |ui, _probe| toggle_visual(ui, false),
+                );
+                helper(
+                    ui,
+                    probe,
+                    "settings.traffic.capture.count",
+                    "14 entries in memory, 2.6 MB of previews.",
+                    card(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(200.0, 24.0), Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(6),
+                        card(),
+                        Stroke::new(1.0, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "Search type, host or path",
+                        font(11.5),
+                        muted(),
+                    );
+                    probe.label(
+                        ui,
+                        "settings.traffic.kind",
+                        "All types",
+                        font(12.0),
+                        text(),
+                        card(),
+                    );
+                    pill_button(ui, probe, "settings.traffic.clear", "Clear list", false);
+                    pill_button(ui, probe, "settings.traffic.clear.disk", "Clear disk cache", false);
+                });
+                ui.add_space(6.0);
+                let row_width = ui.available_width();
+                for (kind, id, host, path, size) in [
+                    ("Texture", 123456789u64, "assetdelivery.roblox.com", "/v1/asset", "482 KB"),
+                    ("Mesh", 98765432u64, "assetdelivery.roblox.com", "/v1/asset", "1.2 MB"),
+                    ("Audio", 5551234u64, "assetdelivery.roblox.com", "/v1/asset", "96 KB"),
+                ] {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_width, 46.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let (tile, _) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
+                            ui.painter().rect_filled(tile, CornerRadius::same(4), muted());
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                probe.label(
+                                    ui,
+                                    "settings.traffic.row.kind",
+                                    format!("{kind}  \u{00b7}  id {id}"),
+                                    bold(12.5),
+                                    text(),
+                                    card(),
+                                );
+                                probe.label(
+                                    ui,
+                                    "settings.traffic.row.path",
+                                    format!("{host}  \u{00b7}  {path}  \u{00b7}  {size}"),
+                                    font(11.5),
+                                    muted(),
+                                    card(),
+                                );
+                            });
+                        },
+                    );
+                    ui.add_space(4.0);
+                }
+            },
+        );
+    });
+}
+
 fn settings_shell(
     ui: &mut egui::Ui,
     probe: &mut Probe,

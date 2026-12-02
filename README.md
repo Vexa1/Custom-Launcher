@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.103
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.104
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -592,8 +592,10 @@ proxy thread and no open socket.
 | **Save and restore** | Before the first `networksetup` change the previous values for every service are written to `asset-proxy/system-proxy-restore.json`. They go back when Roblox exits, when the proxy is turned off, when CREBLOX quits, and at the next start if CREBLOX crashed. A watchdog restores them at once if the listener stops answering, or if Roblox never starts. **Repair network settings** also turns off a loopback proxy left behind by another tool when its port is closed. |
 | **Certificate** | One root certificate per machine (`CREBLOX Asset Proxy CA`) plus a leaf issued on demand for each host. The key lives at `~/Library/Application Support/CREBLOX/asset-proxy/creblox-proxy-ca.key` with mode 0600 and never leaves the Mac. Trusting it is a separate, explicit step: the card warns first, then macOS asks for an administrator password and stores the root in the System keychain, trusted for SSL only. **Remove certificate** runs on request and when the proxy is turned off; if macOS still trusts it afterwards, the card says so. |
 | **Scope** | Only Roblox asset and telemetry hosts are decrypted. Every other `CONNECT` is a blind tunnel. For a Roblox host the upstream TLS handshake is completed before anything is decrypted; if it fails (a pinned certificate, a corporate proxy, an unexpected protocol) the connection is tunnelled once, with no retry and no downgrade. |
+| **Telemetry blocking** | **Settings → Assets → Traffic and capture** (below the Asset proxy card) has its own switch, off by default. Requests to `ecsv2`, `telemetry`, `metrics`, `monitoring`, `tracing` and `events.roblox.com` are answered locally with an empty 403 so they never leave the Mac; the card lists every host with its hit count for the session. Asset downloads and game traffic are unaffected. The switch applies to the running listener immediately. |
+| **Capture list** | The same card can keep the newest 300 responses in RAM: type, asset id, host, path without its query, size and, for PNGs up to 4 MB and 8 megapixels, a decoded thumbnail. Thumbnails share a 48 MB budget and are dropped oldest first; turning capture off clears the list. The list is searchable by type, host or path, filterable by asset type, and **Clear list** empties it. The optional disk cache writes captured asset files to `asset-proxy/cache/`, capped at 256 MB with **Clear disk cache**. Cookies, tickets, tokens and request headers are never captured. |
 | **Diagnostics** | The card shows the listener, routing method, system-proxy state, certificate state, requests seen (intercepted vs tunnelled vs blocked), the last error and a note. **Test connection** asks the listener for a Roblox asset host; **Copy diagnostics** copies a redacted report (no addresses, no query strings, no tokens) and says "no Roblox traffic seen yet" until a launch reaches it. |
-| **Not in this release** | No telemetry blocking, no capture list and no replace/strip rules yet; those are the next releases. 0.5.103 does not modify `Roblox.app` at all. |
+| **Not in this release** | Replace and strip rules land in 0.5.105. Neither 0.5.103 nor 0.5.104 modifies `Roblox.app` at all. |
 
 `open --env` is the launch path; if a particular macOS build refuses that flag, the player
 binary is started directly so it still inherits the variables. If Roblox ignores the variables

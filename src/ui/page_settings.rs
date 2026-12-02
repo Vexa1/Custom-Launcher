@@ -2195,6 +2195,250 @@ impl Creblox {
     /// The master switch, the routing method, the certificate lifecycle and the diagnostics
     /// card all live here. Every button hands its work to a worker thread; this function only
     /// draws the last snapshot and sends one message.
+
+    /// Telemetry blocking and the capture list. Lives in Settings -> Assets, directly under the
+    /// Asset proxy card; every switch applies to a running listener without a restart.
+    fn settings_asset_traffic_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut save = false;
+        let mut apply = false;
+        let mut action: Option<(crate::netproxy::Action, &'static str)> = None;
+        let status = self.assets.proxy.clone();
+
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Traffic and capture").size(17.0).strong());
+            small_text(
+                ui,
+                "Optional tools that use the asset proxy. Both are off by default and do \
+                 nothing while the proxy itself is off."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+        ui.add_space(10.0);
+        ui.label(RichText::new("Telemetry blocking").size(13.0).strong());
+        if ui
+            .checkbox(
+                &mut self.settings.proxy_telemetry_block,
+                "Block Roblox telemetry",
+            )
+            .on_hover_text(
+                "Answers telemetry requests locally so they never leave the Mac. \
+                 Game traffic and asset downloads are not affected.",
+            )
+            .changed()
+        {
+            save = true;
+            apply = true;
+        }
+        small_text(
+            ui,
+            "Requests to these hosts get an empty local answer instead of reaching \
+             Roblox. The count is for this session.",
+        );
+        let hits = status
+            .as_ref()
+            .map(|s| s.telemetry.clone())
+            .unwrap_or_default();
+        let host_line = crate::netproxy::rules::TELEMETRY_HOSTS
+            .iter()
+            .map(|host| {
+                let count = hits
+                    .iter()
+                    .find(|hit| hit.host == *host)
+                    .map(|hit| hit.count)
+                    .unwrap_or(0);
+                format!("{host} ({count})")
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        small_text(ui, host_line);
+        if let Some(status) = status.as_ref() {
+            small_text(
+                ui,
+                format!(
+                    "{} telemetry request(s) blocked in this session.",
+                    status.stats.telemetry_hits
+                ),
+            );
+        }
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("Capture list").size(13.0).strong());
+        if ui
+            .checkbox(
+                &mut self.settings.proxy_capture,
+                "Keep captured assets in memory",
+            )
+            .changed()
+        {
+            save = true;
+            apply = true;
+            self.assets.clear_previews();
+        }
+        small_text(
+            ui,
+            "Stores the newest 300 responses so you can see what the game fetches. \
+             Only the host, the path without its query, the type, the size and a PNG \
+             preview are kept; previews share a 48 MB budget and are dropped oldest \
+             first. Turning this off clears the list.",
+        );
+        if self.settings.proxy_capture {
+            if ui
+                .checkbox(
+                    &mut self.settings.proxy_capture_disk,
+                    "Also cache asset files on disk (up to 256 MB)",
+                )
+                .changed()
+            {
+                save = true;
+                apply = true;
+            }
+            if let Some(status) = status.as_ref() {
+                small_text(
+                    ui,
+                    format!(
+                        "{} entr{} in memory, {:.1} MB of previews.",
+                        status.capture_entries,
+                        if status.capture_entries == 1 { "y" } else { "ies" },
+                        status.capture_preview_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.assets.capture_query)
+                        .hint_text("Search type, host or path")
+                        .desired_width(200.0),
+                );
+                let mut kind = self.assets.capture_kind;
+                egui::ComboBox::from_id_salt("proxy_capture_kind")
+                    .selected_text(kind.map(|k| k.label()).unwrap_or("All types"))
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut kind, None, "All types");
+                        for option in [
+                            crate::netproxy::rules::AssetKind::Texture,
+                            crate::netproxy::rules::AssetKind::Decal,
+                            crate::netproxy::rules::AssetKind::Mesh,
+                            crate::netproxy::rules::AssetKind::Animation,
+                            crate::netproxy::rules::AssetKind::Audio,
+                            crate::netproxy::rules::AssetKind::Other,
+                        ] {
+                            ui.selectable_value(&mut kind, Some(option), option.label());
+                        }
+                    });
+                self.assets.capture_kind = kind;
+                if ui
+                    .add_enabled(
+                        !self.assets.proxy_busy,
+                        egui::Button::new("Clear list"),
+                    )
+                    .clicked()
+                {
+                    self.assets.clear_previews();
+                    action = Some((crate::netproxy::Action::ClearCapture, "clear list"));
+                }
+                if ui
+                    .add_enabled(
+                        !self.assets.proxy_busy,
+                        egui::Button::new("Clear disk cache"),
+                    )
+                    .clicked()
+                {
+                    action = Some((
+                        crate::netproxy::Action::ClearDiskCache,
+                        "clear disk cache",
+                    ));
+                }
+            });
+            let rows = crate::netproxy::controller().capture_page(
+                &self.assets.capture_query,
+                self.assets.capture_kind,
+            );
+            if rows.is_empty() {
+                small_text(
+                    ui,
+                    if self.assets.capture_query.trim().is_empty() {
+                        "No asset has been captured yet. Launch a game with the proxy on."
+                    } else {
+                        "Nothing matches that search."
+                    }
+                    .to_string(),
+                );
+            } else {
+                let size = |bytes: u64| {
+                    if bytes >= 1024 * 1024 {
+                        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                    } else {
+                        format!("{:.0} KB", bytes as f64 / 1024.0)
+                    }
+                };
+                for row in rows.iter().take(20) {
+                    ui.horizontal(|ui| {
+                        match self.assets.preview_texture(ui.ctx(), row) {
+                            Some(texture) => {
+                                ui.add(
+                                    egui::Image::new(&texture)
+                                        .fit_to_exact_size(egui::vec2(34.0, 34.0)),
+                                );
+                            }
+                            None => {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(34.0, 34.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    p.surface_bg,
+                                );
+                            }
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  id {}",
+                                    row.kind.label(),
+                                    row.id
+                                ))
+                                .size(12.5)
+                                .strong(),
+                            );
+                            small_text(
+                                ui,
+                                format!(
+                                    "{}  ·  {}  ·  {}",
+                                    row.host,
+                                    row.path,
+                                    size(row.bytes)
+                                ),
+                            );
+                        });
+                    });
+                }
+                if rows.len() > 20 {
+                    small_text(
+                        ui,
+                        format!("...and {} more. Narrow the search to see them.", rows.len() - 20),
+                    );
+                }
+            }
+        }
+
+        });
+
+        if save {
+            save_settings(&self.settings);
+        }
+        if apply {
+            self.proxy_apply();
+        }
+        if let Some((action, label)) = action {
+            self.proxy_action(action, label);
+        }
+    }
+
     fn settings_asset_proxy_card(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let mut save = false;
@@ -2524,6 +2768,8 @@ impl Creblox {
 
     fn settings_assets_card(&mut self, ui: &mut egui::Ui) {
         self.settings_asset_proxy_card(ui);
+        ui.add_space(12.0);
+        self.settings_asset_traffic_card(ui);
         ui.add_space(12.0);
         let p = pal(ui);
         let mut refresh = false;

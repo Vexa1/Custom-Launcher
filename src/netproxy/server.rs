@@ -395,7 +395,6 @@ fn serve(
     shared: &Arc<Shared>,
 ) -> io::Result<()> {
     let mut client = BufReader::new(client);
-    let config = shared.config();
     let mut rules_snapshot = shared.rules.lock().map(|r| r.clone()).unwrap_or_default();
 
     loop {
@@ -425,7 +424,7 @@ fn serve(
             continue;
         }
 
-        if rules::is_telemetry_host(host) && config.telemetry_block {
+        if rules::is_telemetry_host(host) && shared.config().telemetry_block {
             shared.note_telemetry(host);
             if let Ok(mut stats) = shared.stats.lock() {
                 stats.blocked = stats.blocked.saturating_add(1);

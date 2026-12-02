@@ -114,6 +114,38 @@ fn discord_settings_preview_renders_at_named_artifact() {
     );
 }
 
+/// Settings -> Assets -> Traffic and capture at a canvas tall enough for the whole card.
+#[test]
+fn asset_traffic_card_renders_at_named_artifact() {
+    let dir = shots::artifact_dir();
+    let mut harness = shots::Harness::new();
+    screens::set_light(false);
+    let (shot, probe) = harness.render(
+        "settings_assets_traffic",
+        egui::vec2(1280.0, 1000.0),
+        1.5,
+        creblox_vm_tests::gallery::settings_assets_traffic,
+    );
+    let path = shot.save(&dir);
+    println!("asset traffic settings: {}", path.display());
+    assert_eq!((shot.width, shot.height), (1920, 1500));
+    assert!(
+        shot.distinct_colors() >= 60,
+        "only {} distinct colours - the card looks blank",
+        shot.distinct_colors()
+    );
+    let problems = probe.problems(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 1000.0),
+    ));
+    assert!(
+        problems.is_empty(),
+        "{} asset traffic problem(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
 /// The party strip: one member in this exact server (green), one still loading (grey) and one
 /// whose connection dropped (red), rendered from the same panels JSON the launcher writes.
 #[test]

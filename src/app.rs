@@ -5829,7 +5829,14 @@ impl Creblox {
     pub fn proxy_apply(&mut self) {
         let (config, _) = crate::netproxy::config_from(&self.settings);
         if self.settings.proxy_enabled {
-            self.proxy_action(crate::netproxy::Action::Enable(config), "proxy on");
+            if self.assets.proxy.as_ref().is_some_and(|status| status.running) {
+                self.proxy_action(
+                    crate::netproxy::Action::Reconfigure(config),
+                    "proxy settings",
+                );
+            } else {
+                self.proxy_action(crate::netproxy::Action::Enable(config), "proxy on");
+            }
         } else {
             self.proxy_action(crate::netproxy::Action::Disable, "proxy off");
         }

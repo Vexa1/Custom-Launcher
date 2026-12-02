@@ -3,6 +3,10 @@
 //! The bundle safety service itself lives in `roblox_bundle`; this is only what the card has to
 //! remember between frames. The content browser in the next release adds its own fields here.
 
+use std::collections::HashMap;
+
+use crate::netproxy::capture::EntryView;
+use crate::netproxy::rules::AssetKind;
 use crate::netproxy::Status;
 use crate::roblox_bundle::BundleSnapshot;
 
@@ -25,6 +29,47 @@ pub struct AssetsState {
     pub proxy_loaded_at: Option<std::time::Instant>,
     /// A test, repair or certificate result, shown under the buttons.
     pub proxy_result: Option<String>,
+
+    // ---- Capture list -----------------------------------------------------------------
+    pub capture_query: String,
+    pub capture_kind: Option<AssetKind>,
+    /// Uploaded thumbnails, keyed by asset id and preview size. Bounded; cleared on Clear.
+    proxy_previews: HashMap<(u64, usize), eframe::egui::TextureHandle>,
+}
+
+impl AssetsState {
+    /// Uploads a decoded preview once and keeps the texture while the list shows it.
+    pub fn preview_texture(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        row: &EntryView,
+    ) -> Option<eframe::egui::TextureHandle> {
+        let preview = row.preview.as_ref()?;
+        let key = (row.id, preview.bytes());
+        if let Some(texture) = self.proxy_previews.get(&key) {
+            return Some(texture.clone());
+        }
+        // A long session keeps replacing ids; drop the old set instead of growing the GPU
+        // memory without a bound.
+        if self.proxy_previews.len() >= 64 {
+            self.proxy_previews.clear();
+        }
+        let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+            [preview.width as usize, preview.height as usize],
+            &preview.rgba,
+        );
+        let texture = ctx.load_texture(
+            format!("proxy-preview-{}", row.id),
+            image,
+            eframe::egui::TextureOptions::LINEAR,
+        );
+        self.proxy_previews.insert(key, texture.clone());
+        Some(texture)
+    }
+
+    pub fn clear_previews(&mut self) {
+        self.proxy_previews.clear();
+    }
 }
 
 impl Default for AssetsState {
@@ -42,6 +87,9 @@ impl Default for AssetsState {
             proxy_loaded: false,
             proxy_loaded_at: None,
             proxy_result: None,
+            capture_query: String::new(),
+            capture_kind: None,
+            proxy_previews: HashMap::new(),
         }
     }
 }

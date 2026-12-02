@@ -94,6 +94,8 @@ pub struct LaunchRouting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Enable(server::Config),
+    /// Applies switches to a listener that is already running, without dropping connections.
+    Reconfigure(server::Config),
     Disable,
     TrustCertificate,
     RemoveCertificate,
@@ -439,6 +441,10 @@ impl Controller {
                 self.refresh_checks();
                 Ok(format!("The proxy is listening on 127.0.0.1:{port}."))
             }
+            Action::Reconfigure(config) => {
+                self.reconfigure(config);
+                Ok("The proxy settings were applied.".to_string())
+            }
             Action::Disable => {
                 self.stop(true)?;
                 Ok("The proxy is off. Its certificate was removed from the keychain.".to_string())
@@ -461,6 +467,19 @@ impl Controller {
                 let removed = self.disk_cache().clear();
                 Ok(format!("Deleted {removed} cached file(s)."))
             }
+        }
+    }
+
+    /// Applies a new switch state to the running listener. The rule list and the host scope stay
+    /// as they are, so no connection is dropped and no certificate is touched.
+    pub fn reconfigure(&self, config: server::Config) {
+        let shared = self
+            .run
+            .lock()
+            .ok()
+            .and_then(|run| run.as_ref().map(|run| std::sync::Arc::clone(&run.shared)));
+        if let Some(shared) = shared {
+            shared.set_config(config);
         }
     }
 
