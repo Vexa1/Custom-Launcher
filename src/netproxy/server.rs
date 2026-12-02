@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 
+use crate::netproxy::upstream::Upstreams;
 use crate::netproxy::{ca, capture, http, rules};
 
 /// Concurrent client connections. A 2012 MacBook Pro with 8 GB does not need more; extra
@@ -88,6 +89,9 @@ pub struct Config {
     /// rejected by the client, so the listener tunnels everything instead of breaking startup.
     /// The loopback tests set this explicitly; the app computes it from the bundle status.
     pub intercept_ready: bool,
+    /// Real addresses for the hosts a hosts-file redirect points at this Mac, captured before
+    /// the block was planted so the proxy's own connections cannot loop back to itself.
+    pub upstream: Upstreams,
 }
 
 impl Default for Config {
@@ -99,6 +103,7 @@ impl Default for Config {
             capture_disk: false,
             max_tls: MaxTls::default(),
             intercept_ready: true,
+            upstream: Upstreams::default(),
         }
     }
 }
@@ -244,12 +249,37 @@ pub trait Dialer: Send + Sync {
     fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream>;
 }
 
-/// The real network: resolve and connect.
-pub struct SystemDialer;
+/// The real network: resolve and connect, or use the address captured before a redirect.
+pub struct SystemDialer {
+    upstream: Upstreams,
+}
+
+impl SystemDialer {
+    pub fn new() -> Self {
+        Self {
+            upstream: Upstreams::default(),
+        }
+    }
+
+    pub fn with_upstream(upstream: Upstreams) -> Self {
+        Self { upstream }
+    }
+}
+
+impl Default for SystemDialer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Dialer for SystemDialer {
     fn dial(&self, host: &str, port: u16) -> io::Result<TcpStream> {
-        dial(host, port)
+        // The captured address wins: after a hosts redirect, resolving this name again returns
+        // 127.0.0.1 and would dial ourselves.
+        match self.upstream.get(host, port) {
+            Some(addr) => connect_addrs(std::iter::once(addr)),
+            None => dial(host, port),
+        }
     }
 }
 
@@ -285,13 +315,15 @@ impl Shared {
         config: Config,
         rules: rules::RuleSet,
     ) -> Self {
+        // Read before `config` moves into the listener: this is the redirect's next hop.
+        let dialer = Arc::new(SystemDialer::with_upstream(config.upstream.clone()));
         Self::with_network(
             ca,
             data_dir,
             config,
             rules,
             Arc::new(root_store()),
-            Arc::new(SystemDialer),
+            dialer,
         )
     }
 
@@ -847,7 +879,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
 /// A blind tunnel: dial the real host, answer `200`, and copy bytes both ways untouched.
 /// This is the normal path while interception is off and for every startup host.
 fn pass_through(mut stream: TcpStream, host: &str, port: u16, shared: &Arc<Shared>) {
-    let upstream = match dial(host, port) {
+    let upstream = match shared.dialer.dial(host, port) {
         Ok(upstream) => upstream,
         Err(error) => {
             shared.error(format!("could not reach {host}: {error}"));
@@ -1288,6 +1320,10 @@ fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
             "the host did not resolve",
         ));
     }
+    connect_addrs(addrs.into_iter())
+}
+
+fn connect_addrs(addrs: impl Iterator<Item = SocketAddr>) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {

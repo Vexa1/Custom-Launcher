@@ -20,6 +20,7 @@ pub mod http;
 pub mod route;
 pub mod rules;
 pub mod server;
+pub mod upstream;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use rules::DEFAULT_PORT;
+pub use upstream::Upstreams;
 
 /// How Roblox is pointed at the listener.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1658,6 +1660,7 @@ pub fn config_from(settings: &crate::settings::Settings) -> (server::Config, Rou
             capture_disk: settings.proxy_capture_disk,
             max_tls: server::MaxTls::from_key(&settings.proxy_tls_max),
             intercept_ready: true,
+            upstream: Upstreams::default(),
         },
         RoutingMethod::from_key(&settings.proxy_method),
     )
