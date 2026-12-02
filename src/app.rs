@@ -4626,6 +4626,12 @@ impl Creblox {
                         );
                     }
                 },
+                Msg::ProxyPickedFile(path) => {
+                    if let Some(path) = path {
+                        self.assets.rule_path = path;
+                        self.assets.rule_error = None;
+                    }
+                }
                 Msg::StrapPicked(path) => match path {
                     Some(path) => {
                         self.extras.strap_busy = true;

@@ -114,6 +114,38 @@ fn discord_settings_preview_renders_at_named_artifact() {
     );
 }
 
+/// Settings -> Assets -> Replacements and strips at a canvas tall enough for the whole card.
+#[test]
+fn asset_rules_card_renders_at_named_artifact() {
+    let dir = shots::artifact_dir();
+    let mut harness = shots::Harness::new();
+    screens::set_light(false);
+    let (shot, probe) = harness.render(
+        "settings_assets_rules",
+        egui::vec2(1280.0, 900.0),
+        1.5,
+        creblox_vm_tests::gallery::settings_assets_rules,
+    );
+    let path = shot.save(&dir);
+    println!("asset rules settings: {}", path.display());
+    assert_eq!((shot.width, shot.height), (1920, 1350));
+    assert!(
+        shot.distinct_colors() >= 60,
+        "only {} distinct colours - the card looks blank",
+        shot.distinct_colors()
+    );
+    let problems = probe.problems(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 900.0),
+    ));
+    assert!(
+        problems.is_empty(),
+        "{} asset rules problem(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
 /// Settings -> Assets -> Traffic and capture at a canvas tall enough for the whole card.
 #[test]
 fn asset_traffic_card_renders_at_named_artifact() {

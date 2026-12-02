@@ -103,6 +103,10 @@ pub enum Action {
     RepairNetwork,
     ClearCapture,
     ClearDiskCache,
+    AddRule { asset_id: u64, action: rules::Action },
+    RemoveRule(u64),
+    SetRuleEnabled(u64, bool),
+    DisableAllRules,
 }
 
 /// Everything the Settings card draws, copied out of the locks once.
@@ -118,6 +122,7 @@ pub struct Status {
     pub capture_preview_bytes: usize,
     pub rules: usize,
     pub rules_enabled: usize,
+    pub rules_list: Vec<rules::Rule>,
     pub telemetry: Vec<server::TelemetryHit>,
     pub fleasion: bool,
     pub notice: Option<String>,
@@ -467,6 +472,58 @@ impl Controller {
                 let removed = self.disk_cache().clear();
                 Ok(format!("Deleted {removed} cached file(s)."))
             }
+            Action::AddRule { asset_id, action } => {
+                if asset_id == 0 {
+                    return Err("the asset id has to be a positive number".to_string());
+                }
+                if let rules::Action::Replace { path } = &action {
+                    rules::check_replacement(path)?;
+                }
+                self.change_rules(|set| {
+                    set.upsert(rules::Rule {
+                        asset_id,
+                        action: action.clone(),
+                        enabled: true,
+                        note: String::new(),
+                    })
+                })?;
+                self.refresh_checks();
+                Ok(format!("Rule added for asset {asset_id}."))
+            }
+            Action::RemoveRule(asset_id) => {
+                self.change_rules(|set| {
+                    if set.remove(asset_id) {
+                        Ok(())
+                    } else {
+                        Err(format!("there is no rule for asset {asset_id}"))
+                    }
+                })?;
+                self.refresh_checks();
+                Ok(format!("Rule for asset {asset_id} reverted."))
+            }
+            Action::SetRuleEnabled(asset_id, enabled) => {
+                self.change_rules(|set| {
+                    if set.set_enabled(asset_id, enabled) {
+                        Ok(())
+                    } else {
+                        Err(format!("there is no rule for asset {asset_id}"))
+                    }
+                })?;
+                self.refresh_checks();
+                Ok(if enabled {
+                    "The rule is on.".to_string()
+                } else {
+                    "The rule is off.".to_string()
+                })
+            }
+            Action::DisableAllRules => {
+                self.change_rules(|set| {
+                    set.set_all_enabled(false);
+                    Ok(())
+                })?;
+                self.refresh_checks();
+                Ok("Every rule is off.".to_string())
+            }
         }
     }
 
@@ -564,8 +621,15 @@ impl Controller {
             if let Ok(rules) = shared.rules.lock() {
                 status.rules = rules.rules.len();
                 status.rules_enabled = rules.enabled_count();
+                status.rules_list = rules.rules.clone();
             }
             status.telemetry = shared.telemetry_hits();
+        } else {
+            // Rules are editable while the listener is off; they take effect on the next start.
+            let set = self.rules();
+            status.rules = set.rules.len();
+            status.rules_enabled = set.enabled_count();
+            status.rules_list = set.rules;
         }
         status
     }
@@ -869,6 +933,30 @@ pub fn startup_recovery() {
 }
 
 /// Called by the process watcher when Roblox starts or exits.
+/// The native picker for a replacement image. Validation happens when the rule is added.
+#[cfg(target_os = "macos")]
+pub fn pick_replacement_file() -> Option<String> {
+    let script = "POSIX path of (choose file with prompt \"Choose the image that replaces this asset\" of type {\"public.image\"})";
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pick_replacement_file() -> Option<String> {
+    None
+}
+
 pub fn roblox_running(running: bool) {
     if running {
         controller().roblox_started();

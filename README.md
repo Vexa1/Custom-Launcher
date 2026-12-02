@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.104
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.105
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -594,8 +594,11 @@ proxy thread and no open socket.
 | **Scope** | Only Roblox asset and telemetry hosts are decrypted. Every other `CONNECT` is a blind tunnel. For a Roblox host the upstream TLS handshake is completed before anything is decrypted; if it fails (a pinned certificate, a corporate proxy, an unexpected protocol) the connection is tunnelled once, with no retry and no downgrade. |
 | **Telemetry blocking** | **Settings → Assets → Traffic and capture** (below the Asset proxy card) has its own switch, off by default. Requests to `ecsv2`, `telemetry`, `metrics`, `monitoring`, `tracing` and `events.roblox.com` are answered locally with an empty 403 so they never leave the Mac; the card lists every host with its hit count for the session. Asset downloads and game traffic are unaffected. The switch applies to the running listener immediately. |
 | **Capture list** | The same card can keep the newest 300 responses in RAM: type, asset id, host, path without its query, size and, for PNGs up to 4 MB and 8 megapixels, a decoded thumbnail. Thumbnails share a 48 MB budget and are dropped oldest first; turning capture off clears the list. The list is searchable by type, host or path, filterable by asset type, and **Clear list** empties it. The optional disk cache writes captured asset files to `asset-proxy/cache/`, capped at 256 MB with **Clear disk cache**. Cookies, tickets, tokens and request headers are never captured. |
+| **Replace** | **Settings → Assets → Replacements and strips** maps an asset id to a PNG, JPEG or WebP file. The file is validated before the rule is saved — format from its header, at most 8 MB and 4096 px on a side — and served from disk with the right content type, so the game never contacts Roblox for that id. **Choose image...** opens the native picker; a path can also be typed. |
+| **Strip** | The same card can strip one asset id by category: textures and decals are answered with a valid 1×1 transparent PNG, while meshes, animations, audio and other types get `204 No Content` (there is no valid empty form for those). The card says so, because some games will not render a stripped mesh. |
+| **Rule list** | Every rule shows its asset id, what it does, a switch and **Revert**; **Disable all** turns the whole list off without deleting it. Rules persist in `asset-proxy/asset-rules.json`, are capped at 200, and apply to the running listener as soon as they are saved. |
 | **Diagnostics** | The card shows the listener, routing method, system-proxy state, certificate state, requests seen (intercepted vs tunnelled vs blocked), the last error and a note. **Test connection** asks the listener for a Roblox asset host; **Copy diagnostics** copies a redacted report (no addresses, no query strings, no tokens) and says "no Roblox traffic seen yet" until a launch reaches it. |
-| **Not in this release** | Replace and strip rules land in 0.5.105. Neither 0.5.103 nor 0.5.104 modifies `Roblox.app` at all. |
+| **Not in this release** | Fleasion coexistence and the last polish pass land in 0.5.106. No release in this series modifies `Roblox.app` at all. |
 
 `open --env` is the launch path; if a particular macOS build refuses that flag, the player
 binary is started directly so it still inherits the variables. If Roblox ignores the variables

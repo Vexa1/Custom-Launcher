@@ -1560,6 +1560,128 @@ const SETTINGS_TABS: [(&str, Icon); 11] = [
     ("Assets", Icon::Download),
 ];
 
+/// Settings -> Assets -> Replacements and strips: the add form, rule list and revert controls.
+pub fn settings_assets_rules(ui: &mut egui::Ui, probe: &mut Probe) {
+    settings_shell(ui, probe, 10, |ui, probe| {
+        settings_card(
+            ui,
+            probe,
+            "settings.rules",
+            "Replacements and strips",
+            |ui, probe| {
+                helper(
+                    ui,
+                    probe,
+                    "settings.rules.about",
+                    "Rules answer an asset id from this Mac instead of Roblox. A replacement file must be PNG, JPEG or WebP, at most 8 MB and 4096 px on a side, and is checked before the rule is saved. A strip serves a transparent pixel for a texture or decal, and an empty 204 for a mesh, animation, audio or other asset, which some games will not render.",
+                    card(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    probe.label(
+                        ui,
+                        "settings.rules.id.label",
+                        "Asset id",
+                        font(12.5),
+                        text(),
+                        card(),
+                    );
+                    let (id_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(120.0, 24.0), Sense::hover());
+                    ui.painter().rect(
+                        id_rect,
+                        CornerRadius::same(6),
+                        card(),
+                        Stroke::new(1.0, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        id_rect.left_center() + egui::vec2(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "123456789",
+                        font(11.5),
+                        muted(),
+                    );
+                    probe.label(
+                        ui,
+                        "settings.rules.kind",
+                        "Replace",
+                        font(12.0),
+                        text(),
+                        card(),
+                    );
+                    pill_button(ui, probe, "settings.rules.choose", "Choose image...", false);
+                    pill_button(ui, probe, "settings.rules.add", "Add rule", true);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    probe.label(
+                        ui,
+                        "settings.rules.file.label",
+                        "File",
+                        font(12.5),
+                        text(),
+                        card(),
+                    );
+                    let (path_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(320.0, 24.0), Sense::hover());
+                    ui.painter().rect(
+                        path_rect,
+                        CornerRadius::same(6),
+                        card(),
+                        Stroke::new(1.0, border()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        path_rect.left_center() + egui::vec2(8.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "/Users/you/Pictures/texture.png",
+                        font(11.5),
+                        muted(),
+                    );
+                });
+                ui.add_space(8.0);
+                helper(ui, probe, "settings.rules.count", "2 rule(s), 2 on. Rules apply while the proxy is on.", card());
+                for (id, summary, on) in [
+                    (123456789u64, "Replace with texture.png", true),
+                    (987654321u64, "Strip as Mesh", true),
+                    (555000111u64, "Strip as Audio", false),
+                ] {
+                    let (width, _) = (ui.available_width(), ());
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            toggle_visual(ui, on);
+                            ui.add_space(12.0);
+                            probe.label(
+                                ui,
+                                "settings.rules.row.id",
+                                id.to_string(),
+                                bold(12.5),
+                                text(),
+                                card(),
+                            );
+                            ui.add_space(12.0);
+                            probe.label(
+                                ui,
+                                "settings.rules.row.summary",
+                                summary,
+                                font(12.0),
+                                muted(),
+                                card(),
+                            );
+                            ui.add_space(12.0);
+                            pill_button(ui, probe, "settings.rules.revert", "Revert", false);
+                        },
+                    );
+                }
+                ui.add_space(4.0);
+                pill_button(ui, probe, "settings.rules.disable", "Disable all", false);
+            },
+        );
+    });
+}
+
 /// Settings -> Assets -> Traffic and capture: telemetry blocking and the capture list at a
 /// canvas tall enough for the whole card.
 pub fn settings_assets_traffic(ui: &mut egui::Ui, probe: &mut Probe) {

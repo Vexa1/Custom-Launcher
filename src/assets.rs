@@ -35,6 +35,13 @@ pub struct AssetsState {
     pub capture_kind: Option<AssetKind>,
     /// Uploaded thumbnails, keyed by asset id and preview size. Bounded; cleared on Clear.
     proxy_previews: HashMap<(u64, usize), eframe::egui::TextureHandle>,
+
+    // ---- Replace / strip rules ---------------------------------------------------------
+    pub rule_input_id: String,
+    pub rule_replace: bool,
+    pub rule_category: AssetKind,
+    pub rule_path: String,
+    pub rule_error: Option<String>,
 }
 
 impl AssetsState {
@@ -90,6 +97,11 @@ impl Default for AssetsState {
             capture_query: String::new(),
             capture_kind: None,
             proxy_previews: HashMap::new(),
+            rule_input_id: String::new(),
+            rule_replace: true,
+            rule_category: AssetKind::Texture,
+            rule_path: String::new(),
+            rule_error: None,
         }
     }
 }

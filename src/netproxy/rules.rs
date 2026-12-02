@@ -372,6 +372,18 @@ impl RuleSet {
         }
     }
 
+    /// Turns one rule on or off. Returns whether the id was in the list.
+    pub fn set_enabled(&mut self, asset_id: u64, enabled: bool) -> bool {
+        let mut found = false;
+        for rule in &mut self.rules {
+            if rule.asset_id == asset_id {
+                rule.enabled = enabled;
+                found = true;
+            }
+        }
+        found
+    }
+
     pub fn enabled_count(&self) -> usize {
         self.rules.iter().filter(|r| r.enabled).count()
     }

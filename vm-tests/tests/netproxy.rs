@@ -775,6 +775,9 @@ fn rules_round_trip_and_a_bad_replacement_is_refused() {
     let mut loaded = loaded;
     loaded.set_all_enabled(false);
     assert!(loaded.rule_for(7).is_none());
+    assert!(loaded.set_enabled(7, true));
+    assert!(loaded.rule_for(7).is_some());
+    assert!(!loaded.set_enabled(999, true));
     assert!(loaded.remove(8));
     assert_eq!(loaded.rules.len(), 1);
 }

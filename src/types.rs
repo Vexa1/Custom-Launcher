@@ -842,6 +842,8 @@ pub enum Msg {
     ShortcutCreated(Result<std::path::PathBuf, String>),
     /// A Bloxstrap/Fishstrap folder or JSON file was picked in the native dialog.
     StrapPicked(Option<String>),
+    /// A replacement image was picked in the native dialog.
+    ProxyPickedFile(Option<String>),
     /// The picked Bloxstrap/Fishstrap source was read and mapped, or why it was not.
     StrapScanned(Result<crate::strap_import::StrapPlan, String>),
     /// The Roblox bundle safety service was read: location, backups, signature and integrity.

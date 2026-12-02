@@ -15,7 +15,7 @@ use crate::theme::{
     effective_dark_mode, is_dark_color, pal,
 };
 use crate::tray::set_startup;
-use crate::types::{Action, BgMode, Settings, TextColorMode};
+use crate::types::{Action, BgMode, Msg, Settings, TextColorMode};
 use crate::ui::icons::{Icon, paint as paint_icon};
 use crate::ui::page_login::draw_login_marquee;
 use crate::ui::update_card;
@@ -2439,6 +2439,185 @@ impl Creblox {
         }
     }
 
+
+    /// Replacements and strips: the per-asset rule list, its add form and its revert action.
+    fn settings_asset_rules_card(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut action: Option<(crate::netproxy::Action, &'static str)> = None;
+        let mut pick = false;
+        let status = self.assets.proxy.clone();
+
+        card_frame(ui, 18).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Replacements and strips").size(17.0).strong());
+            small_text(
+                ui,
+                "Rules answer an asset id from this Mac instead of Roblox. A replacement \
+                 file must be PNG, JPEG or WebP, at most 8 MB and 4096 px on a side, and is \
+                 checked before the rule is saved. A strip serves a transparent pixel for a \
+                 texture or decal, and an empty 204 for a mesh, animation, audio or other \
+                 asset, which some games will not render."
+                    .to_string(),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Asset id").size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.assets.rule_input_id)
+                        .hint_text("e.g. 123456789")
+                        .desired_width(120.0),
+                );
+                egui::ComboBox::from_id_salt("proxy_rule_kind")
+                    .selected_text(if self.assets.rule_replace {
+                        "Replace"
+                    } else {
+                        "Strip"
+                    })
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.assets.rule_replace, true, "Replace");
+                        ui.selectable_value(&mut self.assets.rule_replace, false, "Strip");
+                    });
+                if self.assets.rule_replace {
+                    if ui.button("Choose image...").clicked() {
+                        pick = true;
+                    }
+                } else {
+                    egui::ComboBox::from_id_salt("proxy_rule_category")
+                        .selected_text(self.assets.rule_category.label())
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for option in [
+                                crate::netproxy::rules::AssetKind::Texture,
+                                crate::netproxy::rules::AssetKind::Decal,
+                                crate::netproxy::rules::AssetKind::Mesh,
+                                crate::netproxy::rules::AssetKind::Animation,
+                                crate::netproxy::rules::AssetKind::Audio,
+                                crate::netproxy::rules::AssetKind::Other,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.assets.rule_category,
+                                    option,
+                                    option.label(),
+                                );
+                            }
+                        });
+                }
+                let can_add = !self.assets.rule_input_id.trim().is_empty();
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add rule"))
+                    .clicked()
+                {
+                    match self.assets.rule_input_id.trim().parse::<u64>() {
+                        Ok(asset_id) if asset_id > 0 => {
+                            let rule_action = if self.assets.rule_replace {
+                                let path = self.assets.rule_path.trim();
+                                if path.is_empty() {
+                                    self.assets.rule_error =
+                                        Some("Choose a replacement image first.".to_string());
+                                    None
+                                } else {
+                                    Some(crate::netproxy::rules::Action::Replace {
+                                        path: std::path::PathBuf::from(path),
+                                    })
+                                }
+                            } else {
+                                Some(crate::netproxy::rules::Action::Strip {
+                                    category: self.assets.rule_category,
+                                })
+                            };
+                            if let Some(rule_action) = rule_action {
+                                self.assets.rule_error = None;
+                                action = Some((
+                                    crate::netproxy::Action::AddRule {
+                                        asset_id,
+                                        action: rule_action,
+                                    },
+                                    "add rule",
+                                ));
+                            }
+                        }
+                        _ => {
+                            self.assets.rule_error =
+                                Some("Enter the asset id as a positive number.".to_string());
+                        }
+                    }
+                }
+            });
+            if self.assets.rule_replace {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("File").size(12.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.assets.rule_path)
+                            .hint_text("/Users/you/Pictures/texture.png")
+                            .desired_width(320.0),
+                    );
+                });
+            }
+            if let Some(error) = self.assets.rule_error.as_ref() {
+                ui.label(
+                    RichText::new(error)
+                        .size(12.0)
+                        .color(crate::theme::text_ink(ui, ORANGE)),
+                );
+            }
+
+            ui.add_space(8.0);
+            let rules = status.as_ref().map(|s| s.rules_list.clone()).unwrap_or_default();
+            if rules.is_empty() {
+                small_text(ui, "No rules yet. Add one above; it applies to the next request.");
+            } else {
+                let enabled = rules.iter().filter(|r| r.enabled).count();
+                small_text(
+                    ui,
+                    format!("{} rule(s), {enabled} on. Rules apply while the proxy is on.", rules.len()),
+                );
+                for rule in rules.iter().take(40) {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut on = rule.enabled;
+                        if ui
+                            .checkbox(&mut on, "")
+                            .on_hover_text("Turn this rule on or off")
+                            .changed()
+                        {
+                            action = Some((
+                                crate::netproxy::Action::SetRuleEnabled(rule.asset_id, on),
+                                "rule switch",
+                            ));
+                        }
+                        ui.label(
+                            RichText::new(rule.asset_id.to_string())
+                                .size(12.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(rule.summary())
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        if ui.small_button("Revert").clicked() {
+                            action = Some((
+                                crate::netproxy::Action::RemoveRule(rule.asset_id),
+                                "revert rule",
+                            ));
+                        }
+                    });
+                }
+                if enabled > 0 && ui.button("Disable all").clicked() {
+                    action = Some((crate::netproxy::Action::DisableAllRules, "disable rules"));
+                }
+            }
+        });
+
+        if pick {
+            self.spawn(|| Msg::ProxyPickedFile(crate::netproxy::pick_replacement_file()));
+        }
+        if let Some((action, label)) = action {
+            self.proxy_action(action, label);
+        }
+    }
+
     fn settings_asset_proxy_card(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let mut save = false;
@@ -2770,6 +2949,8 @@ impl Creblox {
         self.settings_asset_proxy_card(ui);
         ui.add_space(12.0);
         self.settings_asset_traffic_card(ui);
+        ui.add_space(12.0);
+        self.settings_asset_rules_card(ui);
         ui.add_space(12.0);
         let p = pal(ui);
         let mut refresh = false;
