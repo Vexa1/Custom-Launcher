@@ -746,3 +746,25 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     the saved-copy path. Tests: `vm-tests/tests/helper_hosts.rs` (8) and `helper_apply.rs` (7) on
     temp files, plus 5 resolver unit tests. **No real `/etc/hosts` edit has been made on a Mac by
     this work — the user must give the go-ahead before one is attempted.**
+
+14. **0.5.115 the Hosts redirect routing mode, end to end.** `RoutingMethod::HostsRedirect`
+    (`key "hosts"`) is the third radio in Settings → Assets → Asset proxy → Routing;
+    `prepare_launch` enables the redirect and launches Roblox with no proxy variable (plain
+    `open -a`, log line `open -a, hosts redirect`). **The relay** is `src/helper/relay.rs`: the
+    helper binds `127.0.0.1:443` and forwards each connection untouched to the proxy port — no
+    TLS in the relay, the RSA-2048 leaf / TLS 1.2 cap / ALPN http/1.1 stay the proxy's; loopback
+    only, 24 connections, 90 s idle. Protocol is now **2**: `Relay { action, port }`, and
+    `Actions::relay(action, port)`. The app calls `helper::relay_start(proxy_port)` and
+    `relay_stop()`; `redirect::enable` starts the relay and proves 443 answers before the copy
+    and the plant, and every later refusal stops it again. `redirect::disable` = `withdraw()` +
+    `relay_stop()`, and the quit path and startup sweep do the same, so the block never outlives
+    the listener. Diagnostics add `Routing mode:`, `Traffic: gamejoin N connection(s), B bytes
+    tunnelled`, `Traffic: asset plaintext after handshake: B in, B out` (Stats gained
+    `gamejoin_connections`/`gamejoin_bytes`, counted in `pass_through`; `tunnel` returns
+    `(sent, received)`). Capture: `Entry.asset_id`; `src/netproxy/assetmap.rs` learns
+    `requestId -> location` from `/v1/assets/batch` answers (numeric or quoted ids, `data`
+    wrapper, cap 512, **path only, never a query**), matched to the CDN request's path and shown
+    as `asset #<id>`. Tests: `vm-tests/tests/helper_relay.rs` (4: both-way copy, loopback-only
+    address, stop closes the port, refusing a target on its own port), 5 assetmap unit tests,
+    2 routing-mode tests. Real 443 binding, the helper's root relay and a real launch still need
+    a Mac. Replace/strip rules come next.

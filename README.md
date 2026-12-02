@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.114
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.115
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -757,6 +757,47 @@ the state, the hosts inside the block, and the path of the saved copy.
 preservation, duplicate folding, half-written block refusal, crash recovery against the saved
 copy, atomic write, stale detection), but the launchd daemon, the administrator prompt, the
 watchdog timing and a real `/etc/hosts` edit still need a Mac.
+
+### 2.8l The Hosts redirect routing mode, end to end (0.5.115)
+
+*Settings → Assets → Asset proxy → **Routing*** now has three modes: **Launch with proxy** (the
+default), **System proxy**, and **Hosts redirect**. In **Hosts redirect**, Roblox is started
+normally — plain `open -a` with the `roblox-player` URI, **no proxy variables** — and the marked
+`/etc/hosts` block is what leads its asset hosts to this Mac.
+
+**The relay.** Roblox's redirected connections open `https://<asset host>:443`, so the helper
+binds `127.0.0.1:443` and forwards each connection untouched to the proxy's loopback port. No TLS
+is done in the relay: the RSA-2048 leaf, the TLS 1.2 cap and ALPN http/1.1 are the proxy's own
+settings from 0.5.111, and only the allowlisted asset/telemetry hosts are decrypted — everything
+else is a blind tunnel, and a handshake that cannot complete is tunnelled rather than retried.
+The relay is loopback only, has the proxy's 24-connection budget and a 90-second idle timeout,
+and stops on every path that removes the block (mode off, Roblox exit, CREBLOX quit, crash
+watchdog, startup sweep) because `disable` always stops it after withdrawing the block.
+
+**Order on enable:** proxy listening → resolve the three asset hosts → start the relay and prove
+`127.0.0.1:443` answers → save the hosts copy → plant → read the file back. Any failure after the
+relay is up stops it again, so the block can never outlive the listener it points at.
+
+**Diagnostics** (Settings → Assets → Asset proxy → Copy diagnostics) now print, in order: the
+routing mode (`hosts (Hosts redirect)`), the helper state and version, the redirect state, the
+hosts inside the block, the saved-copy path, `Traffic: gamejoin N connection(s), B bytes
+tunnelled (never decrypted)` and `Traffic: asset plaintext after handshake: B in, B out` — a
+non-zero count is proof the launch actually reached the proxy, which is the question a
+"requests=0" launch has to answer. The per-connection log below it keeps, per intercepted
+connection, the handshake result, request count, bytes in/out and who closed first.
+
+**Capture list.** Each row keeps the real path (`/v1/assets/batch`), the type, the size and, for
+PNG images, a decoded preview inside the existing 48 MB preview budget. Asset ids are learned
+the way Fleasion does it: the `/v1/assets/batch` answer names, per entry, the `requestId` and the
+CDN `location`, those pairs are remembered (at most 512, oldest dropped, **path only — queries
+and signatures are never stored**), and the CDN request that follows gets its asset id from that
+map and shows it in the list.
+
+**Not verified here:** no Mac in this VM. The relay's forwarding, loopback binding, stop and
+refusal paths are covered by `vm-tests/tests/helper_relay.rs`; the batch-answer parsing by five
+unit tests (numeric and quoted ids, wrapped answers, junk, bounded list, no queries kept); the
+routing mode by two unit tests. Binding 443 as root, the real 443 handoff, and whether a real
+Roblox launch reaches gamejoin and the asset hosts still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 
