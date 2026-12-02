@@ -2698,6 +2698,7 @@ impl Creblox {
                 for option in [
                     crate::netproxy::RoutingMethod::EnvProxy,
                     crate::netproxy::RoutingMethod::SystemProxy,
+                    crate::netproxy::RoutingMethod::HostsRedirect,
                 ] {
                     if ui
                         .radio(method == option, option.label())

@@ -179,7 +179,8 @@ pub struct Settings {
     pub roblox_priority: crate::process_priority::ProcessPriority,
     /// Master switch for the asset proxy. Off means no listener, no thread and no socket.
     pub proxy_enabled: bool,
-    /// `env` (launch variables, the default) or `system` (networksetup fallback).
+    /// `env` (launch variables, the default), `system` (networksetup fallback) or `hosts`
+    /// (the marked `/etc/hosts` block, which needs the helper).
     pub proxy_method: String,
     /// Loopback port. 58444 on purpose: Fleasion uses 58443, and both may run.
     pub proxy_port: u16,

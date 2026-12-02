@@ -456,6 +456,7 @@ pub fn load_settings_from(dir: &Path) -> Settings {
             .unwrap_or(def.proxy_enabled),
         proxy_method: match v["proxy_method"].as_str() {
             Some("system") => "system".to_string(),
+            Some("hosts") => "hosts".to_string(),
             _ => "env".to_string(),
         },
         proxy_port: v["proxy_port"]

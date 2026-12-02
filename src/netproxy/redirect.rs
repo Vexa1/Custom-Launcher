@@ -191,14 +191,48 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
             missing.join(", ")
         ));
     }
+    // 3. The relay has to answer first: the block sends every asset connection here, so a
+    // redirect without it turns each one into a failure. The helper binds 443 as root.
+    let proxy_port = controller
+        .port()
+        .ok_or_else(|| "The asset proxy stopped; nothing was written.".to_string())?;
+    helper::relay_start(proxy_port)
+        .map_err(|error| format!("{error} Nothing was written."))?;
     if !relay_ready() {
+        let _ = helper::relay_stop();
         return Err(format!(
-            "The local relay on 127.0.0.1:{RELAY_PORT} is not running, so redirecting would break \
-             asset loading. Nothing was written."
+            "The relay started but nothing answers on 127.0.0.1:{RELAY_PORT}, so redirecting would \
+             break asset loading. Nothing was written."
         ));
     }
     let captured = upstream.len();
-    let backup = ensure_backup(data_dir)?;
+    // 4. The saved copy comes next, and any refusal below takes the relay back down.
+    let backup = match ensure_backup(data_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = helper::relay_stop();
+            return Err(error);
+        }
+    };
+    let planted = match plant(&controller, upstream, &backup, captured) {
+        Ok(line) => line,
+        Err(error) => {
+            // Never leave Roblox pointed at a relay for a block that is not there.
+            let _ = helper::relay_stop();
+            return Err(error);
+        }
+    };
+    ARMED.store(true, Ordering::Relaxed);
+    Ok(planted)
+}
+
+/// Hands the listener the captured addresses and plants the block, then reads the file back.
+fn plant(
+    controller: &crate::netproxy::Controller,
+    upstream: Upstreams,
+    backup: &Path,
+    captured: usize,
+) -> Result<String, String> {
     // Hand the running listener the captured addresses before the name starts answering us.
     controller.set_upstream(upstream);
     let answer = helper::ask(control::Request::Hosts {
@@ -211,14 +245,12 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
     // What the file says now is the only success: read it ourselves.
     let after = file().read()?;
     if !hosts::points_at_us(&after) {
-        ARMED.store(true, Ordering::Relaxed);
         return Err(
             "The helper reported the block, but the file does not read back as redirected. Use \
              Repair hosts file."
                 .to_string(),
         );
     }
-    ARMED.store(true, Ordering::Relaxed);
     Ok(format!(
         "Hosts redirect is active for {} hosts. Every other line is unchanged; the copy saved \
          before the first edit is at {}.",
@@ -227,8 +259,15 @@ pub fn enable(data_dir: &Path) -> Result<String, String> {
     ))
 }
 
-/// Turns it off, and proves the block is gone.
+/// Turns it off, and proves the block is gone. The relay always stops afterwards, so the
+/// block cannot outlive the thing that answered it.
 pub fn disable() -> Result<String, String> {
+    let result = withdraw();
+    let _ = helper::relay_stop();
+    result
+}
+
+fn withdraw() -> Result<String, String> {
     ARMED.store(false, Ordering::Relaxed);
     if !file().path().exists() {
         return Ok("The hosts file is not there, so there is nothing to remove.".to_string());
@@ -278,6 +317,8 @@ pub fn remove_quiet() {
             action: control::Side::Remove,
         });
     }
+    // Whatever did or did not happen to the file, the quit path leaves no listener behind.
+    let _ = helper::relay_stop();
 }
 
 /// Repair: the saved copy if there is one, otherwise the helper's own block removal.
@@ -370,6 +411,7 @@ pub fn sweep() -> Option<String> {
             let _ = helper::ask(control::Request::Hosts {
                 action: control::Side::Remove,
             });
+            let _ = helper::relay_stop();
             match file().state() {
                 Ok(hosts::Planted::Absent) => Some(
                     "A hosts redirect left by an earlier run was pointing at a port nothing \

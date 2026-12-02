@@ -1547,7 +1547,12 @@ fn spawn_player(
     } else if !proxied {
         "open -a, proxy off".to_string()
     } else if routing.env.is_empty() {
-        "open -a, system proxy".to_string()
+        if routing.method == crate::netproxy::RoutingMethod::HostsRedirect {
+            // Roblox starts with no proxy variable; the hosts block is what leads it here.
+            "open -a, hosts redirect".to_string()
+        } else {
+            "open -a, system proxy".to_string()
+        }
     } else if open_supports_env() {
         "open --env -a".to_string()
     } else {

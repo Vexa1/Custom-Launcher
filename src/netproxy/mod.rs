@@ -42,6 +42,10 @@ pub enum RoutingMethod {
     /// Point every enabled network service at the listener with `networksetup`. A fallback for
     /// setups where the game ignores the variables.
     SystemProxy,
+    /// Point the three Roblox asset hosts at this Mac through a marked `/etc/hosts` block, so
+    /// Roblox opens `https://<host>:443`, the helper's relay accepts it and forwards it to the
+    /// proxy. The game itself is launched normally: no proxy variable, no system change.
+    HostsRedirect,
 }
 
 impl RoutingMethod {
@@ -49,12 +53,14 @@ impl RoutingMethod {
         match self {
             Self::EnvProxy => "env",
             Self::SystemProxy => "system",
+            Self::HostsRedirect => "hosts",
         }
     }
 
     pub fn from_key(key: &str) -> Self {
         match key {
             "system" => Self::SystemProxy,
+            "hosts" => Self::HostsRedirect,
             _ => Self::EnvProxy,
         }
     }
@@ -63,6 +69,7 @@ impl RoutingMethod {
         match self {
             Self::EnvProxy => "Launch with proxy",
             Self::SystemProxy => "System proxy",
+            Self::HostsRedirect => "Hosts redirect",
         }
     }
 
@@ -77,6 +84,50 @@ impl RoutingMethod {
                  previous settings back when it exits. Use this only if the game ignores the \
                  launch method."
             }
+            Self::HostsRedirect => {
+                "Points only Roblox's asset hosts at this Mac with a marked /etc/hosts block, \
+                 and starts the game normally. Needs the helper installed; the block is removed \
+                 when Roblox exits, CREBLOX quits, or the proxy stops answering."
+            }
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::RoutingMethod;
+
+    #[test]
+    fn hosts_is_its_own_routing_mode() {
+        assert_eq!(RoutingMethod::from_key("hosts"), RoutingMethod::HostsRedirect);
+        assert_eq!(RoutingMethod::HostsRedirect.key(), "hosts");
+        assert_eq!(RoutingMethod::HostsRedirect.label(), "Hosts redirect");
+        assert_ne!(RoutingMethod::HostsRedirect, RoutingMethod::EnvProxy);
+        assert_ne!(RoutingMethod::HostsRedirect, RoutingMethod::SystemProxy);
+        // Saved settings from before this mode existed still load as they did.
+        assert_eq!(RoutingMethod::from_key("env"), RoutingMethod::EnvProxy);
+        assert_eq!(RoutingMethod::from_key("system"), RoutingMethod::SystemProxy);
+        assert_eq!(RoutingMethod::from_key("anything"), RoutingMethod::EnvProxy);
+        assert_eq!(RoutingMethod::default(), RoutingMethod::EnvProxy);
+    }
+
+    #[test]
+    fn only_the_hosts_mode_names_the_hosts_key() {
+        let modes = [
+            RoutingMethod::EnvProxy,
+            RoutingMethod::SystemProxy,
+            RoutingMethod::HostsRedirect,
+        ];
+        let named: Vec<RoutingMethod> = modes
+            .iter()
+            .copied()
+            .filter(|mode| mode.key() == "hosts")
+            .collect();
+        assert_eq!(named, vec![RoutingMethod::HostsRedirect]);
+        for mode in modes {
+            assert!(!mode.label().is_empty());
+            assert!(!mode.hint().is_empty());
         }
     }
 }
@@ -518,6 +569,23 @@ impl Controller {
                     Err(e) => {
                         // Nothing was left changed: `apply` restores before returning an error.
                         let line = format!("the system proxy was not changed: {e}");
+                        self.set_notice(Some(line.clone()));
+                        routing.notice = Some(line);
+                    }
+                }
+            }
+            RoutingMethod::HostsRedirect => {
+                // Roblox is launched with no proxy variable at all: the names in the hosts block
+                // lead it here, and the helper's relay forwards it to the listener.
+                match redirect::enable(&self.dir()) {
+                    Ok(line) => {
+                        routing.proxied = true;
+                        self.set_notice(Some(line));
+                    }
+                    Err(error) => {
+                        // Nothing was left changed: every refusal happens before a byte is written,
+                        // and anything after the relay is up takes the relay back down.
+                        let line = format!("Roblox was launched normally: {error}");
                         self.set_notice(Some(line.clone()));
                         routing.notice = Some(line);
                     }
@@ -1223,6 +1291,11 @@ impl Controller {
             status.max_tls.label()
         ));
         out.push_str(&format!("Helper: {}\n", status.helper.label()));
+        out.push_str(&format!(
+            "Routing mode: {} ({})\n",
+            method.key(),
+            method.label()
+        ));
         out.push_str(&format!("Hosts redirect: {}\n", status.redirect.label()));
         out.push_str(&format!(
             "Hosts redirect hosts: {}\n",
