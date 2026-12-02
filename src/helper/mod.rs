@@ -734,9 +734,10 @@ impl control::Actions for DaemonActions {
                     control::Response::done(
                         "planted",
                         format!(
-                            "The block points {} hosts at this Mac. Every other line is unchanged; 
-                             it is removed when CREBLOX stops answering.",
-                            hosts::HOSTS.len()
+                            "The block points {} host(s) at this Mac: {}. Every other line is 
+                             unchanged; it is removed when CREBLOX stops answering.",
+                            hosts::HOSTS.len(),
+                            hosts::HOSTS.join(", ")
                         ),
                     )
                 }

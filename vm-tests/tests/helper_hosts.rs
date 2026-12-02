@@ -181,16 +181,22 @@ fn a_block_at_startup_is_stale_only_when_nothing_answers() {
 }
 
 #[test]
-fn only_asset_hosts_can_be_named() {
+fn only_verified_asset_hosts_are_named_one_at_a_time() {
+    // The list is the only place a host is added: assetdelivery is verified, the other asset
+    // hosts stay out until each is tested on a real Mac.
+    assert_eq!(hosts::HOSTS.to_vec(), vec!["assetdelivery.roblox.com"]);
+    let planted = hosts::plant(ORIGINAL).expect("plant");
     assert_eq!(
-        hosts::HOSTS.to_vec(),
-        vec![
-            "assetdelivery.roblox.com",
-            "fts.rbxcdn.com",
-            "contentdelivery.roblox.com"
-        ]
+        hosts::redirected_hosts(&planted),
+        vec!["assetdelivery.roblox.com".to_string()]
     );
     let block = hosts::block();
+    for not_yet in ["fts.rbxcdn.com", "contentdelivery.roblox.com"] {
+        assert!(
+            !block.contains(not_yet),
+            "{not_yet} must stay out of the block until it is verified"
+        );
+    }
     for forbidden in [
         "www.roblox.com",
         "auth.roblox.com",

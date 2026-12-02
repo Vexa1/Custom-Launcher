@@ -3172,11 +3172,13 @@ impl Creblox {
                 );
                 small_text(
                     ui,
-                    "Points only assetdelivery.roblox.com, fts.rbxcdn.com and \
-                     contentdelivery.roblox.com at this Mac, through one marked block in \
-                     /etc/hosts, so Roblox's asset traffic reaches the proxy. No other line is \
-                     touched, and the startup, auth and login hosts are never redirected."
-                        .to_string(),
+                    format!(
+                        "Points only {} at this Mac, through one marked block in /etc/hosts, so \
+                         Roblox's asset traffic reaches the proxy. One verified host at a time; \
+                         no other line is touched, and the startup, auth and login hosts are \
+                         never redirected.",
+                        crate::helper::hosts::HOSTS.join(", ")
+                    ),
                 );
                 // An outdated helper can still be used here: enabling asks to reinstall it
                 // first, which is the one way out of a protocol mismatch.
@@ -3250,15 +3252,15 @@ impl Creblox {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new(
+                                RichText::new(format!(
                                     "This edits /etc/hosts as root, through the helper. It adds \
-                                     one marked block pointing assetdelivery.roblox.com, \
-                                     fts.rbxcdn.com and contentdelivery.roblox.com at this Mac; \
-                                     every other line is kept exactly as it is, and the startup, \
-                                     auth and login hosts are never redirected. A copy from \
-                                     before the first edit is kept in CREBLOX's data folder, and \
-                                     Remove redirect or Repair hosts file puts it back.",
-                                )
+                                     one marked block pointing {} at this Mac; every other line \
+                                     is kept exactly as it is, and the startup, auth and login \
+                                     hosts are never redirected. A copy from before the first \
+                                     edit is kept in CREBLOX's data folder, and Remove redirect \
+                                     or Repair hosts file puts it back.",
+                                    crate::helper::hosts::HOSTS.join(", ")
+                                ))
                                 .size(12.0)
                                 .color(crate::theme::text_ink(ui, ORANGE)),
                             );

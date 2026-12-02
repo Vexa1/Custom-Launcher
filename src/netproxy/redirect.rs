@@ -59,6 +59,9 @@ impl State {
     pub fn label(&self) -> String {
         match self {
             State::Off => "removed — the file has no CREBLOX block".to_string(),
+            State::Active { hosts } if *hosts == 1 => {
+                format!("active — {hosts} host points at this Mac")
+            }
             State::Active { hosts } => format!("active — {hosts} hosts point at this Mac"),
             State::Stale { reason } => format!("stale — {reason}"),
             State::Damaged { reason } => format!("damaged — {reason}"),

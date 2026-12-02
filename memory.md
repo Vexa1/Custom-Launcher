@@ -827,3 +827,18 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
     test repairs (the capture test's missing `asset_id` argument and the test dialer's loopback
     fallback that the tunnel tests rely on). Full netproxy suite 30/30, darwin check clean. The
     real relay hop and Roblox's own ClientHello still need a Mac. Replace/strip rules come next.
+
+18. **0.5.119 hosts redirect names one verified host at a time.** `helper::hosts::HOSTS` is now
+    `&["assetdelivery.roblox.com"]` (was three hosts), and it is the only place a host is named:
+    `hosts::block`, `redirect::enable`'s `Upstreams::resolve` and `missing`, the relay target and
+    the diagnostics all read it, so adding `fts.rbxcdn.com` or `contentdelivery.roblox.com` later
+    is one line. `redirect::State::label` pluralizes (`active — 1 host points at this Mac`), the
+    Settings description and confirm box build their host text from `HOSTS`, and the helper's
+    install message names them. Copy diagnostics adds one `Hosts redirect flow:` line per
+    redirected host, aggregated from `status.connections` by SNI: connections, handshakes ok,
+    requests, bytes in/out, and a verdict — `bytes flow` only when a handshake completed,
+    requests > 0 and bytes_out > 0; otherwise `no handshake completed`, `TLS completed but no
+    request arrived`, `requests arrived but no bytes went back out`, or `no connection recorded`.
+    Tests: `helper_hosts::only_verified_asset_hosts_are_named_one_at_a_time` asserts the list and
+    that the unverified hosts never enter the block. darwin check + helper_hosts + helper_apply
+    + netproxy 30/30. The real /etc/hosts edit and live flow counters still need a Mac.

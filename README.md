@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.118
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.119
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -710,8 +710,9 @@ cannot finish leaves the file untouched:
 
 1. **The proxy must be listening.** The block points at this Mac; there has to be something here
    to answer. Refused with a sentence, nothing written.
-2. **The real addresses are resolved first** (`assetdelivery.roblox.com`, `fts.rbxcdn.com`,
-   `contentdelivery.roblox.com`). After the block exists those names answer `127.0.0.1`, so a lazy
+2. **The real addresses are resolved first**, for every host in the one host list
+   (`helper::hosts::HOSTS`: `assetdelivery.roblox.com` today). After the block exists those names
+   answer `127.0.0.1`, so a lazy
    lookup would dial the proxy itself forever. The pick prefers a global IPv4, accepts a global
    IPv6, and never takes a loopback, link-local or unspecified address — WARP and VPN clients
    differ in what they return. The addresses are handed to the running listener as its next hop
@@ -724,10 +725,11 @@ cannot finish leaves the file untouched:
    folder, once, before the first edit, and read back to prove the bytes match. It is never
    overwritten, and a copy that contains a block is refused.
 5. **The block is planted by the helper**, then the app reads the file itself. Success means the
-   file reads back with the block pointing at `127.0.0.1` for exactly those three hosts; the
+   file reads back with the block pointing at `127.0.0.1` for exactly the hosts in that list; the
    helper saying so is not enough.
 
-The block is one marked pair of comment lines around three `127.0.0.1 <host>` lines. Planting
+The block is one marked pair of comment lines around one `127.0.0.1 <host>` line per host in the
+list — one host while the others are being verified. Planting
 removes every earlier block first, so a stale one is replaced and duplicates collapse to one.
 No other line is ever rewritten; the write is a temp file in the same folder, flushed and renamed
 over the original, so a crash mid-write leaves the old file intact.
@@ -748,7 +750,7 @@ over the original, so a crash mid-write leaves the old file intact.
 compares the file with the copy byte for byte; a restore that did not take is an error, never a
 success message. With no saved copy it asks the helper to remove the block and verifies it is gone.
 
-**States shown:** `active — 3 hosts point at this Mac`, `removed — the file has no CREBLOX block`,
+**States shown:** `active — 1 host points at this Mac` (the count follows the host list), `removed — the file has no CREBLOX block`,
 `stale — the relay on 127.0.0.1:443 is not answering`, `damaged — <reason>`. Copy diagnostics prints
 the state, the hosts inside the block, and the path of the saved copy.
 
@@ -886,6 +888,35 @@ diagnostics never freezes the window while a socket timeout runs out. Each conne
 GET reaching a local TLS upstream) and its refusal of a name the block never points at; the full
 netproxy suite (30 tests) passes. The real relay hop, Roblox's ClientHello and the textures still
 need a Mac.
+
+### 2.8p The hosts redirect names one verified host at a time (0.5.119)
+
+0.5.118 redirected three asset hosts at once. Only `assetdelivery.roblox.com` had been seen end
+to end, so the other two were unverified traffic pointed at a relay: if one of them did not work,
+the failure looked like the redirect, not like that host.
+
+- **One list, one host today.** `src/helper/hosts.rs::HOSTS` is the only place a host is named,
+  and it now holds just `assetdelivery.roblox.com`. `fts.rbxcdn.com` and
+  `contentdelivery.roblox.com` stay out until each is tested on a real Mac. Adding one is one
+  line: the block (`hosts::block`), the upstream capture (`redirect::enable`), the relay target
+  and the diagnostics all read the list.
+- **The backend still accepts only allowlisted names.** `direct::handle` refuses any SNI outside
+  `rules::intercepts`, so a host that is not in the block never gets a certificate.
+- **Per-host flow in diagnostics.** **Copy diagnostics** now prints one
+  `Hosts redirect flow:` line per redirected host — connections recorded, handshakes ok,
+  requests, bytes in and bytes out — and a verdict: `bytes flow` only when a handshake
+  completed, a request arrived and bytes went back out; otherwise the exact missing step (`no
+  handshake completed`, `TLS completed but no request arrived`, `requests arrived but no bytes
+  went back out`) or `no connection recorded since the proxy started`.
+- **The card follows the list.** The redirect line reads `active — 1 host points at this Mac`,
+  and the Hosts redirect description and its confirmation box name the hosts from `HOSTS`
+  instead of a hardcoded three.
+
+**Not verified here:** no Mac. `vm-tests/tests/helper_hosts.rs` now asserts the list is exactly
+`assetdelivery.roblox.com`, that the planted block names only it, and that the unverified asset
+hosts never appear. `helper_apply.rs` and the full netproxy suite (30 tests) still pass. The
+real `/etc/hosts` edit, Roblox's traffic to that one host, and the flow line with live counters
+still need a Mac.
 
 ### 2.9 Shell, menu bar and integrations
 

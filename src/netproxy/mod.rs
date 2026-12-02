@@ -1402,6 +1402,44 @@ impl Controller {
                 }
             }
         ));
+        // One line per redirected host, from the recorded connections: the three questions that
+        // say whether this host's path works — handshake, a request, and bytes back out.
+        out.push_str("Hosts redirect flow (from the recorded connections):\n");
+        for host in crate::helper::hosts::HOSTS {
+            let mut connections = 0u64;
+            let mut handshakes_ok = 0u64;
+            let mut requests = 0u64;
+            let mut bytes_in = 0u64;
+            let mut bytes_out = 0u64;
+            for conn in status
+                .connections
+                .iter()
+                .filter(|conn| conn.sni.eq_ignore_ascii_case(host))
+            {
+                connections += 1;
+                if conn.handshake == "ok" {
+                    handshakes_ok += 1;
+                }
+                requests += conn.requests;
+                bytes_in += conn.bytes_in;
+                bytes_out += conn.bytes_out;
+            }
+            let verdict = if connections == 0 {
+                "no connection recorded since the proxy started".to_string()
+            } else if handshakes_ok == 0 {
+                "no handshake completed".to_string()
+            } else if requests == 0 {
+                "TLS completed but no request arrived".to_string()
+            } else if bytes_out == 0 {
+                "requests arrived but no bytes went back out".to_string()
+            } else {
+                "bytes flow".to_string()
+            };
+            out.push_str(&format!(
+                "  {host} — {connections} connection(s), {handshakes_ok} handshake(s) ok, \
+                 {requests} request(s), {bytes_in} bytes in / {bytes_out} bytes out — {verdict}\n"
+            ));
+        }
         out.push_str(&format!(
             "Hosts redirect saved copy: {}\n",
             {

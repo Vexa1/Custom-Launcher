@@ -11,19 +11,20 @@
 //! - Lines outside the markers are returned exactly as they were.
 //! - A marker without its pair is *malformed*: every edit refuses rather than guessing, and the
 //!   UI offers the saved copy instead.
-//! - Only the three asset hosts are ever written. Startup, auth and login hosts are not in
-//!   [`HOSTS`] and cannot end up in the block.
+//! - Only the asset hosts in [`HOSTS`] are ever written. Startup, auth and login hosts, and
+//!   asset hosts that are not verified yet, are not in the list and cannot end up in the block.
 
 /// First line of the block. The `BEGIN`/`END` pair is what makes the block findable.
 pub const BEGIN: &str = "# CREBLOX BEGIN hosts redirect (managed by CREBLOX; do not edit)";
 pub const END: &str = "# CREBLOX END hosts redirect";
 
-/// The only hosts the redirect may ever name.
-pub const HOSTS: [&str; 3] = [
-    "assetdelivery.roblox.com",
-    "fts.rbxcdn.com",
-    "contentdelivery.roblox.com",
-];
+/// The only hosts the redirect may ever name, one verified host at a time.
+///
+/// Only `assetdelivery.roblox.com` is proven end to end, so `fts.rbxcdn.com` and
+/// `contentdelivery.roblox.com` stay out until each is tested on a real Mac and added here.
+/// Adding one is this one line: the block, the upstream capture, the relay and the per-host
+/// diagnostics all read this list.
+pub const HOSTS: &[&str] = &["assetdelivery.roblox.com"];
 
 /// Where the block points: the relay on this Mac.
 pub const TARGET: &str = "127.0.0.1";
