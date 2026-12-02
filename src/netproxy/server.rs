@@ -118,7 +118,12 @@ pub struct Stats {
     pub listening: bool,
     pub requests: u64,
     pub tunnelled: u64,
+    /// Connections that got as far as a decrypted HTTP request. A `CONNECT` that completed the
+    /// handshake and then went quiet is *not* counted here.
     pub intercepted: u64,
+    /// Intercepted connections whose TLS handshake finished but which never sent a request.
+    /// Roblox resetting this way is what the per-connection log investigates.
+    pub handshake_no_request: u64,
     pub blocked: u64,
     pub replaced: u64,
     pub stripped: u64,
@@ -758,9 +763,6 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
     if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
         return;
     }
-    if let Ok(mut stats) = shared.stats.lock() {
-        stats.intercepted = stats.intercepted.saturating_add(1);
-    }
     let mut tls = rustls::StreamOwned::new(conn, stream);
     // Finish the handshake here so a rejection is recorded with its alert type instead of
     // surfacing later as a generic HTTP read error.
@@ -829,6 +831,11 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
         record.bytes_out = outcome.bytes_out;
         record.closed_by = outcome.closed_by;
     }
+    if record.handshake == "ok" && record.requests == 0 {
+        if let Ok(mut stats) = shared.stats.lock() {
+            stats.handshake_no_request = stats.handshake_no_request.saturating_add(1);
+        }
+    }
     shared.note_connection(record);
 }
 
@@ -880,6 +887,11 @@ fn serve(
         outcome.requests = outcome.requests.saturating_add(1);
         if let Ok(mut stats) = shared.stats.lock() {
             stats.requests = stats.requests.saturating_add(1);
+            // Interception is proven by a request, not by a `CONNECT` that was answered. A
+            // client that handshakes and then goes quiet is counted separately below.
+            if outcome.requests == 1 {
+                stats.intercepted = stats.intercepted.saturating_add(1);
+            }
         }
         let keep_alive = !head.wants_close();
         let target = head.target().to_string();

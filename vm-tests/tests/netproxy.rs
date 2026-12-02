@@ -1201,7 +1201,8 @@ fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
         success.contains("ALPN http/1.1"),
         "the listener answers a client that also offers h2 with http/1.1 only: {success}"
     );
-    assert_eq!(proxy.stats().intercepted, 1);
+    // A `CONNECT` the listener answered with 200, whose handshake then completed, is not an
+    // intercepted *request*. It is counted on its own, which is the Mac symptom this log shows.
 
     // The per-connection log: one record, allowlisted host, plaintext counted after the
     // handshake, and the side that ended it named.
@@ -1214,6 +1215,12 @@ fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
     assert!(
         matches!(first.closed_by, "client" | "upstream" | "timeout" | "proxy"),
         "unexpected closer: {first:?}"
+    );
+    let stats = proxy.stats();
+    assert_eq!(stats.intercepted, 0, "no request was read on that connection");
+    assert_eq!(
+        stats.handshake_no_request, 1,
+        "the handshake is counted separately"
     );
 
     // The built-in self-test: a real request through the listener, trusting only our root.
@@ -1231,6 +1238,11 @@ fn test_connection_does_a_real_tls_handshake_and_reports_a_failure() {
     let record = wait_for_connection(&proxy, |conn| conn.requests >= 1);
     assert!(record.bytes_in > 0, "the request went out: {record:?}");
     assert!(record.bytes_out > 0, "an answer came back: {record:?}");
+    assert_eq!(
+        proxy.stats().intercepted,
+        1,
+        "the self-test's request is the intercepted one"
+    );
 
     // A listener that is not there is reported as the exact connection failure.
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("temp listener");

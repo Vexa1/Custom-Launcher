@@ -212,6 +212,12 @@ impl Status {
                 self.stats.replaced, self.stats.stripped
             ));
         }
+        if self.stats.handshake_no_request > 0 {
+            line.push_str(&format!(
+                " {} handshake(s) finished without a request.",
+                self.stats.handshake_no_request
+            ));
+        }
         line
     }
 }
@@ -1187,6 +1193,10 @@ impl Controller {
             status.stats.blocked,
             status.stats.replaced,
             status.stats.stripped
+        ));
+        out.push_str(&format!(
+            "Handshakes with no request: {}\n",
+            status.stats.handshake_no_request
         ));
         out.push_str(&format!(
             "Bytes: {} up, {} down\n",
