@@ -1,0 +1,179 @@
+//! The helper's control channel: what it accepts, what it refuses, and who may talk to it.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+
+use creblox_vm_tests::helper_control as control;
+
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no arguments and no failure mode.
+    unsafe { libc::geteuid() }
+}
+
+/// A backend that records what it was asked, so the protocol's routing is what is under test.
+#[derive(Default)]
+struct Fake {
+    hosts: Vec<control::Side>,
+    relay: Vec<control::Side>,
+}
+
+impl control::Actions for Fake {
+    fn status(&mut self) -> control::Response {
+        control::Response::status("fake backend")
+    }
+
+    fn hosts(&mut self, action: control::Side) -> control::Response {
+        self.hosts.push(action);
+        control::Response::status(format!("hosts {}", action.label()))
+    }
+
+    fn relay(&mut self, action: control::Side) -> control::Response {
+        self.relay.push(action);
+        control::Response::status(format!("relay {}", action.label()))
+    }
+}
+
+/// One request over a socket pair: the client end writes and reads, the server end is the
+/// peer the kernel reports the credential for.
+fn ask(request: &str, allowed: u32) -> (control::Response, String) {
+    let (mut client, server) = UnixStream::pair().expect("pair");
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("write");
+    let mut actions = control::StubActions::default();
+    let response = control::handle(server, allowed, &mut actions)
+        .expect("handle")
+        .expect("an answer");
+    let mut line = String::new();
+    BufReader::new(client).read_line(&mut line).expect("read");
+    (response, line)
+}
+
+#[test]
+fn every_documented_command_is_routed() {
+    let mut fake = Fake::default();
+    for (text, want) in [
+        (r#"{"cmd":"ping"}"#, "pong"),
+        (r#"{"cmd":"status"}"#, "status"),
+        (r#"{"cmd":"hosts","action":"add"}"#, "hosts add"),
+        (r#"{"cmd":"hosts","action":"remove"}"#, "hosts remove"),
+        (r#"{"cmd":"relay","action":"start"}"#, "relay start"),
+        (r#"{"cmd":"relay","action":"stop"}"#, "relay stop"),
+    ] {
+        let request: control::Request = serde_json::from_str(text).expect(text);
+        let response = control::dispatch(request, &mut fake);
+        assert!(response.ok, "{text}");
+        assert_eq!(response.protocol, control::PROTOCOL_VERSION);
+        assert!(!response.version.is_empty());
+        if want == "pong" || want == "status" {
+            assert_eq!(response.result, want, "{text}");
+        } else {
+            // The fake reports through `detail`, so the routing is visible.
+            assert_eq!(response.detail, want, "{text}");
+        }
+    }
+    assert_eq!(
+        fake.hosts,
+        vec![control::Side::Add, control::Side::Remove],
+        "hosts commands reached the backend in order"
+    );
+    assert_eq!(
+        fake.relay,
+        vec![control::Side::Start, control::Side::Stop],
+        "relay commands reached the backend in order"
+    );
+}
+
+#[test]
+fn the_shipped_backend_changes_nothing() {
+    let mut actions = control::StubActions::default();
+    for text in [
+        r#"{"cmd":"hosts","action":"add"}"#,
+        r#"{"cmd":"hosts","action":"remove"}"#,
+        r#"{"cmd":"relay","action":"start"}"#,
+        r#"{"cmd":"relay","action":"stop"}"#,
+    ] {
+        let request: control::Request = serde_json::from_str(text).expect(text);
+        let response = control::dispatch(request, &mut actions);
+        assert!(response.ok, "{text}");
+        assert_eq!(response.result, "stubbed", "{text}");
+        assert!(
+            response.detail.contains("nothing was changed"),
+            "{text}: {}",
+            response.detail
+        );
+    }
+}
+
+#[test]
+fn only_known_commands_are_accepted() {
+    assert!(
+        serde_json::from_str::<control::Request>(r#"{"cmd":"format_disk"}"#).is_err(),
+        "an unknown command is not a request"
+    );
+    assert!(
+        serde_json::from_str::<control::Request>(r#"{"cmd":"hosts","action":"start"}"#)
+            .map(|request| control::dispatch(request, &mut control::StubActions::default()))
+            .is_ok_and(|response| !response.ok),
+        "hosts takes add or remove, not start"
+    );
+}
+
+#[test]
+fn a_peer_that_is_not_the_installed_user_is_refused() {
+    let uid = current_uid();
+    let (refused, line) = ask(r#"{"cmd":"ping"}"#, uid.wrapping_add(1));
+    assert!(!refused.ok);
+    assert_eq!(refused.result, "denied");
+    let parsed: control::Response = serde_json::from_str(line.trim()).expect("json answer");
+    assert_eq!(parsed.result, "denied", "the refusal is on the wire too");
+
+    let (allowed, _) = ask(r#"{"cmd":"ping"}"#, uid);
+    assert!(allowed.ok);
+    assert_eq!(allowed.result, "pong");
+
+    // Garbage from the allowed user is an error answer, never a panic or a silent close.
+    let (garbage, _) = ask("not json at all", uid);
+    assert!(!garbage.ok);
+    assert_eq!(garbage.result, "error");
+}
+
+#[test]
+fn the_socket_is_owner_only_and_answers_over_the_filesystem() {
+    let path = std::env::temp_dir().join(format!(
+        "creblox-helper-{}-{}.sock",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let listener = control::listen(&path).expect("listen");
+    let mode = std::fs::metadata(&path)
+        .expect("socket metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "only the owner may connect");
+
+    let uid = current_uid();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        let mut actions = control::StubActions::default();
+        control::handle(stream, uid, &mut actions).expect("handle")
+    });
+
+    let mut client = UnixStream::connect(&path).expect("connect");
+    client
+        .write_all(b"{\"cmd\":\"status\"}\n")
+        .expect("write");
+    let mut line = String::new();
+    BufReader::new(client).read_line(&mut line).expect("read");
+    let response: control::Response = serde_json::from_str(line.trim()).expect("json");
+    assert!(response.ok);
+    assert_eq!(response.result, "status");
+    assert!(server.join().expect("join").is_some());
+
+    let _ = std::fs::remove_file(&path);
+}

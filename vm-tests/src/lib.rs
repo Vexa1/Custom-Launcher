@@ -183,6 +183,11 @@ pub mod roblox_bundle;
 #[path = "../../src/roblox_cache.rs"]
 pub mod roblox_cache;
 
+// The privileged helper's control protocol and socket: the shipping code, run on a socket pair
+// and on a real unix socket, so the permission check is the same code the daemon uses.
+#[path = "../../src/helper/control.rs"]
+pub mod helper_control;
+
 #[path = "../../src/netproxy/mod.rs"]
 pub mod netproxy;
 
