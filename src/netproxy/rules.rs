@@ -32,6 +32,38 @@ pub const ASSET_HOSTS: &[&str] = &[
     "rbxcdn.com",
 ];
 
+/// Hosts Roblox needs to sign in, show its home page and start a join. They are **never**
+/// decrypted: a startup request that fails through the proxy sends the client to the home page
+/// instead of the game. Interception applies only to the asset and telemetry lists below.
+pub const STARTUP_HOSTS: &[&str] = &[
+    "auth.roblox.com",
+    "login.roblox.com",
+    "www.roblox.com",
+    "web.roblox.com",
+    "apis.roblox.com",
+    "accountsettings.roblox.com",
+    "clientsettings.roblox.com",
+    "clientsettingscdn.roblox.com",
+    "games.roblox.com",
+    "users.roblox.com",
+    "avatar.roblox.com",
+    "economy.roblox.com",
+    "inventory.roblox.com",
+    "catalog.roblox.com",
+    "thumbnails.roblox.com",
+    "thumbnailscdn.roblox.com",
+    "friends.roblox.com",
+    "chat.roblox.com",
+    "groups.roblox.com",
+    "notifications.roblox.com",
+    "trades.roblox.com",
+    "presence.roblox.com",
+    "badges.roblox.com",
+    "locale.roblox.com",
+    "translation.roblox.com",
+    "gameinternationalization.roblox.com",
+];
+
 /// Roblox telemetry. Blocked only while the telemetry switch is on.
 pub const TELEMETRY_HOSTS: &[&str] = &[
     "ecsv2.roblox.com",
@@ -60,9 +92,18 @@ pub fn is_telemetry_host(host: &str) -> bool {
     })
 }
 
-/// The only hosts the proxy decrypts.
+/// Whether this host must stay a blind tunnel whatever else is enabled.
+pub fn is_startup_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    STARTUP_HOSTS.iter().any(|entry| {
+        host == *entry || host.ends_with(&format!(".{entry}"))
+    })
+}
+
+/// The only hosts the proxy decrypts. Startup hosts are excluded even when a telemetry or asset
+/// list would otherwise match: signing in and joining must behave like a normal launch.
 pub fn intercepts(host: &str) -> bool {
-    is_asset_host(host) || is_telemetry_host(host)
+    !is_startup_host(host) && (is_asset_host(host) || is_telemetry_host(host))
 }
 
 /// The kinds a Roblox asset request can carry, for the capture list and the strip rules.

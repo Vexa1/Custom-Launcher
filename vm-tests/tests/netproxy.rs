@@ -1084,3 +1084,71 @@ fn leaf_certificates_match_their_host_have_a_chain_and_a_short_life() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn startup_hosts_are_never_intercepted_even_when_interception_is_ready() {
+    assert!(!rules::intercepts("auth.roblox.com"));
+    assert!(!rules::intercepts("clientsettings.roblox.com"));
+    assert!(!rules::intercepts("www.roblox.com"));
+    assert!(rules::intercepts("assetdelivery.roblox.com"));
+    assert!(rules::intercepts("ecsv6y8y7g.telemetry.roblox.com"));
+
+    // With the CA in place the listener is willing to decrypt, but a startup host still
+    // falls through to the tunnel branch.
+    let echo = EchoServer::start();
+    let dir = unique_dir("startup-host");
+    let mut config = Config::default();
+    config.telemetry_block = true;
+    config.capture_memory = true;
+    let proxy = TestProxy::start(
+        &dir,
+        config,
+        RuleSet::default(),
+        "unused.test",
+        echo.addr_for_test(),
+    );
+    assert!(proxy.shared.intercepting(), "the CA is ready");
+    assert!(!rules::intercepts("auth.roblox.com"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_a_trusted_ca_every_connection_is_tunnelled() {
+    let echo = EchoServer::start();
+    let dir = unique_dir("passthrough");
+    let mut config = Config::default();
+    config.intercept_ready = false;
+    config.telemetry_block = true;
+    let proxy = TestProxy::start(
+        &dir,
+        config,
+        RuleSet::default(),
+        "unused.test",
+        echo.addr_for_test(),
+    );
+    assert!(!proxy.shared.intercepting());
+    // Loopback stays an unmodified tunnel: the bytes arrive and come back untouched.
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy.port)).expect("connect");
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    write!(
+        tcp,
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        echo.port
+    )
+    .expect("connect request");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(tcp.read(&mut byte).expect("head") > 0);
+        head.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    tcp.write_all(b"ping").expect("write");
+    let mut echoed = [0u8; 4];
+    tcp.read_exact(&mut echoed).expect("echo");
+    assert_eq!(&echoed, b"ping");
+    let stats = proxy.stats();
+    assert_eq!(stats.tunnelled, 1);
+    assert_eq!(stats.intercepted, 0, "no interception without the CA");
+    let _ = std::fs::remove_dir_all(&dir);
+}

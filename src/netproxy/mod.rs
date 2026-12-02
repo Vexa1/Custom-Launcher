@@ -78,6 +78,38 @@ impl RoutingMethod {
     }
 }
 
+/// What the last launch did. Place id only: the URI carries a ticket and is never stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchRecord {
+    pub at: u64,
+    pub place_id: u64,
+    /// How the URI was handed to Roblox (`open -a`, `open --env`, `launchctl setenv + open`).
+    pub method: String,
+    pub proxied: bool,
+    /// The watcher saw the player log reach the in-game state.
+    pub in_game: bool,
+    pub close_reason: Option<String>,
+    pub close_state: Option<String>,
+}
+
+impl LaunchRecord {
+    /// One safe diagnostics line: no URI, no ticket, no address.
+    pub fn line(&self) -> String {
+        format!(
+            "place {} — {} ({}) — in-game: {} — closed: {}{}",
+            self.place_id,
+            self.method,
+            if self.proxied { "proxy" } else { "no proxy" },
+            if self.in_game { "yes" } else { "not seen" },
+            self.close_reason.as_deref().unwrap_or("no"),
+            match self.close_state.as_deref() {
+                Some(state) => format!(" ({state})"),
+                None => String::new(),
+            }
+        )
+    }
+}
+
 /// The variables a launched player inherits in [`RoutingMethod::EnvProxy`] mode.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchRouting {
@@ -143,6 +175,11 @@ pub struct Status {
     pub telemetry: Vec<server::TelemetryHit>,
     pub ca_bundle: crate::roblox_bundle::CaBundleStatus,
     pub trust_bundle: TrustBundleStatus,
+    /// The listener is tunnelling every `CONNECT` untouched, and why.
+    pub passthrough: bool,
+    pub passthrough_reason: Option<String>,
+    /// The last Roblox launch this process made, for the diagnostics report.
+    pub launch: Option<LaunchRecord>,
     /// The last add/remove/re-apply and its exact result, kept across restarts.
     pub last_ca: Option<crate::roblox_bundle::CaStepRecord>,
     pub roblox_running: bool,
@@ -244,6 +281,11 @@ impl Controller {
     ///
     /// Called from a worker thread: binding is immediate, the certificate work is not.
     pub fn start(&self, config: server::Config) -> Result<(), String> {
+        // Interception needs Roblox to trust the proxy's leaf. Without the marked block in both
+        // of Roblox's CA files, the client rejects the handshake and the game falls back to the
+        // home page, so the listener starts as a pure tunnel instead.
+        let mut config = config;
+        config.intercept_ready = self.bundle_ca_status().installed();
         let mut run = self.run.lock().map_err(|_| "proxy state is poisoned".to_string())?;
         if let Some(existing) = run.as_ref() {
             if existing.port == config.port {
@@ -622,6 +664,8 @@ impl Controller {
             .ok()
             .and_then(|run| run.as_ref().map(|run| std::sync::Arc::clone(&run.shared)));
         if let Some(shared) = shared {
+            let mut config = config;
+            config.intercept_ready = self.bundle_ca_status().installed();
             shared.set_config(config);
         }
     }
@@ -712,6 +756,13 @@ impl Controller {
                 status.rules_list = rules.rules.clone();
             }
             status.telemetry = shared.telemetry_hits();
+            let config = shared.config();
+            if !config.intercept_ready {
+                status.passthrough = true;
+                status.passthrough_reason = Some(
+                    "the CREBLOX CA is not in both of Roblox's CA files".to_string(),
+                );
+            }
         } else {
             // Rules are editable while the listener is off; they take effect on the next start.
             let set = self.rules();
@@ -727,6 +778,7 @@ impl Controller {
             .ok()
             .and_then(|record| record.clone());
         status.roblox_running = self.roblox_running.load(Ordering::Relaxed);
+        status.launch = launch_record();
         status
     }
 
@@ -1117,6 +1169,25 @@ impl Controller {
             Some(step) => out.push_str(&format!("Last CA step: {}\n", step.line())),
             None => out.push_str("Last CA step: none since CREBLOX was installed\n"),
         }
+        if status.running {
+            if status.passthrough {
+                out.push_str(&format!(
+                    "Interception: pass-through — {}\n",
+                    status
+                        .passthrough_reason
+                        .as_deref()
+                        .unwrap_or("not needed")
+                ));
+            } else {
+                out.push_str(
+                    "Interception: on (asset and telemetry hosts; startup hosts always tunnelled)\n",
+                );
+            }
+        }
+        match status.launch.as_ref() {
+            Some(record) => out.push_str(&format!("Launch: {}\n", record.line())),
+            None => out.push_str("Launch: none this session\n"),
+        }
         if status.stats.tls_failures.is_empty() {
             out.push_str("TLS resets: none recorded\n");
         } else {
@@ -1328,6 +1399,103 @@ fn write_ca_state(
     }
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn launch_slot() -> &'static Mutex<Option<LaunchRecord>> {
+    static SLOT: OnceLock<Mutex<Option<LaunchRecord>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Records the handoff that just happened. Called from the launch worker thread.
+pub fn record_launch(method: &str, place_id: u64, proxied: bool) {
+    if let Ok(mut slot) = launch_slot().lock() {
+        *slot = Some(LaunchRecord {
+            at: now_secs(),
+            place_id,
+            method: method.to_string(),
+            proxied,
+            ..LaunchRecord::default()
+        });
+    }
+}
+
+/// The watcher saw the player log reach a live game for this launch.
+pub fn record_launch_in_game() {
+    if let Ok(mut slot) = launch_slot().lock() {
+        if let Some(record) = slot.as_mut() {
+            record.in_game = true;
+        }
+    }
+}
+
+/// Why Roblox was closed after a launch, with the log state that justified it.
+pub fn record_launch_close(reason: &str, state: &str) {
+    if let Ok(mut slot) = launch_slot().lock() {
+        if let Some(record) = slot.as_mut() {
+            record.close_reason = Some(reason.to_string());
+            record.close_state = Some(state.to_string());
+        }
+    }
+}
+
+pub fn launch_record() -> Option<LaunchRecord> {
+    launch_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Age of the last launch, if it went through the proxy. The watcher uses this for its 60 s
+/// no-close window after a proxied launch.
+pub fn proxied_launch_age_ms() -> Option<u64> {
+    let record = launch_record()?;
+    if !record.proxied {
+        return None;
+    }
+    let now = now_secs();
+    Some(now.saturating_sub(record.at).saturating_mul(1_000))
+}
+
+/// "Play without proxy" asks for one launch to skip the routing. Keyed by place id and only
+/// honoured for two minutes (a party or matchmaker launch may wait that long), so a failed
+/// ticket fetch cannot leak the bypass into the next launch.
+fn bypass_slot() -> &'static Mutex<Option<(u64, Instant)>> {
+    static SLOT: OnceLock<Mutex<Option<(u64, Instant)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn request_proxy_bypass(place_id: u64) {
+    if let Ok(mut slot) = bypass_slot().lock() {
+        *slot = Some((place_id, Instant::now()));
+    }
+}
+
+pub fn clear_proxy_bypass() {
+    if let Ok(mut slot) = bypass_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// Takes the bypass for this exact place, if one is still fresh.
+pub fn take_proxy_bypass(place_id: u64) -> bool {
+    let Ok(mut slot) = bypass_slot().lock() else {
+        return false;
+    };
+    match *slot {
+        Some((requested, at)) if requested == place_id && at.elapsed() < Duration::from_secs(120) => {
+            *slot = None;
+            true
+        }
+        Some((_, at)) if at.elapsed() >= Duration::from_secs(120) => {
+            *slot = None;
+            false
+        }
+        _ => false,
+    }
+}
+
 static CONTROLLER: OnceLock<Controller> = OnceLock::new();
 
 /// The process-wide controller. One listener, one owner of the system proxy.
@@ -1346,6 +1514,7 @@ pub fn config_from(settings: &crate::settings::Settings) -> (server::Config, Rou
             telemetry_block: settings.proxy_telemetry_block,
             capture_memory: settings.proxy_capture,
             capture_disk: settings.proxy_capture_disk,
+            intercept_ready: true,
         },
         RoutingMethod::from_key(&settings.proxy_method),
     )

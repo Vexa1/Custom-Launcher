@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.109
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.110
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -620,6 +620,21 @@ while tunnelled connections worked and the keychain said trusted).
 | **Launch CA bundle** | The bundle behind `CURL_CA_BUNDLE` and `SSL_CERT_FILE` is built from Roblox's own `Contents/Resources/ssl/cacert.pem` plus the CREBLOX root, not from the Mac's system list. Roblox 0.660 **does not honour** those variables: with both set it still reset intercepted connections at 0 bytes while tunnelled ones worked, which is why the keychain was not enough and why 0.5.109 stopped relying on them. They remain a harmless compatibility fallback for any component that does read libcurl's variables; the trust that makes interception work is the marked block in Roblox's own files. The diagnostics name the source, certificate count and whether the root is in the built bundle. |
 | **Verification** | Leaves are issued for 90 days (the root keeps 397), with a SAN for the requested host, the serverAuth EKU and a chain to the CREBLOX root. **Test connection** proves the listener completes a real TLS handshake with that certificate; the vm suite checks the same properties with rustls' WebPKI verifier, including a wrong-host rejection and expiry after the window. The vm suite also lays out a temporary `Roblox.app` with both CA files, runs the real add code, and asserts both files change, both backups hold the original bytes, the manifest lists both, and a deliberately unreadable file is reported by path while the other still changes. |
 | **Not verified here** | A real Mac is still needed for the administrator prompt, the actual `codesign` result, the `plutil` read against Roblox's shipping `Info.plist`, and whether Roblox accepts the edited bundle. See the release notes. |
+
+### 2.8g Proxy launch that joins (0.5.110)
+
+| Piece | Behaviour |
+|---|---|
+| **Normal launch** | One LaunchServices handoff: `/usr/bin/open -a /Applications/Roblox.app "roblox-player:1+launchmode:play+gameinfo:<ticket>+launchtime:<ms>+placelauncherurl:<encoded URL with placeId%3D...>"`. `open` starts or activates Roblox and delivers the URI; Roblox performs the join itself. |
+| **Proxy launch** | The **same single `open` handoff with the same URI**, with the proxy environment added around it: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, their lowercase forms and `NO_PROXY`/`no_proxy` pointing at `http://127.0.0.1:<port>`, plus `CURL_CA_BUNDLE` and `SSL_CERT_FILE` when the launch CA bundle exists. With `-n` when multi-instance is on. No URI is ever passed to the player binary as an argument any more. |
+| **How the environment reaches the app** | `open --env KEY=VALUE` when this macOS supports it (probed with `open -h`), otherwise `launchctl setenv` for each variable, `open`, a short settle delay, then the previous session values are restored. Either way the URI is delivered by `open`, so the handoff that performs the join is intact. |
+| **Why the direct spawn is gone** | 0.5.109 and earlier fell back to `RobloxPlayer <uri>` when `open --env` failed. That starts the client without the LaunchServices URI delivery: Roblox showed its home page and never joined, and the watcher then closed it. The fallback was the reported regression. |
+| **Passthrough** | While the CREBLOX CA is **not** in both of Roblox's CA files, the listener decrypts nothing: every `CONNECT` is dialled and tunnelled byte-for-byte, so a launch behaves exactly like a normal one. The card and `Copy diagnostics` say `Interception: pass-through — <reason>`. |
+| **Startup hosts** | `auth`, `login`, `www`, `apis`, `clientsettings*`, `games`, `users`, `avatar`, `thumbnails*` and the rest of Roblox's startup surface are never decrypted, whatever switches are on. Fail open: if the upstream handshake, leaf issuance or server TLS setup fails for an asset or telemetry host, that same connection is tunnelled once, with no retry. |
+| **No early close** | After any proxied launch the watcher and the companion keep every Roblox process for the first **60 s**. After that, a CREBLOX Play whose log never reached a game (`Playing`) and never returned to the app (`AppAfterPlay`) counts as an **unresolved session** and is still not closed. Every close writes `close: Roblox pid <pid> — <reason> — state <state>` to `log.txt`, and the guarded case writes `close: keeping Roblox pid <pid> — <reason>`. The companion's own leave-game close has the same 60 s guard. |
+| **Launch without proxy** | A second button under **Play** on Game Details, shown whenever the proxy master switch is on. It asks for exactly one launch to skip routing, keyed to that place id and valid for two minutes; a normal Play clears any pending bypass. The routing is not changed in Settings. |
+| **Copy diagnostics** | Adds `Launch: place <id> — <method> (<proxy|no proxy>) — in-game: <yes|not seen> — closed: <reason> (<state>)` and the interception mode with its reason. Only the place id is recorded: never the URI, ticket, cookie or any address. |
+| **Not verified here** | This VM has no Mac and no Roblox client, so the actual join, `open --env` availability on 10.15.7, `launchctl` inheritance and the watcher against a real client are **not** proven by the build. The loopback tests prove the tunnelling and interception decisions; the release notes say what needs a real Mac. |
 
 ### 2.9 Shell, menu bar and integrations
 

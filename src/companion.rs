@@ -38,7 +38,7 @@ use crate::fastflags::load_fastflags;
 use crate::game_overlay::{OverlayConfig, OverlayManager};
 use crate::roblox_process::{
     LogSessionState, enumerate_roblox_processes, find_player_log_for_proc, inspect_player_log_full,
-    kill_all_roblox_processes, roblox_logs_dir,
+    kill_all_roblox_processes_reason, roblox_logs_dir,
 };
 
 pub const COMPANION_FLAG: &str = "--companion";
@@ -181,6 +181,9 @@ pub fn run() {
         }
 
         // Left the game (the log no longer says "playing" for two quick polls).
+        if was_playing {
+            crate::netproxy::record_launch_in_game();
+        }
         if was_playing && not_playing_polls >= 2 {
             left_game = true;
             break;
@@ -199,12 +202,18 @@ pub fn run() {
         }
     }
 
-    if left_game && settings.auto_close_roblox {
-        let closed = kill_all_roblox_processes();
+    // Never close anything during the first 60 s of this session. A proxied launch can show
+    // the home screen for a while before it joins; closing that looks like a crash.
+    if left_game && settings.auto_close_roblox && started.elapsed() >= Duration::from_secs(60) {
+        let closed = kill_all_roblox_processes_reason(
+            "the companion saw the player leave the game",
+        );
         log(&format!(
             "companion: left game, closed {closed} Roblox process(es)"
         ));
         thread::sleep(Duration::from_millis(120));
+    } else if left_game {
+        log("companion: left game within the first 60 s - not closing Roblox");
     }
     // Reopen the launcher first - that is what the player is waiting for - and only then
     // tear the overlay down. The overlay hides itself as soon as Roblox is not in front.

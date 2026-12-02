@@ -633,3 +633,18 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    not honour `CURL_CA_BUNDLE`/`SSL_CERT_FILE` (intercepted connections still reset), so those
    remain a fallback and the marked block is the mechanism. Diagnostics add source/count/root
    for the built bundle and each Roblox file, the last CA step, and each host's TLS alert.
+
+9. **0.5.110 proxy launch join.** The proxy launch path now hands the `roblox-player:` URI to
+   LaunchServices exactly like a normal launch: one `/usr/bin/open -a Roblox.app <uri>`, with the
+   proxy variables supplied by `open --env` or, where that is unavailable, a temporary
+   `launchctl setenv` session environment restored after the handoff. The direct
+   `RobloxPlayer <uri>` fallback is removed: it started the client but never delivered the URI,
+   so Roblox showed its home page and the watcher closed it. While the CREBLOX CA is not in both
+   of Roblox's CA files every `CONNECT` is a blind tunnel (passthrough), and startup hosts
+   (`auth`, `login`, `www`, settings, games, users, thumbnails...) are never decrypted even when
+   interception is on; an intercepted handshake that fails is tunnelled once instead of retried.
+   The watcher and companion never close Roblox during the first 60 s of a proxied launch or
+   while a CREBLOX Play has neither reached `Playing` nor returned `AppAfterPlay`, and every close
+   logs its reason and state to `log.txt`. Game Details gains **Launch without proxy** (one
+   launch, keyed by place id, two-minute expiry) and diagnostics gained the launch method, place
+   id, in-game flag, close reason and interception mode. Real-Mac verification is still required.

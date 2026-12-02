@@ -8875,7 +8875,21 @@ impl eframe::App for Creblox {
                     }
                     self.open_friend_profile(user);
                 }
-                Action::Play(g) => self.play(&g),
+                Action::Play(g) => {
+                    // A bypass belongs to one launch only; an ordinary Play must never
+                    // inherit a stale one.
+                    crate::netproxy::clear_proxy_bypass();
+                    self.play(&g);
+                }
+                Action::PlayWithoutProxy(g) => {
+                    if self.cookie.is_none() {
+                        self.status = "Sign in to launch a game".to_string();
+                    } else {
+                        crate::netproxy::request_proxy_bypass(g.place_id);
+                        self.status = format!("Launching {} without the proxy...", g.name);
+                        self.play(&g);
+                    }
+                }
                 Action::JoinBestServer(g) => {
                     if self.cookie.is_none() {
                         self.status = "Sign in to join the best server".to_string();

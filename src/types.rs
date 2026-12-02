@@ -695,6 +695,9 @@ pub enum Action {
     AcceptFriendRequest(u64, String),
     DeclineFriendRequest(u64, String),
     Play(Game),
+    /// "Launch without proxy": exactly one launch with direct routing, even while the proxy
+    /// is on. The bypass is keyed to this place and expires, so nothing else is affected.
+    PlayWithoutProxy(Game),
     /// "Join best server": run the Matchmaker for this place regardless of the Play mode.
     JoinBestServer(Game),
     /// Add this Job ID to the Matchmaker's skip list (used from a server row and the game's

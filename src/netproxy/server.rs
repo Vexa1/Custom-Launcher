@@ -42,6 +42,10 @@ pub struct Config {
     pub telemetry_block: bool,
     pub capture_memory: bool,
     pub capture_disk: bool,
+    /// Roblox's own CA files carry the CREBLOX root. Without that, an intercepted handshake is
+    /// rejected by the client, so the listener tunnels everything instead of breaking startup.
+    /// The loopback tests set this explicitly; the app computes it from the bundle status.
+    pub intercept_ready: bool,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
             telemetry_block: false,
             capture_memory: false,
             capture_disk: false,
+            intercept_ready: true,
         }
     }
 }
@@ -182,6 +187,13 @@ impl Shared {
 
     pub fn stats(&self) -> Stats {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Whether this listener may decrypt anything right now. Passthrough is the safe default:
+    /// without the CA inside Roblox's own files, every `CONNECT` stays a blind tunnel and a
+    /// launch behaves exactly like a normal one.
+    pub fn intercepting(&self) -> bool {
+        self.config().intercept_ready
     }
 
     pub fn error(&self, message: impl Into<String>) {
@@ -426,42 +438,22 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
     };
     shared.note_traffic();
 
-    if !rules::intercepts(&host) {
-        let upstream = match dial(&host, port) {
-            Ok(s) => s,
-            Err(e) => {
-                shared.error(format!("could not reach {host}: {e}"));
-                let _ = respond_status(&mut stream, 502, "Bad Gateway");
-                return;
-            }
-        };
-        if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
-            return;
-        }
-        if let Ok(mut stats) = shared.stats.lock() {
-            stats.tunnelled = stats.tunnelled.saturating_add(1);
-        }
-        let _ = tunnel(stream, upstream);
+    // Fail open: no interception while the CA is not inside Roblox's own files, or while no
+    // feature needs it, and never for startup hosts. A blind tunnel is always correct.
+    if !shared.intercepting() || !rules::intercepts(&host) {
+        pass_through(stream, &host, port, shared);
         return;
     }
 
-    // Roblox hosts only from here on. The upstream has to answer TLS before a single byte is
-    // decrypted; otherwise this is a tunnel and nothing else.
+    // Roblox asset or telemetry host from here on. The upstream has to answer TLS before a
+    // single byte is decrypted; otherwise this is a tunnel and nothing else.
     let upstream = match upstream_tls(&host, port, shared) {
         Ok(upstream) => upstream,
         Err(reason) => {
-            let Ok(fresh) = dial(&host, port) else {
-                shared.error(format!("could not reach {host}: {reason}"));
-                let _ = respond_status(&mut stream, 502, "Bad Gateway");
-                return;
-            };
-            if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
-                return;
-            }
-            if let Ok(mut stats) = shared.stats.lock() {
-                stats.tunnelled = stats.tunnelled.saturating_add(1);
-            }
-            let _ = tunnel(stream, fresh);
+            let detail = format!("{host} was not intercepted: {reason}");
+            shared.error(format!("proxy: {detail}"));
+            crate::auth::log(&format!("proxy: {detail}"));
+            pass_through(stream, &host, port, shared);
             return;
         }
     };
@@ -469,7 +461,7 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
         Ok(leaf) => leaf,
         Err(e) => {
             shared.error(format!("could not issue a certificate for {host}: {e}"));
-            let _ = respond_status(&mut stream, 502, "Bad Gateway");
+            pass_through(stream, &host, port, shared);
             return;
         }
     };
@@ -480,12 +472,12 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
         Ok(config) => config,
         Err(e) => {
             shared.error(format!("could not prepare TLS for {host}: {e}"));
-            let _ = respond_status(&mut stream, 502, "Bad Gateway");
+            pass_through(stream, &host, port, shared);
             return;
         }
     };
     let Ok(conn) = ServerConnection::new(Arc::new(config)) else {
-        let _ = respond_status(&mut stream, 502, "Bad Gateway");
+        pass_through(stream, &host, port, shared);
         return;
     };
     if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
@@ -502,6 +494,26 @@ fn handle(stream: TcpStream, shared: &Arc<Shared>) {
         return;
     }
     let _ = serve(&host, port, tls, Some(upstream), shared);
+}
+
+/// A blind tunnel: dial the real host, answer `200`, and copy bytes both ways untouched.
+/// This is the normal path while interception is off and for every startup host.
+fn pass_through(mut stream: TcpStream, host: &str, port: u16, shared: &Arc<Shared>) {
+    let upstream = match dial(host, port) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            shared.error(format!("could not reach {host}: {error}"));
+            let _ = respond_status(&mut stream, 502, "Bad Gateway");
+            return;
+        }
+    };
+    if write_all(&mut stream, b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+        return;
+    }
+    if let Ok(mut stats) = shared.stats.lock() {
+        stats.tunnelled = stats.tunnelled.saturating_add(1);
+    }
+    let _ = tunnel(stream, upstream);
 }
 
 /// One TLS session with the client, one request at a time, each with its own upstream

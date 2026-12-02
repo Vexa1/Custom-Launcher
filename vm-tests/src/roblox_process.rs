@@ -9,6 +9,32 @@ pub fn kill_all_roblox_processes() -> usize {
     0
 }
 
+pub fn kill_all_roblox_processes_reason(_reason: &str) -> usize {
+    0
+}
+
+/// Same rule as the app: the place id inside a `roblox-player:` URI, 0 when absent.
+pub fn place_id_from_uri(uri: &str) -> u64 {
+    let lower = uri.to_ascii_lowercase();
+    for needle in ["placeid%3d", "placeid="] {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(needle) {
+            let start = from + offset + needle.len();
+            let digits: String = lower[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(place_id) = digits.parse::<u64>() {
+                if place_id > 0 {
+                    return place_id;
+                }
+            }
+            from = start;
+        }
+    }
+    0
+}
+
 pub fn launch_authenticated_server(
     place_id: u64,
     job_id: Option<&str>,

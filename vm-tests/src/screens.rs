@@ -873,6 +873,15 @@ pub fn game_details(ui: &mut egui::Ui, probe: &mut Probe) {
                     ui.add_space(6.0);
                     probe.button(
                         ui,
+                        "game.without_proxy",
+                        "Launch without proxy",
+                        Vec2::new(220.0, 26.0),
+                        CARD(),
+                        TEXT(),
+                    );
+                    ui.add_space(6.0);
+                    probe.button(
+                        ui,
                         "game.best",
                         "Join best server",
                         Vec2::new(220.0, 30.0),

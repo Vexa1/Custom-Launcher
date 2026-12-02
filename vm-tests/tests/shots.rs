@@ -291,3 +291,30 @@ fn charts_filter_bar_pills_are_centred() {
         failures.join("\n")
     );
 }
+
+/// Game Details draws "Launch without proxy" directly under Play while the proxy is on. The
+/// full gallery does not include this legacy fixture (it is a fixed 1010 px column), so it is
+/// rendered on its own at the review size and looked at by hand.
+#[test]
+fn the_game_page_shows_launch_without_proxy_next_to_play() {
+    let dir = shots::artifact_dir();
+    let mut harness = shots::Harness::new();
+    screens::set_light(false);
+    let (shot, probe) = harness.render(
+        "game_without_proxy",
+        egui::vec2(1280.0, 800.0),
+        1.5,
+        screens::game_details,
+    );
+    let path = shot.save(&dir);
+    assert!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4_096);
+    let problems = probe.problems(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1280.0, 800.0),
+    ));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(
+        probe.widgets.iter().any(|w| w.id == "game.without_proxy"),
+        "the one-launch bypass is beside Play"
+    );
+}

@@ -937,6 +937,12 @@ pub fn roblox_running_quick() -> bool {
 }
 
 pub fn kill_all_roblox_processes() -> usize {
+    kill_all_roblox_processes_reason("closed on request (menu bar or Settings)")
+}
+
+/// Closes every Roblox process and records why, so a launch that ends early is explainable
+/// from log.txt without a ticket or an address.
+pub fn kill_all_roblox_processes_reason(reason: &str) -> usize {
     let (procs, _) = enumerate_roblox_processes();
     let mut closed = 0;
     for p in procs {
@@ -948,6 +954,10 @@ pub fn kill_all_roblox_processes() -> usize {
     {
         closed += force_kill_roblox_bundle(false);
     }
+    crate::auth::log(&format!(
+        "close: {reason} — {closed} Roblox process(es) stopped"
+    ));
+    crate::netproxy::record_launch_close(reason, "manual");
     closed
 }
 
@@ -972,6 +982,9 @@ pub fn start_roblox_watcher(
         let mut recently_closed: HashMap<u32, Instant> = HashMap::new();
         let mut reported_pids: HashSet<u32> = HashSet::new();
         let mut notified_kill_pids: HashSet<u32> = HashSet::new();
+        // Processes the close guards have already explained in log.txt, so the reason is
+        // written once instead of every poll.
+        let mut guarded_pids: HashSet<u32> = HashSet::new();
         let mut last_sent_session: Option<Option<u64>> = None;
         let mut last_sent_server: Option<Option<ServerInfo>> = None;
         // Whether any Roblox process exists at all. The overlay window uses this so it can
@@ -996,6 +1009,7 @@ pub fn start_roblox_watcher(
                 ever_playing.clear();
                 reported_pids.clear();
                 notified_kill_pids.clear();
+                guarded_pids.clear();
                 priority_set.clear();
                 priority_refused.clear();
                 recently_closed.retain(|_, t| t.elapsed() < Duration::from_secs(10));
@@ -1069,11 +1083,17 @@ pub fn start_roblox_watcher(
                 }
             }
             let launch_age_ms = now_ms.saturating_sub(last_launch_ms.load(Ordering::Relaxed));
+            // Never close anything during the first 60 s of a proxied launch: Roblox may still
+            // be showing its home screen while the handoff settles, and killing that is what
+            // makes the launch look like a crash.
+            let proxy_launch_grace = crate::netproxy::proxied_launch_age_ms()
+                .is_some_and(|age| age < 60_000);
             seen_app_since.retain(|pid, _| active_pids.contains(pid));
             first_seen.retain(|pid, _| active_pids.contains(pid));
             ever_playing.retain(|pid| active_pids.contains(pid));
             reported_pids.retain(|pid| active_pids.contains(pid));
             notified_kill_pids.retain(|pid| active_pids.contains(pid));
+            guarded_pids.retain(|pid| active_pids.contains(pid));
             recently_closed.retain(|pid, t| {
                 active_pids.contains(pid) && t.elapsed() < Duration::from_secs(10)
             });
@@ -1101,6 +1121,14 @@ pub fn start_roblox_watcher(
                 // Always close lingering background tray process when auto_close is enabled
                 if auto_close && lower.contains("--launch-to-tray") {
                     if terminate_roblox_process(p.pid) {
+                        crate::auth::log(&format!(
+                            "close: Roblox pid {} — background tray process (--launch-to-tray)",
+                            p.pid
+                        ));
+                        crate::netproxy::record_launch_close(
+                            "background tray process (--launch-to-tray)",
+                            "TrayOnly",
+                        );
                         recently_closed.insert(p.pid, Instant::now());
                         if notified_kill_pids.insert(p.pid) {
                             let _ = tx.send(Msg::RobloxBackgroundKilled { pid: p.pid });
@@ -1134,9 +1162,19 @@ pub fn start_roblox_watcher(
                 if is_playing {
                     ever_playing.insert(p.pid);
                     active_playing_server = full_session.as_ref().and_then(|f| f.3.clone());
+                    crate::netproxy::record_launch_in_game();
                 }
                 let launch_may_be_starting = launched_game
                     && proc_age_ms < 90_000
+                    && !ever_playing.contains(&p.pid)
+                    && !matches!(log_state, Some((LogSessionState::AppAfterPlay, _)));
+                // A CREBLOX Play is a game launch even when its URI travelled through
+                // LaunchServices and is not visible in argv. Until the log reaches a game (or
+                // explicitly returns to the app after one), this session is unresolved and its
+                // Roblox process is never closed.
+                let creblox_launch_recent = launch_age_ms < 600_000;
+                let game_launch_intent = launched_game || creblox_launch_recent;
+                let unresolved_session = game_launch_intent
                     && !ever_playing.contains(&p.pid)
                     && !matches!(log_state, Some((LogSessionState::AppAfterPlay, _)));
 
@@ -1167,23 +1205,27 @@ pub fn start_roblox_watcher(
                     });
                 }
 
-                let should_close = if auto_close {
+                let mut close_reason = "unidentified Roblox app window (--app)";
+                let should_close = if auto_close && !proxy_launch_grace && !unresolved_session {
                     match log_state {
                         Some((LogSessionState::AppAfterPlay, _)) => {
                             // Roblox wrote `returnToLuaApp` / `Entered app session.`: the game
                             // is over, so this process is safe to close no matter how it was
-                            // started. This is the path that used to be blocked forever by
-                            // the game-launch guard, leaving Roblox open long after leaving
-                            // and keeping CREBLOX hidden behind it.
+                            // started.
+                            close_reason = "the player log says the game ended (AppAfterPlay)";
                             let first = seen_app_since.entry(p.pid).or_insert_with(Instant::now);
                             first.elapsed() >= Duration::from_millis(700)
                         }
-                        Some((LogSessionState::TrayOnly, _)) => proc_age_ms >= 2_000,
+                        Some((LogSessionState::TrayOnly, _)) => {
+                            close_reason = "a background tray process was still running (TrayOnly)";
+                            proc_age_ms >= 2_000
+                        }
                         Some((LogSessionState::AppOnly, false)) => {
                             if launch_may_be_starting {
                                 seen_app_since.remove(&p.pid);
                                 false
                             } else if launch_age_ms >= 15_000 || explicit_app || launched_game {
+                                close_reason = "the Roblox app window was left idle (AppOnly)";
                                 let first =
                                     seen_app_since.entry(p.pid).or_insert_with(Instant::now);
                                 first.elapsed() >= Duration::from_millis(2_500)
@@ -1211,6 +1253,21 @@ pub fn start_roblox_watcher(
                         }
                     }
                 } else {
+                    if auto_close
+                        && (proxy_launch_grace || unresolved_session)
+                        && guarded_pids.insert(p.pid)
+                    {
+                        crate::auth::log(&format!(
+                            "close: keeping Roblox pid {} — {} (state {:?})",
+                            p.pid,
+                            if proxy_launch_grace {
+                                "first 60 s of a proxy launch"
+                            } else {
+                                "session not resolved yet (no in-game state, no AppAfterPlay)"
+                            },
+                            log_state.map(|(state, _)| state)
+                        ));
+                    }
                     false
                 };
 
@@ -1219,10 +1276,14 @@ pub fn start_roblox_watcher(
                     seen_app_since.remove(&p.pid);
                     reported_pids.remove(&p.pid);
                     crate::auth::log(&format!(
-                        "watcher: closing Roblox pid {} after leaving the game (state {:?})",
+                        "close: Roblox pid {} — {close_reason} — state {:?}",
                         p.pid,
                         log_state.map(|(state, _)| state)
                     ));
+                    crate::netproxy::record_launch_close(
+                        close_reason,
+                        &format!("{:?}", log_state.map(|(state, _)| state)),
+                    );
                     if terminate_roblox_process(p.pid) {
                         recently_closed.insert(p.pid, Instant::now());
                         if notified_kill_pids.insert(p.pid) {
@@ -1338,6 +1399,98 @@ pub fn launch_from_uri(uri: &str, preclean_tray: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The place id inside a `roblox-player:` URI. The launcher URL is percent-encoded, so both
+/// `placeId%3D` and a plain `placeId=` are accepted. The URI itself is never stored or logged:
+/// it carries the authentication ticket.
+pub fn place_id_from_uri(uri: &str) -> u64 {
+    let lower = uri.to_ascii_lowercase();
+    for needle in ["placeid%3d", "placeid="] {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(needle) {
+            let start = from + offset + needle.len();
+            let digits: String = lower[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(place_id) = digits.parse::<u64>() {
+                if place_id > 0 {
+                    return place_id;
+                }
+            }
+            from = start;
+        }
+    }
+    0
+}
+
+/// Whether this macOS `open` understands `--env`. Catalina and later do; older builds do not,
+/// and must get the environment through `launchctl` instead of a direct binary spawn.
+#[cfg(target_os = "macos")]
+fn open_supports_env() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("/usr/bin/open")
+            .arg("-h")
+            .output()
+            .map(|output| {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                text.contains("--env")
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_get(key: &str) -> Option<String> {
+    let output = Command::new("/bin/launchctl")
+        .args(["getenv", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_launchctl_env(env: &[(String, String)]) -> Vec<(String, Option<String>)> {
+    let mut saved = Vec::with_capacity(env.len());
+    for (key, value) in env {
+        saved.push((key.clone(), launchctl_get(key)));
+        let _ = Command::new("/bin/launchctl")
+            .args(["setenv", key, value])
+            .status();
+    }
+    saved
+}
+
+#[cfg(target_os = "macos")]
+fn restore_launchctl_env(saved: &[(String, Option<String>)]) {
+    for (key, old) in saved {
+        match old {
+            Some(value) => {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["setenv", key, value])
+                    .status();
+            }
+            None => {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["unsetenv", key])
+                    .status();
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn spawn_player(
     player: &Path,
@@ -1345,14 +1498,18 @@ fn spawn_player(
     multi_instance: bool,
     settings: &Settings,
 ) -> std::io::Result<()> {
-    // Hand the roblox-player: URL to the official Roblox app through LaunchServices. `open -n`
-    // asks for a second copy instead of raising the running one.
-    //
-    // When the asset proxy is on, the variables go with the launch (`open --env`, which is how
-    // Fleasion routes on macOS too). If this macOS cannot pass them, the player binary is
-    // started directly, which inherits them; if that fails, a plain launch still works and the
-    // proxy simply sees no traffic.
-    let routing = crate::netproxy::prepare_launch(settings);
+    // A game launch is a LaunchServices handoff of the roblox-player: URL. Starting the player
+    // binary directly with the URL as argv loses that handoff: Roblox opens its home page and
+    // never joins. The direct spawn is gone; the proxy environment is added around `open`
+    // instead (`open --env`, or `launchctl setenv` on a macOS whose `open` has no `--env`).
+    let place_id = place_id_from_uri(uri);
+    let bypass = crate::netproxy::take_proxy_bypass(place_id);
+    let routing = if bypass {
+        crate::netproxy::LaunchRouting::default()
+    } else {
+        crate::netproxy::prepare_launch(settings)
+    };
+    let proxied = routing.proxied;
     let discovered = player
         .parent()
         .and_then(|p| p.parent())
@@ -1360,40 +1517,84 @@ fn spawn_player(
         .filter(|p| p.extension().is_some_and(|e| e == "app"))
         .map(Path::to_path_buf);
     let app = discovered.unwrap_or_else(|| PathBuf::from("/Applications/Roblox.app"));
-    if app.exists() {
+
+    let open_with_env = |env: &[(String, String)]| -> bool {
         let mut cmd = Command::new("/usr/bin/open");
         if multi_instance {
             cmd.arg("-n");
         }
-        for (key, value) in &routing.env {
+        for (key, value) in env {
             cmd.arg("--env").arg(format!("{key}={value}"));
         }
-        let ok = cmd
-            .arg("-a")
-            .arg(&app)
-            .arg(uri)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return Ok(());
+        if app.exists() {
+            cmd.arg("-a").arg(&app);
         }
-    }
-    if !routing.env.is_empty() {
-        let mut cmd = Command::new(player);
-        cmd.arg(uri)
-            .envs(routing.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        if cmd.spawn().is_ok() {
-            return Ok(());
+        cmd.arg(uri).status().map(|s| s.success()).unwrap_or(false)
+    };
+    let open_plain = || -> bool {
+        let mut cmd = Command::new("/usr/bin/open");
+        if multi_instance {
+            cmd.arg("-n");
         }
+        if app.exists() {
+            cmd.arg("-a").arg(&app);
+        }
+        cmd.arg(uri).status().map(|s| s.success()).unwrap_or(false)
+    };
+
+    let mut method = if bypass {
+        "open -a, proxy bypassed for this launch".to_string()
+    } else if !proxied {
+        "open -a, proxy off".to_string()
+    } else if routing.env.is_empty() {
+        "open -a, system proxy".to_string()
+    } else if open_supports_env() {
+        "open --env -a".to_string()
+    } else {
+        "launchctl setenv + open -a".to_string()
+    };
+
+    let started = if proxied && !routing.env.is_empty() && open_supports_env() {
+        open_with_env(&routing.env)
+    } else if proxied && !routing.env.is_empty() {
+        let saved = set_launchctl_env(&routing.env);
+        let ok = open_plain();
+        // `open` returns once LaunchServices has handed the URL over; the player process can
+        // start a moment later, so keep the session values until it has had time to inherit
+        // them, then put the previous values back.
+        thread::sleep(Duration::from_millis(2_000));
+        restore_launchctl_env(&saved);
+        ok
+    } else {
+        open_plain()
+    };
+
+    if !started {
+        // The bundle path failed: try the registered roblox-player handler. Still a URI, so the
+        // join is intact; without the proxy if the environment could not be applied.
+        crate::auth::log("launch: open -a did not accept the game URI; trying the registered handler");
+        let ok = if proxied && !routing.env.is_empty() && open_supports_env() {
+            open_with_env(&routing.env)
+        } else {
+            open_plain()
+        };
+        if !ok {
+            crate::netproxy::roblox_running(false);
+            crate::auth::log("launch: Roblox did not accept the game URI; nothing was started");
+            return Err(std::io::Error::other(
+                "Roblox did not accept the game link. Open Roblox once, then press Play again.",
+            ));
+        }
+        method = "open URI, registered handler".to_string();
     }
-    // Nothing was started: put a system-proxy route back before returning the error.
-    crate::netproxy::roblox_running(false);
-    let mut cmd = Command::new("/usr/bin/open");
-    if multi_instance {
-        cmd.arg("-n");
-    }
-    cmd.arg(uri).spawn().map(|_| ())
+
+    crate::auth::log(&format!(
+        "launch: place {place_id} via {method} (routing {:?}, proxy {})",
+        routing.method,
+        if proxied { "on" } else { "off" }
+    ));
+    crate::netproxy::record_launch(&method, place_id, proxied);
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1406,12 +1607,28 @@ fn spawn_player(
     // Windows already allows a new player process per spawn; Roblox's own singleton check is
     // inside the client, so there is nothing else to do here. The proxy variables are inherited
     // by the child when the asset proxy is on.
-    let routing = crate::netproxy::prepare_launch(settings);
-    Command::new(player)
-        .arg(uri)
-        .envs(routing.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .spawn()
-        .map(|_| ())
+    let place_id = place_id_from_uri(uri);
+    let bypass = crate::netproxy::take_proxy_bypass(place_id);
+    let routing = if bypass {
+        crate::netproxy::LaunchRouting::default()
+    } else {
+        crate::netproxy::prepare_launch(settings)
+    };
+    let proxied = routing.proxied;
+    let mut cmd = Command::new(player);
+    cmd.arg(uri)
+        .envs(routing.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.spawn()?;
+    let method = if bypass {
+        "direct spawn, proxy bypassed for this launch"
+    } else if proxied {
+        "direct spawn with proxy environment"
+    } else {
+        "direct spawn, proxy off"
+    };
+    crate::auth::log(&format!("launch: place {place_id} via {method}"));
+    crate::netproxy::record_launch(method, place_id, proxied);
+    Ok(())
 }
 
 pub fn build_place_launcher_url(

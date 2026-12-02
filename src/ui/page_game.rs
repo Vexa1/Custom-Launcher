@@ -298,6 +298,31 @@ impl Creblox {
                                     }
                                 },
                             );
+                            // While the proxy is on, one launch can skip it: useful when a
+                            // launch or a join misbehaves and the cause is not yet clear.
+                            if self.settings.proxy_enabled {
+                                ui.add_space(4.0);
+                                let direct = egui::Button::new(
+                                    RichText::new("Launch without proxy")
+                                        .size(12.0)
+                                        .color(p.text),
+                                )
+                                .fill(p.card_bg)
+                                .stroke(egui::Stroke::new(1.0, p.border))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(card_inner, 26.0));
+                                if ui
+                                    .add(direct)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Launch this game once with direct routing, even \
+                                         though the proxy is on",
+                                    )
+                                    .clicked()
+                                {
+                                    acts.push(Action::PlayWithoutProxy(g.clone()));
+                                }
+                            }
                             // Matchmaker: join the best-ranked public server for this place
                             // instead of whatever Roblox assigns. Always available, so it
                             // works whether or not the Play mode already runs it.
