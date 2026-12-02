@@ -1,6 +1,6 @@
 # CREBLOX — custom Roblox launcher in pure Rust
 
-**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.105
+**Repository:** `Vexa1/Custom-Launcher` · **Version:** 0.5.106
 **Target platform:** macOS **10.15.7 (Catalina)** and newer, x86_64 Intel first-class (Apple Silicon via a universal build).
 **Windows** builds are supported from the same source tree.
 
@@ -598,7 +598,8 @@ proxy thread and no open socket.
 | **Strip** | The same card can strip one asset id by category: textures and decals are answered with a valid 1×1 transparent PNG, while meshes, animations, audio and other types get `204 No Content` (there is no valid empty form for those). The card says so, because some games will not render a stripped mesh. |
 | **Rule list** | Every rule shows its asset id, what it does, a switch and **Revert**; **Disable all** turns the whole list off without deleting it. Rules persist in `asset-proxy/asset-rules.json`, are capped at 200, and apply to the running listener as soon as they are saved. |
 | **Diagnostics** | The card shows the listener, routing method, system-proxy state, certificate state, requests seen (intercepted vs tunnelled vs blocked), the last error and a note. **Test connection** asks the listener for a Roblox asset host; **Copy diagnostics** copies a redacted report (no addresses, no query strings, no tokens) and says "no Roblox traffic seen yet" until a launch reaches it. |
-| **Not in this release** | Fleasion coexistence and the last polish pass land in 0.5.106. No release in this series modifies `Roblox.app` at all. |
+| **Fleasion** | If Fleasion is running, CREBLOX does not route Roblox at all: launching the game says so instead of fighting over the same listener, and a system proxy CREBLOX had changed is put back the moment Fleasion appears. When Fleasion quits, the next launch uses CREBLOX's routing again. The card and the diagnostics name the state. |
+| **Not in this release** | Nothing from the proxy plan; this is the last release of the series. No release in it modifies `Roblox.app` at all. |
 
 `open --env` is the launch path; if a particular macOS build refuses that flag, the player
 binary is started directly so it still inherits the variables. If Roblox ignores the variables

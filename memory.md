@@ -608,4 +608,7 @@ theme-token, frozen-identifier, no-secrets and zero-cost-when-off rules all stil
    real Mac. Switches apply to a running listener through `Action::Reconfigure`, so turning
    capture or telemetry off never restarts it.
 7. **Fleasion.** When its process is present, CREBLOX leaves Roblox's routing alone and says so
-   instead of fighting over it.
+   instead of fighting over it. `Controller::tick` restores any system proxy CREBLOX had changed
+   as soon as Fleasion appears, and the next launch after it quits uses CREBLOX's routing again.
+   Forwarding through Fleasion was rejected: chaining two intercepting proxies would need its
+   port and CA and could break TLS for the game.

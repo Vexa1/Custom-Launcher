@@ -137,10 +137,17 @@ impl Status {
         if self.stats.requests == 0 && self.stats.tunnelled == 0 {
             return "No Roblox traffic seen yet. Launch a game, then come back.".to_string();
         }
-        format!(
+        let mut line = format!(
             "{} request(s): {} intercepted, {} tunnelled, {} blocked.",
             self.stats.requests, self.stats.intercepted, self.stats.tunnelled, self.stats.blocked
-        )
+        );
+        if self.stats.replaced > 0 || self.stats.stripped > 0 {
+            line.push_str(&format!(
+                " {} replaced, {} stripped.",
+                self.stats.replaced, self.stats.stripped
+            ));
+        }
+        line
     }
 }
 
@@ -286,6 +293,29 @@ impl Controller {
                     let _ = run.handle.join();
                 }
             }
+        }
+
+        // Fleasion and CREBLOX must never both be pointing Roblox at a listener. When Fleasion
+        // appears, put back every system setting CREBLOX had changed and leave Roblox to it;
+        // when it quits, the next launch uses CREBLOX's routing again.
+        let fleasion_now = fleasion_running();
+        let fleasion_before = self.fleasion.swap(fleasion_now, Ordering::Relaxed);
+        if fleasion_now && !fleasion_before && self.restore_path().exists() {
+            match route::restore(&route::MacBackend, &self.restore_path()) {
+                Ok(n) if n > 0 => self.set_notice(Some(format!(
+                    "Fleasion started. CREBLOX put back the {n} system proxy setting(s) it had \
+                     changed and left Roblox's routing to Fleasion."
+                ))),
+                Ok(_) => {}
+                Err(e) => self.set_notice(Some(format!(
+                    "Fleasion started, but the system proxy could not be put back: {e}. \
+                     Repair network settings tries again."
+                ))),
+            }
+        } else if !fleasion_now && fleasion_before {
+            self.set_notice(Some(
+                "Fleasion quit. The next launch uses CREBLOX's routing again.".to_string(),
+            ));
         }
     }
 

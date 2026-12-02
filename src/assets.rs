@@ -27,6 +27,9 @@ pub struct AssetsState {
     pub proxy_confirm_cert: bool,
     pub proxy_loaded: bool,
     pub proxy_loaded_at: Option<std::time::Instant>,
+    /// When the certificate and system-proxy checks last ran. Those shell out, so a card that
+    /// refreshes every 1.5 s must not run them that often on a 2012 Mac.
+    pub proxy_checks_at: Option<std::time::Instant>,
     /// A test, repair or certificate result, shown under the buttons.
     pub proxy_result: Option<String>,
 
@@ -93,6 +96,7 @@ impl Default for AssetsState {
             proxy_confirm_cert: false,
             proxy_loaded: false,
             proxy_loaded_at: None,
+            proxy_checks_at: None,
             proxy_result: None,
             capture_query: String::new(),
             capture_kind: None,

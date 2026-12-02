@@ -5810,10 +5810,19 @@ impl Creblox {
         self.assets.proxy_loaded = true;
         self.assets.proxy_error = None;
         let method = crate::netproxy::RoutingMethod::from_key(&self.settings.proxy_method);
+        let checks_stale = self
+            .assets
+            .proxy_checks_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if checks_stale {
+            self.assets.proxy_checks_at = Some(std::time::Instant::now());
+        }
         self.spawn(move || {
             let controller = crate::netproxy::controller();
             controller.tick();
-            controller.refresh_checks();
+            if checks_stale {
+                controller.refresh_checks();
+            }
             Msg::ProxyStatus(Box::new(controller.status(method)))
         });
     }
