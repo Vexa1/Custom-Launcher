@@ -25,13 +25,6 @@
 - Expect **one new keychain approval** after updating, because the root was regenerated (RSA-2048, metadata version 2). Settings → Assets must say *Trusted* only after you approve it.
 - **Add the CA to Roblox again:** Settings → Assets → **Asset proxy** card → **Trust CA in Roblox** section → press **Trust CA in Roblox…**, then **Add the CA to Roblox** in the panel that appears. Both buttons are greyed out while Roblox is running — quit Roblox first with CREBLOX → Close Roblox. This writes into `/Applications/Roblox.app` and re-signs it, so keep the pristine backup it makes.
 - The self-test line in Copy diagnostics should read `passed — HTTP 200 … over TLSv1_2, ALPN http/1.1`; if it says `failed`, the text names the exact stage that broke.
-- Reproduce the old failure directly, from Terminal, with the proxy on and the CA trusted:
-
-  ```bash
-  CURL_COMMAND_PENDING
-  ```
-
-  Before this release it ended in *peer closed connection without sending TLS close_notify*; now it should print an HTTP status and download bytes.
 
 ### Notes
 
