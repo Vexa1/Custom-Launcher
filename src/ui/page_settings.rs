@@ -2398,9 +2398,10 @@ impl Creblox {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}  ·  id {}",
+                                    "{}  ·  id {}{}",
                                     row.kind.label(),
-                                    row.id
+                                    row.id,
+                                    if row.self_test { "  ·  self-test" } else { "" }
                                 ))
                                 .size(12.5)
                                 .strong(),

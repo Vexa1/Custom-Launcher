@@ -51,6 +51,8 @@ pub struct Entry {
     pub bytes: u64,
     pub content_type: String,
     pub preview: Option<Arc<Preview>>,
+    /// Made by CREBLOX's own self-test rather than by a game.
+    pub self_test: bool,
     pub at: u64,
 }
 
@@ -66,6 +68,8 @@ pub struct EntryView {
     pub bytes: u64,
     pub content_type: String,
     pub preview: Option<Arc<Preview>>,
+    /// Made by CREBLOX's own self-test rather than by a game.
+    pub self_test: bool,
     pub at: u64,
 }
 
@@ -80,6 +84,7 @@ impl From<&Entry> for EntryView {
             bytes: e.bytes,
             content_type: e.content_type.clone(),
             preview: e.preview.clone(),
+            self_test: e.self_test,
             at: e.at,
         }
     }
@@ -138,6 +143,7 @@ impl Capture {
         content_type: &str,
         bytes: u64,
         body: Option<&[u8]>,
+        self_test: bool,
     ) -> Option<u64> {
         if !self.enabled {
             return None;
@@ -165,6 +171,7 @@ impl Capture {
             bytes,
             content_type: content_type.to_string(),
             preview,
+            self_test,
             at: now_secs(),
         };
         self.next_id = self.next_id.saturating_add(1);

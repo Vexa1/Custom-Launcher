@@ -427,6 +427,9 @@ impl Shared {
 }
 
 /// The one host Test connection asks the proxy for.
+/// Marks a request made by CREBLOX's own self-test, so its capture entry says so.
+pub const SELF_TEST_HEADER: &str = "x-creblox-self-test";
+
 pub const TEST_HOST: &str = "assetdelivery.roblox.com";
 
 /// Opens a `CONNECT` tunnel and hands back the raw socket once the listener answered `200`.
@@ -556,7 +559,9 @@ pub fn self_test(port: u16, host: &str, root: rustls::pki_types::CertificateDer<
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).into_owned())
         .unwrap_or_else(|| "none".to_string());
-    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\n{SELF_TEST_HEADER}: 1\r\nConnection: close\r\n\r\n"
+    );
     tls.write_all(request.as_bytes())
         .map_err(|e| format!("could not send the request: {e}"))?;
     tls.flush().ok();
@@ -935,7 +940,16 @@ fn serve(
                 }
             },
         };
-        let forwarded = forward(&mut client, &mut upstream, &head, host, shared, keep_alive);
+        let self_test = head.header(SELF_TEST_HEADER).is_some();
+        let forwarded = forward(
+            &mut client,
+            &mut upstream,
+            &head,
+            host,
+            shared,
+            keep_alive,
+            self_test,
+        );
         let _ = upstream.conn.send_close_notify();
         match forwarded {
             Ok(()) if keep_alive => {}
@@ -1032,6 +1046,7 @@ fn forward(
     host: &str,
     shared: &Arc<Shared>,
     keep_alive: bool,
+    self_test: bool,
 ) -> Result<(), (io::Error, &'static str)> {
     // Request: origin form, a single Host, and one request per upstream connection.
     let mut out = head.clone();
@@ -1100,6 +1115,7 @@ fn forward(
                 &content_type,
                 copied,
                 tee.collected(),
+                self_test,
             );
         }
         if shared.config().capture_disk && rules::is_asset_host(host) {

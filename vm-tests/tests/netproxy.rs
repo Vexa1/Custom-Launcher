@@ -862,6 +862,7 @@ fn the_capture_list_is_bounded_and_filterable() {
             "image/png",
             4,
             Some(rules::EMPTY_PNG),
+            false,
         );
     }
     assert_eq!(capture.len(), capture::MAX_ENTRIES);
@@ -1309,6 +1310,54 @@ fn leaf_certificates_match_their_host_have_a_chain_and_a_short_life() {
             .is_err(),
         "the leaf must expire after its short validity window"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_self_test_is_tagged_in_the_capture_list() {
+    let dir = unique_dir("self-test-tag");
+    let (cert, key, _ca) = upstream_leaf(&dir, "assetdelivery.roblox.com");
+    let upstream = TlsUpstream::start(cert, key, png_server_response(b"tag"));
+    let proxy = TestProxy::start(
+        &dir,
+        Config {
+            capture_memory: true,
+            ..Config::default()
+        },
+        RuleSet::default(),
+        "assetdelivery.roblox.com",
+        upstream.addr(),
+    );
+    let authority = Authority::load_or_create(&dir).expect("authority");
+    server::self_test(
+        proxy.port,
+        "assetdelivery.roblox.com",
+        authority.cert_der(),
+    )
+    .expect("self-test");
+
+    // The entry is recorded when the body has been copied, a moment after the client has its
+    // headers, so the test waits for it instead of sampling once.
+    let mut tagged = 0;
+    for _ in 0..40 {
+        tagged = proxy
+            .shared
+            .capture
+            .lock()
+            .map(|capture| {
+                capture
+                    .page("", None)
+                    .into_iter()
+                    .filter(|row| row.self_test)
+                    .count()
+            })
+            .unwrap_or(0);
+        if tagged > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(tagged, 1, "the self-test's own entry is labelled");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
